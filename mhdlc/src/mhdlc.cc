@@ -45,7 +45,7 @@ int main(int argc, char *argv[])
   for (ulonglong i = 0; i < file_cnt; ++i ) {
       char *fname;
       string dir_file;
-      if (fname = SearchFile(FILES[i])) 
+      if ((fname = SearchFile(FILES[i]))) 
           dir_file = fname;
       else {
           fprintf(stderr, "**mhdlc:Can't find file '%s'.\n", FILES[i].c_str());
