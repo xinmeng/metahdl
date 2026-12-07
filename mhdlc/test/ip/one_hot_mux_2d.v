@@ -12,7 +12,7 @@ module one_hot_mux_2d
    parameter CNT           = 5;
    parameter ONE_HOT_CHECK = 0;
 
-   input [WIDTH-1:0]   din [CNT-1:0];
+   input [CNT-1:0][WIDTH-1:0]   din ;
    input [CNT-1:0]     sel;
    output [WIDTH-1:0]  dout;
    output              err;
