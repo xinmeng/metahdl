@@ -12,6 +12,8 @@ import threading
 from . import queries
 from .protocol import PROTOCOL_VERSION, RpcError
 
+MAX_LINE_BYTES = 16 * 1024 * 1024
+
 
 class _State:
     def __init__(self, session, allow_eval):
@@ -60,7 +62,22 @@ def _dispatch(state, request):
 
 class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
-        for line in self.rfile:
+        while True:
+            line = self.rfile.readline(MAX_LINE_BYTES + 1)
+            if not line:
+                return
+            if len(line) > MAX_LINE_BYTES:
+                if not line.endswith(b"\n"):
+                    while True:
+                        chunk = self.rfile.readline(MAX_LINE_BYTES)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                response = {"id": None, "ok": False,
+                            "error": {"code": "invalid_params",
+                                      "message": "request line exceeds 16MB limit"}}
+                self.wfile.write(json.dumps(response).encode() + b"\n")
+                self.wfile.flush()
+                continue
             if not line.strip():
                 continue
             req_id = None
@@ -120,10 +137,16 @@ def _socket_is_live(path):
 def _prepare_socket_path(path):
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    if not os.path.exists(path):
+    if not os.path.lexists(path):
         return
     if _socket_is_live(path):
         raise RuntimeError(f"another server is already listening on {path}")
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError as error:
+        raise RuntimeError(f"cannot inspect {path}: {error}") from error
+    if not stat.S_ISSOCK(mode):
+        raise RuntimeError(f"{path} exists and is not a socket")
     os.unlink(path)
 
 

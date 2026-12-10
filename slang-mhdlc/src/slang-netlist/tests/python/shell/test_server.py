@@ -84,6 +84,29 @@ class ServerTest(unittest.TestCase):
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "eval_disabled")
 
+    def test_oversized_line_rejected(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(self.socket_path)
+            sock.sendall(b"{" + b" " * (16 * 1024 * 1024) + b"}\n")
+            reader = sock.makefile("rb")
+            response = json.loads(reader.readline())
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["code"], "invalid_params")
+        response = rpc(self.socket_path, "status")
+        self.assertTrue(response["ok"])
+
+    def test_socket_path_not_a_socket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "not_a_socket")
+            Path(path).write_text("keep me")
+            result = subprocess.run(
+                [sys.executable, "-m", "slang_mhdlc_py",
+                 str(FIXTURES / "basic.sv"),
+                 "--server", "--socket", path],
+                capture_output=True, text=True, timeout=180)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(Path(path).read_text(), "keep me")
+
     def test_zz_shutdown(self):
         response = rpc(self.socket_path, "shutdown")
         self.assertTrue(response["ok"])
