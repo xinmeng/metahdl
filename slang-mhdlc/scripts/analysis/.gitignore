@@ -1,0 +1,5 @@
+.stamps/
+analysis.db
+analysis.db-wal
+analysis.db-shm
+deps.mk

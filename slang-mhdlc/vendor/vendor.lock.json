@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "cache": "~/.cache/slang-mhdlc/vendor",
+  "repos": {
+    "slang-netlist": {
+      "url": "https://github.com/jameshanlon/slang-netlist.git",
+      "base": "6122956f4a6ace9986c69550d8e0ad3b7c1ead9d",
+      "ref": "6122956",
+      "dest": "src/slang-netlist",
+      "branch": "mhdlc/local",
+      "localTree": "759398a1b40553e0e8313305acbb0989f6f399da",
+      "patch": null
+    },
+    "slang": {
+      "url": "https://github.com/MikePopoloski/slang.git",
+      "base": "0d63890389a03d4312bbce336a85778ea0163bfd",
+      "ref": "0d63890",
+      "dest": "src/slang",
+      "branch": "mhdlc/local",
+      "localTree": "6b6f8181274bf96ace14db6c6a63538ec409f4f8",
+      "patch": "vendor/patches/slang/local.patch"
+    },
+    "json": {
+      "url": "https://github.com/nlohmann/json.git",
+      "base": "55f93686c01528224f448c19128836e7df245f72",
+      "ref": "55f9368",
+      "dest": "src/json",
+      "branch": "mhdlc/local",
+      "localTree": null,
+      "patch": null
+    },
+    "doxygen-awesome-css": {
+      "url": "https://github.com/jothepro/doxygen-awesome-css.git",
+      "base": "d52eafe3e9303399fda15661f3d7bb8fe3d7eabc",
+      "ref": "d52eafe",
+      "dest": "src/doxygen-awesome-css",
+      "branch": "mhdlc/local",
+      "localTree": null,
+      "patch": null
+    },
+    "boost_regex": {
+      "url": "https://github.com/MikePopoloski/regex.git",
+      "base": "2b3ac0834f31086c6e3c0e0ceb8516e427d5c39d",
+      "ref": "2b3ac08",
+      "dest": "src/boost_regex",
+      "branch": "mhdlc/local",
+      "localTree": null,
+      "patch": null
+    },
+    "catch2": {
+      "url": "https://github.com/catchorg/Catch2.git",
+      "base": "b670de4fe12ac7c5e858b7de3a14fb4bd18c760e",
+      "ref": "b670de4f",
+      "dest": "src/catch2",
+      "branch": "mhdlc/local",
+      "localTree": null,
+      "patch": null
+    },
+    "fmt": {
+      "url": "https://github.com/fmtlib/fmt.git",
+      "base": "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f",
+      "ref": "407c905e",
+      "dest": "src/fmt",
+      "branch": "mhdlc/local",
+      "localTree": null,
+      "patch": null
+    },
+    "nanobind": {
+      "url": "https://github.com/wjakob/nanobind.git",
+      "base": "db4827f06f6f1680e5d4004c95fc8d69299dba8b",
+      "ref": "db4827f",
+      "dest": "src/nanobind",
+      "branch": "mhdlc/local",
+      "localTree": null,
+      "patch": null
+    },
+    "tomlplusplus": {
+      "url": "https://github.com/marzer/tomlplusplus.git",
+      "base": "30172438cee64926dc41fdd9c11fb3ba5b2ba9de",
+      "ref": "3017243",
+      "dest": "src/tomlplusplus",
+      "branch": "mhdlc/local",
+      "localTree": null,
+      "patch": null
+    }
+  }
+}

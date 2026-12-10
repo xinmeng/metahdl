@@ -1,0 +1,150 @@
+diff --git a/bindings/python/CompBindings.cpp b/bindings/python/CompBindings.cpp
+index 77d26408f..192fc5f88 100644
+--- a/bindings/python/CompBindings.cpp
++++ b/bindings/python/CompBindings.cpp
+@@ -189,6 +189,11 @@ void registerCompilation(nb::module_& m, nb::module_& ast, nb::module_& driver)
+     nb::class_<CompilationOptions>(ast, "CompilationOptions")
+         .def(nb::init<>())
+         .def_rw("flags", &CompilationOptions::flags)
++        .def("setFlagsBits",
++             [](CompilationOptions& self, uint64_t bits) {
++                 self.flags = bitmask<CompilationFlags>(CompilationFlags(bits));
++             },
++             "bits"_a)
+         .def_rw("maxInstanceDepth", &CompilationOptions::maxInstanceDepth)
+         .def_rw("maxCheckerInstanceDepth", &CompilationOptions::maxCheckerInstanceDepth)
+         .def_rw("maxGenerateSteps", &CompilationOptions::maxGenerateSteps)
+diff --git a/include/slang/driver/Driver.h b/include/slang/driver/Driver.h
+index 0f9cff2a3..fecc13013 100644
+--- a/include/slang/driver/Driver.h
++++ b/include/slang/driver/Driver.h
+@@ -80,9 +80,13 @@ enum class SLANG_EXPORT PreprocessOutputFlags {
+     UseFixedObfuscationSeed = 1 << 3,
+ 
+     /// Include source line information in the output.
+-    IncludeSourceInfo = 1 << 4
++    IncludeSourceInfo = 1 << 4,
++
++    /// Annotate macro-expanded tokens with the original invocation text as
++    /// an inline comment.
++    AnnotateMacros = 1 << 5
+ };
+-SLANG_BITMASK(PreprocessOutputFlags, IncludeSourceInfo)
++SLANG_BITMASK(PreprocessOutputFlags, AnnotateMacros)
+ 
+ /// @brief A top-level class that handles argument parsing, option preparation,
+ /// and invoking various parts of the slang compilation process.
+diff --git a/source/driver/Driver.cpp b/source/driver/Driver.cpp
+index 0194cd0a2..8e48e552b 100644
+--- a/source/driver/Driver.cpp
++++ b/source/driver/Driver.cpp
+@@ -785,6 +785,69 @@ bool Driver::runPreprocessor(bitmask<PreprocessOutputFlags> flags) {
+             rng = createRandomGenerator<std::mt19937>();
+     }
+ 
++    std::optional<SourceRange> lastMacroRange;
++    auto annotateMacro = [&](Token& token) {
++        if (!flags.has(PreprocessOutputFlags::AnnotateMacros) ||
++            token.kind == TokenKind::EndOfFile) {
++            return;
++        }
++
++        SourceLocation loc = token.location();
++        if (!sourceManager.isMacroLoc(loc) && !sourceManager.isMacroArgLoc(loc)) {
++            lastMacroRange.reset();
++            return;
++        }
++
++        // Walk out of nested macro expansions to the invocation in a file.
++        SourceRange range = sourceManager.getExpansionRange(loc);
++        for (int depth = 0; depth < 64; depth++) {
++            auto kind = sourceManager.getBufferKind(range.start().buffer());
++            if (kind != SourceManager::BufferKind::Macro &&
++                kind != SourceManager::BufferKind::MacroArg)
++                break;
++            range = sourceManager.getExpansionRange(range.start());
++        }
++
++        if (lastMacroRange && lastMacroRange->start().buffer() == range.start().buffer() &&
++            lastMacroRange->start().offset() == range.start().offset() &&
++            lastMacroRange->end().offset() == range.end().offset()) {
++            return;
++        }
++        lastMacroRange = range;
++
++        auto buffer = range.start().buffer();
++        if (buffer != range.end().buffer())
++            return;
++        auto text = sourceManager.getSourceText(buffer);
++        size_t begin = range.start().offset();
++        size_t end = range.end().offset();
++        if (begin >= end || end > text.size())
++            return;
++
++        std::string collapsed;
++        bool pendingSpace = false;
++        for (char c : text.substr(begin, end - begin)) {
++            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
++                pendingSpace = !collapsed.empty();
++            }
++            else {
++                if (pendingSpace)
++                    collapsed += ' ';
++                pendingSpace = false;
++                collapsed += c;
++            }
++        }
++        if (collapsed.empty())
++            return;
++        for (size_t pos = 0; (pos = collapsed.find("*/", pos)) != std::string::npos; pos += 3)
++            collapsed.replace(pos, 2, "* /");
++
++        auto fileName = sourceManager.getFileName(range.start());
++        auto shortName = fs::path(fileName).filename().string();
++        auto line = sourceManager.getLineNumber(range.start());
++        output.append(fmt::format(" /*[{}:{}] {} */ ", shortName, line, collapsed));
++    };
++
+     while (true) {
+         Token token = preprocessor.next();
+         if (token.kind == TokenKind::IntegerBase) {
+@@ -793,6 +856,7 @@ bool Driver::runPreprocessor(bitmask<PreprocessOutputFlags> flags) {
+             // an identifier and we don't have the parser here to fix things
+             // up for us.
+             do {
++                annotateMacro(token);
+                 output.print(token);
+                 token = preprocessor.next();
+             } while (SyntaxFacts::isPossibleVectorDigit(token.kind));
+@@ -808,6 +872,7 @@ bool Driver::runPreprocessor(bitmask<PreprocessOutputFlags> flags) {
+             token = token.withRawText(alloc, translation->second);
+         }
+ 
++        annotateMacro(token);
+         output.print(token);
+         if (token.kind == TokenKind::EndOfFile)
+             break;
+diff --git a/tools/driver/slang_main.cpp b/tools/driver/slang_main.cpp
+index 260c8abfb..a936cbbd4 100644
+--- a/tools/driver/slang_main.cpp
++++ b/tools/driver/slang_main.cpp
+@@ -204,6 +204,10 @@ int driverMain(int argc, TArgs argv) {
+                            "Randomize all identifiers in preprocessed output (with -E)");
+         driver.cmdLine.add("--preprocess-source", includeSource,
+                            "Show source line information with preprocessor output");
++        std::optional<bool> annotateMacros;
++        driver.cmdLine.add("--annotate-macros", annotateMacros,
++                           "Annotate expanded macros with their original invocation text "
++                           "(with -E)");
+ 
+         std::optional<std::string> astJsonFile;
+         driver.cmdLine.setGroup("JSON Output");
+@@ -304,6 +308,8 @@ int driverMain(int argc, TArgs argv) {
+                     flags |= PreprocessOutputFlags::ObfuscateIds;
+                 if (includeSource == true)
+                     flags |= PreprocessOutputFlags::IncludeSourceInfo;
++                if (annotateMacros == true)
++                    flags |= PreprocessOutputFlags::AnnotateMacros;
+ 
+                 return driver.runPreprocessor(flags);
+             }

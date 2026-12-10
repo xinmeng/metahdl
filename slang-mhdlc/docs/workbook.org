@@ -1,0 +1,638 @@
+#+TITLE: slang-mhdlc 开发工作簿
+#+DATE: 2026-12-10
+#+STARTUP: overview
+#+OPTIONS: toc:2 num:nil
+
+* 概述
+
+本工作簿记录使用 slang-netlist / pyslang 进行 SystemVerilog 前端与网表分析的开发过程，包括环境搭建、代码修改、脚本工具、验证数据、架构理解与待办事项。
+
+** 目标
+
+- 在没有 Verdi 等商业 EDA 工具的情况下，用 slang-netlist 做 RTL 连接分析、driver/load 追踪、实例层次提取。
+- 建立可复用的自底向上模块分析框架（Makefile + SQLite）。
+- 记录 slang/pyslang 的词法、语法、elaboration、analysis、netlist 架构，供后续开发参考。
+
+** 当前状态
+
+- slang-netlist 与 slang 已完整构建，文档与 Python 绑定可用，单元测试 6/6 通过。
+- DWC PCIe x16 控制器的 673 个文件可完成 0 error elaboration，生成实例层次、模块依赖图、netlist JSON。
+- 自底向上分析框架已跑通：437 个模块、719 条模块依赖、SQLite 记录、增量重分析。
+- 自研脚本已迁入本仓库：层次/依赖图脚本在 `scripts/`，分析框架在 `scripts/analysis/`。
+- vendored 源码已建立 cache + lock + patch 更新机制：`scripts/vendor.py`，
+  本地改动固化在 `vendor/patches/`。
+- 已为 slang 驱动增加宏展开注解选项，可输出带调用点原文注释的预处理文件。
+- 参数 override 报告、真实模块分析器、netlist 序列化 Python 绑定仍是待办。
+
+* 功能清单
+
+| 功能 | 入口 | 状态 |
+|---|---|---|
+| 实例层次提取 | `scripts/hierarchy_pyslang.py` → `out/hierarchy.json` | 完成，1,627 个模块实例 |
+| 模块依赖图 | `scripts/gen_module_dep.py`、`scripts/gen_module_dep_pruned.py` | 完成，DOT/JPEG/PDF/CSV |
+| building block 裁剪与单根 | `scripts/gen_module_dep_pruned.py` | 完成，33 个 building block，2 个 orphan 子树 |
+| 自底向上分析调度 | `scripts/analysis/Makefile` | 框架完成，分析器为占位实现 |
+| 分析结果存储 | `scripts/analysis/schema.sql` + `analyze_module.py` | 完成，SQLite WAL |
+| RTL 文件依赖 | `scripts/analysis/gen_deps_mk.py` | 完成，模块源码 + 传递 include |
+| 宏展开查看 | `slang -E --preprocess-source` | 完成 |
+| 宏展开原文注解 | `slang -E --annotate-macros` | 完成，本地驱动补丁 |
+| netlist 保存/加载 | `--save-netlist` / `--load-netlist` | 完成，JSON v4 |
+| netlist DOT | `--netlist-dot` | 完成 |
+| 运算符节点展开 | `--expand-operations` | 完成 |
+| pyslang netlist 查询 | `pyslang_netlist.NetlistGraph` | 核心查询已绑定 |
+| vendored 源码版本管理 | `scripts/vendor.py` + `vendor/vendor.lock.json` | 完成，9 个仓库，cache + snapshot + patch |
+| 参数 override 报告 | 拟新增 `report_params.py` | 未实现 |
+| 真实模块分析器 | 替换 `placeholder_result()` | 未实现 |
+
+* 源码与依赖仓库
+
+** 目录布局
+
+#+begin_example
+slang-mhdlc/
+├── src/
+│   ├── slang-netlist/      # 上游 jameshanlon/slang-netlist
+│   ├── slang/              # 上游 MikePopoloski/slang，本地有补丁
+│   ├── json/               # nlohmann/json
+│   ├── doxygen-awesome-css/
+│   ├── boost_regex/        # MikePopoloski/regex
+│   ├── catch2/
+│   ├── fmt/
+│   ├── nanobind/
+│   └── tomlplusplus/
+├── scripts/
+│   ├── hierarchy_pyslang.py
+│   ├── hierarchy_from_ports.py
+│   ├── gen_module_dep.py
+│   ├── gen_module_dep_pruned.py
+│   ├── vendor.py           # vendored 源码快照/更新工具
+│   ├── tests/
+│   │   └── test_vendor.py
+│   └── analysis/
+│       ├── Makefile
+│       ├── gen_deps_mk.py
+│       ├── analyze_module.py
+│       ├── schema.sql
+│       └── .gitignore
+├── vendor/
+│   ├── vendor.lock.json    # 版本基线、localTree、patch 路径
+│   └── patches/
+│       └── slang/
+│           └── local.patch # 当前 slang 本地改动
+└── docs/
+    └── workbook.org        # 本文件
+#+end_example
+
+** 仓库清单
+
+| 目录 | 上游 | 基线 commit | 用途 |
+|---|---|---|---|
+| src/slang-netlist | https://github.com/jameshanlon/slang-netlist.git | 6122956 | netlist 构建、查询、DOT、序列化 |
+| src/slang | https://github.com/MikePopoloski/slang.git | 0d63890 | SystemVerilog 前端、elaboration、analysis、pyslang |
+| src/json | https://github.com/nlohmann/json.git | 55f9368 | netlist JSON 序列化 |
+| src/doxygen-awesome-css | https://github.com/jothepro/doxygen-awesome-css.git | d52eafe | Doxygen 文档主题 |
+| src/boost_regex | https://github.com/MikePopoloski/regex.git | 2b3ac08 | slang 依赖的正则实现 |
+| src/catch2 | https://github.com/catchorg/Catch2.git | b670de4f | 单元测试框架（v3.14.0） |
+| src/fmt | https://github.com/fmtlib/fmt.git | 407c905e | 格式化库 |
+| src/nanobind | https://github.com/wjakob/nanobind.git | db4827f | Python 绑定（v3.0.1） |
+| src/tomlplusplus | https://github.com/marzer/tomlplusplus.git | 3017243 | 配置解析（v3.4.0） |
+
+** 快照与更新机制
+
+`src/` 是唯一可直接编辑的副本，但仓库内不保留 `.git`。版本管理由
+`vendor/vendor.lock.json`、`vendor/patches/` 和 `scripts/vendor.py` 共同完成。
+
+*** 权威关系
+
+| 位置 | 角色 |
+|---|---|
+| `src/<repo>` | 权威工作树，直接编辑 |
+| `~/.cache/slang-mhdlc/vendor/<repo>` | 上游完整 clone + `mhdlc/local` 分支，派生暂存 |
+| `vendor/vendor.lock.json` | 基线 commit、最近导出的 tree hash、patch 路径 |
+| `vendor/patches/<repo>/local.patch` | 本地改动的可移植记录 |
+
+- cache 在仓库外，完整 clone（非 shallow），包含 tags 和完整历史；删除后可重建。
+- `src/` 内不保留 `.git`，避免外层 Git 把 vendored 目录视为 embedded
+  repository；需要历史时查 cache。
+- 本地修改不直接提交到上游；`snapshot` 把 `src/` 的当前内容写成 cache 中的
+  一个 snapshot commit，并生成 patch。
+- `localTree` 是最近一次导出/快照的 Git tree hash；`status`/`check` 用它判断
+  `src/` 是否有未快照的修改。
+
+*** 命令
+
+#+begin_src bash
+python3 scripts/vendor.py init [repo...]
+python3 scripts/vendor.py status [repo...] [--fetch]
+python3 scripts/vendor.py snapshot [repo...]
+python3 scripts/vendor.py update <repo> --ref <tag|commit|branch>
+python3 scripts/vendor.py continue <repo>
+python3 scripts/vendor.py abort <repo>
+python3 scripts/vendor.py export [repo...] [--force]
+python3 scripts/vendor.py check [repo...]
+#+end_src
+
+*** 升级流程
+
+1. 直接编辑 `src/<repo>`。
+2. 执行 `update`：先自动 snapshot 本地改动，再 `fetch --tags`，在临时
+   worktree 中把 snapshot commit cherry-pick 到新 base。
+3. 如果冲突：脚本保留 worktree，`src/` 完全不动。在 worktree 中解决冲突、
+   `git add` 后执行 `continue`；`continue` 会再次检查冲突和 `src/` 是否被改动。
+4. 成功后递归导出（含 submodule）到 `src/`，原子替换，并更新 lock 与 patch。
+5. 构建、测试、`check`，然后把 `src/`、lock、patch 一起提交。
+
+#+begin_src bash
+# 示例：升级 slang
+python3 scripts/vendor.py update slang --ref v11.0.1
+
+# 冲突时
+cd ~/.cache/slang-mhdlc/vendor/work/slang
+# 编辑冲突文件，git add ...
+cd <repo-root>
+python3 scripts/vendor.py continue slang
+
+# 放弃本次升级
+python3 scripts/vendor.py abort slang
+#+end_src
+
+- `update` 的 `--ref` 优先解析 `origin/<branch>`（fetch 之后），也接受 tag、
+  完整/短 commit。
+- `abort` 只删除暂存 worktree，`src/` 和 lock 的基线不变。
+- `export --force` 从 cache 的 `mhdlc/local` 分支恢复 `src/`，会丢弃未快照的
+  本地修改；不加 `--force` 时若 `src/` 脏则拒绝。
+- `check` 校验三件事：`src/` tree 等于 `localTree`；本地分支 tree 等于
+  `localTree`；`base + patch` 的 tree 等于 `localTree`。
+
+*** 边界与限制
+
+- 上游 `.gitignore` 忽略的文件不会被 snapshot 捕获，导出时会被删除
+  （构建产物属于预期行为）。
+- submodule 内容会随导出递归复制；submodule 内部的本地修改目前不作为
+  父仓库 patch 捕获。
+- cache 丢失后，可以从上游 clone、checkout `base`、应用 `local.patch`
+  恢复；`src/` 本身仍是权威副本，也可以重新 `init`。
+- `status`/`check`/`snapshot`/`export` 可离线使用；`update` 需要网络。
+- 当前 slang 的本地改动保存在 `vendor/patches/slang/local.patch`：
+  `setFlagsBits` 绑定、宏注解预处理、`--annotate-macros` 选项。
+
+* 构建与运行环境
+
+** 工具链
+
+- CMake 4.4.5、Ninja、Doxygen 1.18.0、Apple clang 21、Python 3.12。
+- pyslang 绑定与 slang-netlist 使用同一份 slang 源码和编译选项，语义一致。
+
+** 依赖本地化
+
+CPM 直接在线拉取 json/slang 时出现超时，处理方式：
+
+1. 将依赖浅克隆到 `~/tools/deps-src/{json,slang,doxygen-awesome-css}`。
+2. 配置时通过 `FETCHCONTENT_SOURCE_DIR_*` 指向本地目录，避免再次下载。
+3. fmt、catch2、boost_regex、nanobind、tomlplusplus 复用构建目录中的 `build/_deps/*-src`。
+
+相关变量（按实际 CMake 名称使用）：
+
+#+begin_src bash
+# 目录形式示意，具体路径按本机调整
+cmake -S . -B build -G Ninja \
+  -DFETCHCONTENT_SOURCE_DIR_JSON=... \
+  -DFETCHCONTENT_SOURCE_DIR_SLANG=... \
+  -DFETCHCONTENT_SOURCE_DIR_FMT=... \
+  -DFETCHCONTENT_SOURCE_DIR_CATCH2=... \
+  -DFETCHCONTENT_SOURCE_DIR_DOXYGEN-AWESOME-CSS=...
+#+end_src
+
+** 构建命令
+
+以下命令默认在 `slang-mhdlc/src` 下执行：
+
+#+begin_src bash
+cd slang-netlist
+cmake -S . -B build -G Ninja -DSLANG_INCLUDE_TOOLS=ON
+cmake --build build --target slang-netlist slang-report -j 8
+cmake --build build --target docs        # Doxygen
+#+end_src
+
+- 可执行文件：`build/install/bin/slang-netlist`、`slang-report`。
+- slang 驱动（后加）：`build/_deps/slang-build/bin/slang`。
+- 文档：`build/docs/doxygen/html/index.html`。
+- 单元测试：`ctest --test-dir build`，最终 6/6 通过。
+
+** Python 绑定
+
+pyslang 导入需要 nanobind backend，测试时使用 staged 包：
+
+#+begin_src bash
+PYTHONPATH=<stage>/pyroot:<build>/bindings/python:<build>/_deps/slang-build/bindings/nanobind_backend \
+  python3.12 ...
+#+end_src
+
+- `pyroot/` 中放置 `pyslang/__init__.py`、`pyslang.abi3.so`、`pyslang_netlist.abi3.so`。
+- 曾因缺少 `nanobind_backend` 导致 import 失败；补齐构建树路径后解决。
+- 单元测试缺少 `tabulate` 时，安装并把包复制到 `build/bindings/python`（测试的 PYTHONPATH）后 ctest 全过。
+
+** 已知问题
+
+- `SLANG_INCLUDE_TOOLS=ON` 才会构建 `slang` 驱动；默认 OFF。
+- `BUILD_DOCS=ON` 不会随 install 自动生成文档，需要显式构建 `docs` target。
+- pyslang 的 Python 枚举做按位或得到 int，`CompilationOptions.flags` setter 不接受；为此增加了 `setFlagsBits` 补丁。
+- pyslang 的 `PreprocessorOptions` 位于 `pyslang.parsing`，不在 `pyslang.syntax`。
+
+* 软件架构
+
+** 总体分层
+
+#+begin_example
+源文件
+  → Lexer（字符扫描，Token + Trivia）
+  → Preprocessor（宏、include、条件编译）
+  → Parser（手写递归下降，生成 CST）
+  → SyntaxTree
+  → Compilation（符号绑定、elaboration、常量求值）
+  → AnalysisManager（driver/load、敏感表、常量条件等）
+  → NetlistGraph（位级节点/边）
+  → 序列化（JSON v4）/ DOT / 查询
+#+end_example
+
+** 词法与语法
+
+- Lexer 为手写扫描器（`source/parsing/Lexer.cpp`）。
+  - 按首字符 switch；`lexNumericLiteral`、`lexStringLiteral`、`scanIdentifier`、`lexEscapeSequence`、`lexDirective` 等分别处理。
+  - 空白、注释作为 Trivia 挂在 Token 前，CST 可还原原文。
+  - 标识符词法结束后查关键字表（按语言版本）。
+- Preprocessor 独立于 Lexer，负责宏展开、include、条件编译，并维护宏/include 的源位置映射。
+- Parser 为手写递归下降，按语法区域拆分：
+  - `Parser_members.cpp`（module/interface/class/声明）
+  - `Parser_statements.cpp`
+  - `Parser_expressions.cpp`（优先级爬升）
+  - `Parser.cpp`（compilation unit）
+- 语法节点类与 `SyntaxFactory` 由 `scripts/syntax.txt` + `syntax_gen.py` 生成；解析算法本身不生成。
+- CST 是无损具体语法树；AST 由 `Compilation` 在 elaboration 时通过 `Symbol::fromSyntax` 构建。
+
+** Elaboration 内存结构
+
+- `pyslang.ast.Compilation` 持有：
+  - `SourceManager`、`SyntaxTree` 列表、BumpAllocator arenas、类型/实例缓存。
+  - `RootSymbol` → top instances、definitions、packages、compilation units。
+- 每个实例：
+  - `InstanceSymbol`（层次节点）→ `definition`（DefinitionSymbol）与 `body`（InstanceBodySymbol）。
+  - `InstanceBodySymbol` 本身是 Scope，包含 parameters、ports、members、子实例。
+  - `ParameterSymbol` 保存 elaboration 后的 `ConstantValue`，并带 `isOverridden`、`isLocalParam/isPortParam/isBodyParam`。
+- Elaboration 惰性进行；访问 `topInstances`/body 成员时逐步物化。完整遍历（如 netlist 的 `VisitAll`）会强制构建全部 AST。
+- `freeze()` 阻止后续修改，便于多线程分析；不改变 AST 结构。
+
+** AnalysisManager
+
+- 不修改 AST；在 AST 之上维护“分析结果旁表”：
+  - `analyzedScopes`：Scope* → AnalyzedScope（含 AnalyzedProcedure 列表）
+  - `analyzedSubroutines`：SubroutineSymbol* → AnalyzedProcedure
+  - `analyzedAssertions`
+  - `DriverTracker`：ValueSymbol* → 区间映射（bitRange → ValueDriver*），另有实例侧 driver 状态和间接 driver。
+- `AnalyzedProcedure` 包含 drivers、readSet、敏感表、调用表达式等。
+- `ValueDriver` 包含被驱动 ValuePath、containingSymbol、flags、Procedural/Continuous、来源（Always/AlwaysFF/Subroutine 等）。
+- 分析对象由 AnalysisManager 自己的 BumpAllocator 分配；Compilation 必须活得更久。
+
+** Netlist 构建与序列化
+
+- `NetlistGraph::build(compilation, analysis_manager, BuilderOptions)` 生成位级图：
+  - 节点：Port/Variable/State/Assignment/Conditional/Case/Merge/Constant/Operation
+  - 边：source/target、bit bounds、edgeKind、symbol 引用、disabled。
+- BuilderOptions 包括：
+  - `resolveAssignBits`：位对齐依赖解析（默认开）
+  - `propCutsAcrossPorts`
+  - `expandOperations`
+  - `parallel` / `numThreads`
+  - `blackBoxes`
+- `--save-netlist` 输出 JSON v4：
+  - 顶层：version、fileTable、blackBoxes、nodes、edges
+  - 位置用 fileIndex/line/column
+  - 支持 `--load-netlist` 直接反序列化，跳过 parse/elaboration
+- `--netlist-dot` 输出扁平 DOT：节点标签为 kind + 局部名/位宽，边标签为信号名 + 位范围；disabled 边省略。
+- `--expand-operations` 在赋值 RHS 为每个运算符建 Operation 节点，增加可读性，但不提升位级精度。
+
+** pyslang / pyslang_netlist
+
+- pyslang 暴露 Compilation、符号、参数、语法树等；pyslang_netlist 暴露 NetlistGraph.build 与查询 API。
+- 可在 Python 中复刻 slang-netlist 的核心流水线：
+  1. parse + elaborate
+  2. `VisitAll` 强制 AST
+  3. `Compilation.freeze()`
+  4. `AnalysisManager.analyze()`
+  5. `Compilation.unfreeze()`
+  6. `NetlistGraph.build()`
+- 已绑定查询：get_drivers、get_comb_fan_in/out、get_sensitivity、get_constant_drivers、find_nodes(_regex)、PathFinder。
+- 未绑定：NetlistSerializer（保存/加载）、NetlistDiagnostics、DOT 输出、CLI 报表格式化、统计。
+- 因此可以做到“分析能力等价”，但不是开箱即用的 CLI 全功能等价。
+
+** slang-netlist 与 pyslang 的共用与差异
+
+- 共用：同一份 slang 源码与库、预处理、Parser、Compilation/elaboration、类型系统、常量求值、诊断。
+- 不共用：运行时对象（各自 parse/elaborate）、AnalysisManager 结果、NetlistGraph。
+- netlist JSON 不能还原为 pyslang Compilation；pyslang AST 不能直接喂给 `--load-netlist`。
+
+* 开发过程记录
+
+** RTL 阅读方案调研
+
+- 结论：slang-netlist 适合做 driver/load 与网表级连接分析；pyslang 适合做 AST/语义级查询。
+- pyslang-mcp 无法直接消费 slang-netlist 的 elaboration 结果；两者若要协同，需要共享源码输入或通过导出的中间产物（netlist JSON / 自定义 AST 导出）。
+
+** DWC PCIe 测试设计
+
+- 源码：`/Users/zh0019/works/h/naqu/src/naqu/design/pcie/x16/i_DWC_pcie_ctl_X16/src`
+- filelist：`DWC_pcie_ctl.lst`，本地化为 `DWC_pcie_ctl.local.f`（673 个绝对路径，无 +define/+incdir）。
+- 顶层：`pex16_DWC_pcie_ctl`。
+- elaboration 需要的放宽选项：
+  - `--ignore-unknown-modules`（DW_minmax、cdc_synczr_rst、hj_nand2 等）
+  - `--allow-hierarchical-const`（`$bits` 层次引用）
+  - `--allow-use-before-declare`（`s_cdc_core`）
+- pyslang 侧把 673 个文件合并为一个文本，等价 `--single-unit`。
+
+** 实例层次报告
+
+- `hierarchy_pyslang.py` 自行 parse + elaborate，输出 `out/hierarchy.json`。
+- 需求变更：只列 module 实例，排除 interface；最终 1,627 个模块实例。
+- `hierarchy_from_ports.py` 为备选方案：从 `slang-report --ports --format json` 的端口路径反推层次，但拿不到模块类型。
+- 测试报告：`slang-netlist-test-report.org`，附录包含完整 1,627 行模块实例树。
+
+** 模块依赖图
+
+- `gen_module_dep.py`：从 hierarchy 聚合 `upper_module -> lower_module`，生成全量/紧凑/深度受限 DOT 与 JPEG。
+- building block 判定：入度 >= 4 或总例化次数 >= 20，共 33 个。
+- 问题：裁剪中间层 building block（如 `pex16_lcrc`）会使子树 `lcrc_unit` 失去唯一入边，形成第二个根。
+- 修复：裁剪后只保留从顶层可达的节点与边；`lcrc_unit` 与 `bcmmod48` 作为 orphan 子树被省略，但完整边仍保存在 `module_dep_records.csv`。
+- 最终：437 模块、719 边；绘制 401 节点、427 边；唯一根 `pex16_DWC_pcie_ctl`。
+- 布局：`gen_module_dep_pruned.py` 用 `dot -Tplain` 校准 ranksep，目标比例 2.25（范围 2.0–2.5），页面宽度上限 180in，输出 JPEG + PDF。
+- 产物：`out/module_dep_pruned_2p25x1.{dot,jpg,pdf}`、`module_dep_records.csv`、`module_dep_building_blocks.csv`。
+
+** 自底向上分析框架
+
+分析框架代码位于 `scripts/analysis/`。`WORKDIR` 指向包含 `out/` 与 RTL filelist 的数据工作区；默认 `WORKDIR=..`，兼容原来 `<workdir>/analysis` 的布局。从本仓库运行时：
+
+#+begin_src bash
+make -C scripts/analysis WORKDIR=/Users/zh0019/tmp/slang-netlist -j8
+#+end_src
+
+生成的 `deps.mk`、`.stamps/`、`analysis.db` 位于 `scripts/analysis/`，已加入该目录的 `.gitignore`。
+
+迁移验证：在仓库内执行 `make -C scripts/analysis WORKDIR=/Users/zh0019/tmp/slang-netlist -j8`，得到 437 行分析、719 条依赖，父模块时序 0 违规；随后 `make clean` 清理生成物。
+
+- `Makefile`：每个模块的 `.stamps/<module>.done` 依赖所有下级模块 stamp 与 RTL 文件；`make -jN` 自然按 DAG 就绪集并行。
+- `gen_deps_mk.py`：从 `module_dep_records.csv` 生成 `deps.mk`。
+  - 扫描 filelist 的 module 定义（去注释、名称过滤），得到模块到源码文件的 1:1 映射。
+  - 解析传递 `` `include ``，把 `.svh` 也加入依赖。
+  - 叶子模块同样生成依赖行（修复过漏掉叶子源码依赖的 bug）。
+  - 依赖图无环检查；437 行目标、6,649 条源码/头文件前置依赖（去重后 569 个文件）。
+- `analyze_module.py`：占位分析器；读取已存的下级结果，聚合后写入 SQLite；若下级未完成则报错退出。
+- `schema.sql`：`module_deps`、`module_analysis`、`meta` 三张表；WAL 模式。
+- 验证：
+  - 437 行分析、719 条依赖、0 个时序违规（父模块 started_at >= 子模块 finished_at）。
+  - 196 个叶子、12 层、根在第 11 层。
+  - 二次 `make -j8` 无操作；删除 `lcrc_unit` stamp 只重跑 14 个模块；改 `lcrc_unit.sv` 触发 14 个；改 `bcmmod48.sv` 触发 15 个；改共享头文件触发 416 个。
+
+** RTL 源文件依赖
+
+- 需求：RTL 更新时自动刷新分析结果。
+- 实现：每个模块 stamp 依赖其定义 `.sv` 及传递 include 的 `.svh`。
+- filelist 路径经 `realpath` 规范化（`~/works` 是 `~/.data/works` 的符号链接），Make 按规范路径检查 mtime。
+- 若模块定义迁移文件，重新生成 `deps.mk`（`make -B deps.mk`）。
+
+** 宏展开与注解
+
+- 预处理命令：
+
+#+begin_src bash
+slang -E --preprocess-source -I <src> <file.sv>
+#+end_src
+
+- 为保留展开前内容，给本地 slang 驱动增加 `--annotate-macros`：
+  - 对宏展开 token 输出行内注释：`/*[file.sv:line] 原始调用文本 */ 展开结果`
+  - 嵌套宏输出最外层调用原文；多行调用折叠空白。
+- 示例：
+  - `parameter NW = /*[pex16_lcrc_unit.sv:40] `pex16_CX_NW */ 16`
+  - `pex16_tmgr_max3(P_MAXTAG, ...)` 展开为嵌套条件表达式
+  - `` `pex16_CX_LOGBASE2(`pex16_CX_NHQ) `` 内层先展开成 1，再代入外层
+- 注解 pp 文件：`out/pp/*.pp.sv`；注解数分别为 108/413/7/7/23。
+- 注意：`-E` 只做文本替换，不做常量折叠；`NVF` 等 parameter 保持符号。
+
+** netlist JSON / DOT / expand-operations
+
+- `out/netlist.json`：JSON v4，942MB，1,227,327 节点、1,952,184 边，634 个文件表项。
+- 节点类型：Assignment 519,984；Constant 281,907；Port 173,550；Merge 113,663；Conditional 76,575；State 45,011；Variable 15,166；Case 1,471。
+- `--load-netlist` 跳过编译，只反序列化图；仍要解析 942MB JSON。
+- `--netlist-dot` 生成扁平 DOT；示例 RTL/DOT/PNG 在 `out/dot_example2.*`。
+- `--expand-operations` 只增加 Operation 节点，不改变位级 fan-in；顶层 `?:` 通常不会生成 Operation。
+
+** 参数与 generate
+
+- 参数：
+  - 每个实例的 `body.parameters` 自带有效值与 `isOverridden`；实测同值 override 仍标记为 True。
+  - netlist JSON 不保存命名参数；`slang-report --ast-json` 有值但无 override 标志。
+  - 尚无参数报告脚本；计划生成 `out/params/instance_parameters.csv` 与聚合统计。
+  - override 表达式原文在例化语法中，不在 ParameterSymbol 上。
+- generate：
+  - if/case generate 在 elaboration 时求常量条件，选分支；未选分支标记 `isUninstantiated`，不构建内部实例。
+  - for generate 两遍展开：先收集 genvar 索引（检查未知位、重复），再为每个索引建 GenerateBlockSymbol；每块有同名 implicit localparam。
+  - 循环上限 `CompilationOptions.maxGenerateSteps`（默认 131072，CLI `--max-generate-steps`）。
+  - 只做结构展开，不执行 always/initial 的过程语句。
+
+* 问题与解决记录
+
+| 问题 | 根因 | 解决 |
+|---|---|---|
+| CPM 在线拉取 json/slang 超时 | 网络与仓库体积 | 浅克隆到本地，配置 `FETCHCONTENT_SOURCE_DIR_*` |
+| pyslang import 报缺少 nanobind backend | 运行时 backend 不在 PYTHONPATH | 加入构建树 `nanobind_backend` 目录 |
+| ctest 4/6，examples 缺 tabulate | 测试依赖未安装 | 安装 tabulate 并复制到测试 PYTHONPATH |
+| Python 枚举按位或后 setter 报错 | 结果为 int，setter 只收枚举 | slang 增加 `setFlagsBits` 绑定 |
+| DWC elaboration 失败 | 黑盒、层次常量、先用后声明 | `--ignore-unknown-modules`、`--allow-hierarchical-const`、`--allow-use-before-declare` |
+| 层次报告出现 0 端口 interface | 遍历了所有 InstanceSymbol | 按 `isInterface` 过滤，只保留 module |
+| 模块依赖图出现多个根 | 裁剪中间 building block 切断了子树 | 裁剪后仅保留从顶层可达的节点与边 |
+| 叶子模块 RTL 改动不触发重建 | 只为有下级模块生成目标行 | 为全部 437 个模块生成源码依赖行 |
+| 宏展开结果丢失调用原文 | `-E` 只输出展开后的 token | slang 驱动新增 `--annotate-macros` |
+| `make -W` 测试无效果 | `~/works` 是符号链接，路径未规范化 | filelist 路径使用 realpath |
+| 改共享头文件触发 416 个模块重建 | 传递 include 依赖真实存在 | 语义正确；如需缩小可关闭 include 闭包 |
+| 942MB netlist JSON 加载慢 | JSON 体积大 | 目前接受；后续可评估二进制格式或按需加载 |
+
+* 代码改动清单
+
+** slang 本地补丁
+
+1. `bindings/python/CompBindings.cpp`
+
+增加 `setFlagsBits`，绕过 Python 枚举按位或得到 int 的问题：
+
+#+begin_src cpp
+.def("setFlagsBits",
+     [](CompilationOptions& self, uint64_t bits) {
+         self.flags = bitmask<CompilationFlags>(CompilationFlags(bits));
+     }, "bits"_a)
+#+end_src
+
+2. `include/slang/driver/Driver.h`
+
+新增预处理输出标志：
+
+#+begin_src cpp
+AnnotateMacros = 1 << 5
+#+end_src
+
+并更新 `SLANG_BITMASK(PreprocessOutputFlags, AnnotateMacros)`。
+
+3. `source/driver/Driver.cpp`
+
+在 `runPreprocessor` 中检测宏展开 token，向输出插入原始调用注释：
+
+- 通过 `SourceManager::getExpansionRange` 向上追溯最外层宏调用。
+- 提取原文件区间文本，折叠空白，转义 `*/`。
+- 输出格式：` /*[<file>:<line>] <invocation> */ `。
+
+4. `tools/driver/slang_main.cpp`
+
+新增 CLI 选项 `--annotate-macros`，设置对应 flag。
+
+** 自研脚本
+
+| 脚本 | 位置 | 作用 |
+|---|---|---|
+| hierarchy_pyslang.py | scripts/hierarchy_pyslang.py | pyslang 自解析、elaborate，输出实例层次 JSON |
+| hierarchy_from_ports.py | scripts/hierarchy_from_ports.py | 从 slang-report 端口路径反推层次（备选） |
+| gen_module_dep.py | scripts/gen_module_dep.py | 全量/裁剪模块依赖 DOT |
+| gen_module_dep_pruned.py | scripts/gen_module_dep_pruned.py | building block 裁剪、单根、比例自适应 |
+| analysis/Makefile | scripts/analysis/Makefile | make -j 自底向上调度，支持 WORKDIR |
+| analysis/gen_deps_mk.py | scripts/analysis/gen_deps_mk.py | 生成模块/源码/include 依赖 |
+| analysis/analyze_module.py | scripts/analysis/analyze_module.py | 占位分析器 + SQLite 写入 |
+| analysis/schema.sql | scripts/analysis/schema.sql | 分析数据库 schema |
+
+迁移状态：以上脚本已迁入本目录。层次/依赖图脚本以当前目录作为工作区（读取/写入 `out/`）；分析框架通过 `WORKDIR` 指向工作区。原始测试数据与产物仍保留在 `/Users/zh0019/tmp/slang-netlist`。
+
+* 验证数据与产物
+
+| 项目 | 结果 |
+|---|---|
+| ctest | 6/6 通过 |
+| DWC elaboration | 0 errors |
+| 模块实例 | 1,627 |
+| 模块数/依赖边 | 437 / 719 |
+| building blocks | 33 |
+| 绘制图 | 401 节点 / 427 边，唯一根 |
+| deps.mk | 437 行、6,649 条源码前置依赖（去重 569 个文件） |
+| 分析 SQLite | 437 行、0 时序违规 |
+| netlist | 1,227,327 节点 / 1,952,184 边，942MB |
+| 宏注解 pp | 5 个文件，558 处注解 |
+
+* 待办事项
+
+** 分析器
+- [ ] 用真实模块分析替换 `placeholder_result()`。
+- [ ] 在“一次 elaborate”与“逐模块重新 elaborate”之间选定架构；优先一次导出模块级产物或使用 netlist save/load。
+- [ ] 增加分析结果版本号与失效策略（分析器逻辑、RTL、依赖变化）。
+
+** 参数与宏
+- [ ] 新增 `report_params.py`：实例参数有效值 + isOverridden + 聚合统计。
+- [ ] 如需 override 表达式原文，解析实例语法节点，而非 ParameterSymbol。
+- [ ] 评估头文件依赖导致的 416 模块重建是否可接受；可选 `--no-include-closure`。
+
+** pyslang / netlist
+- [ ] 为 pyslang_netlist 增加 NetlistSerializer 绑定（save/load）。
+- [ ] 增加 NetlistDiagnostics、DOT、寄存器/报表格式化绑定，或继续调用 CLI。
+- [ ] 评估 Python 内 build netlist 的稳定性与内存占用。
+
+** 仓库与工具
+- [X] 把 tmp 下的自研脚本迁入本仓库 `scripts/`。
+- [ ] 为迁移后的脚本补充自动化运行示例与回归测试；当前分析框架已支持 `WORKDIR`。
+- [X] 决定 vendored 源代码的版本管理方式：`src/` 快照 + cache 完整 clone +
+  local snapshot/patch + lock。
+- [ ] 如需在 submodule 内做本地修改，扩展 `vendor.py` 单独跟踪 submodule patch。
+- [ ] 重新生成 DWC 测试报告，纳入单根修复和宏注解结果。
+- [ ] 为 workbook 中的命令建立可执行脚本，减少手工步骤。
+
+* 风险与注意事项
+
+- **重复 elaboration**：pyslang 每个进程独立 parse/elaborate；逐模块调用会重复展开 673 个文件，成本高。
+- **路径规范化**：filelist 路径经 realpath 后与符号链接路径不同；Make 的 `-W` 等操作要使用规范路径。
+- **netlist JSON 体积**：942MB，加载耗时和内存高；`--expand-operations` 会进一步增大。
+- **惰性 AST**：不遍历可能只物化部分 AST；netlist build 前必须先 `VisitAll`、freeze、analyze、unfreeze。
+- **宏注解**：只保留调用点原文，不保留展开中间态；条件 include 是保守解析。
+- **generate 边界**：只做结构展开，过程语句不执行；顶层 `?:` 的 Operation 展开受限。
+- **嵌套 git 仓库**：`src/` 内不保留 `.git`；版本由 `vendor/vendor.lock.json`、
+  `vendor/patches/` 和 `scripts/vendor.py` 管理，历史在
+  `~/.cache/slang-mhdlc/vendor`。
+- **vendor 更新**：`src/` 是权威副本；升级前先 `status`，未快照的修改由
+  `update` 自动 snapshot；冲突未解决时不会改动 `src/`。
+
+* 快速命令参考
+
+** 构建
+
+#+begin_src bash
+cmake -S slang-netlist -B slang-netlist/build -G Ninja -DSLANG_INCLUDE_TOOLS=ON
+cmake --build slang-netlist/build --target slang-netlist slang-report -j 8
+cmake --build slang-netlist/build --target docs
+ctest --test-dir slang-netlist/build
+#+end_src
+
+** 预处理与注解
+
+#+begin_src bash
+slang -E --preprocess-source --annotate-macros -I <src> <file.sv> > <file>.pp.sv
+#+end_src
+
+** netlist
+
+#+begin_src bash
+slang-netlist <file.sv> --expand-operations --netlist-dot <out.dot>
+slang-netlist <file.sv> --save-netlist <out.json>
+slang-netlist --load-netlist <out.json> --find '<glob>'
+#+end_src
+
+** 分析框架
+
+#+begin_src bash
+# 从仓库运行，WORKDIR 指向包含 out/ 与 filelist 的数据工作区
+make -C scripts/analysis WORKDIR=/path/to/work -j8
+make -C scripts/analysis WORKDIR=/path/to/work -j8 -W /path/to/module.sv
+make -C scripts/analysis clean
+#+end_src
+
+** Vendored 源码
+
+#+begin_src bash
+python3 scripts/vendor.py status
+python3 scripts/vendor.py init slang
+python3 scripts/vendor.py update slang --ref v11.0.1
+python3 scripts/vendor.py continue slang
+python3 scripts/vendor.py abort slang
+python3 scripts/vendor.py check
+#+end_src
+
+** 层次与依赖图
+
+#+begin_src bash
+# 在数据工作区中执行（脚本读取/写入当前目录的 out/）
+cd /path/to/work
+python3 <repo>/scripts/hierarchy_pyslang.py <src_root> DWC_pcie_ctl.local.f \
+        --top pex16_DWC_pcie_ctl --json out/hierarchy.json
+python3 <repo>/scripts/gen_module_dep.py
+python3 <repo>/scripts/gen_module_dep_pruned.py
+#+end_src
+
+* 附录：关键源码位置
+
+| 主题 | 文件 |
+|---|---|
+| Lexer | include/slang/parsing/Lexer.h、source/parsing/Lexer.cpp |
+| Preprocessor | include/slang/parsing/Preprocessor.h、source/parsing/Preprocessor*.cpp |
+| Parser | include/slang/parsing/Parser.h、ParserBase.h、source/parsing/Parser*.cpp |
+| 语法节点生成 | scripts/syntax.txt、scripts/syntax_gen.py、build/.../syntax/AllSyntax.h |
+| 语法事实/优先级 | include/slang/syntax/SyntaxFacts.h、source/syntax/SyntaxFacts.cpp |
+| Elaboration 入口 | source/ast/Compilation.cpp、source/ast/Scope.cpp |
+| 实例/参数 | include/slang/ast/symbols/InstanceSymbols.h、ParameterSymbols.h |
+| generate 展开 | source/ast/symbols/BlockSymbols.cpp、source/ast/Scope.cpp |
+| AnalysisManager | include/slang/analysis/AnalysisManager.h、AnalyzedProcedure.h |
+| Driver/ValueDriver | include/slang/analysis/DriverTracker.h、ValueDriver.h |
+| Netlist 构建 | include/netlist/NetlistGraph.hpp、source/*.cpp |
+| Netlist 序列化 | include/netlist/NetlistSerializer.hpp、source/NetlistSerializer.cpp |
+| Netlist DOT | include/netlist/NetlistDot.hpp |
+| pyslang 绑定 | bindings/python/*.cpp；pyslang_netlist 位于 slang-netlist/bindings/python |
+| 本地补丁 | vendor/patches/slang/local.patch；涉及 slang/bindings/python/CompBindings.cpp、slang/driver/Driver.*、tools/driver/slang_main.cpp |
