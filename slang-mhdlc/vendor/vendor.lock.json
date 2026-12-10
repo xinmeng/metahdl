@@ -8,8 +8,8 @@
       "ref": "6122956",
       "dest": "src/slang-netlist",
       "branch": "mhdlc/local",
-      "localTree": "759398a1b40553e0e8313305acbb0989f6f399da",
-      "patch": null
+      "localTree": "8bc269fee8dfa969d351e68990f394b72a85dde0",
+      "patch": "vendor/patches/slang-netlist/local.patch"
     },
     "slang": {
       "url": "https://github.com/MikePopoloski/slang.git",
@@ -17,7 +17,7 @@
       "ref": "0d63890",
       "dest": "src/slang",
       "branch": "mhdlc/local",
-      "localTree": "6b6f8181274bf96ace14db6c6a63538ec409f4f8",
+      "localTree": "89a2930f16f0e3629c7a191aa5929887de8f4537",
       "patch": "vendor/patches/slang/local.patch"
     },
     "json": {

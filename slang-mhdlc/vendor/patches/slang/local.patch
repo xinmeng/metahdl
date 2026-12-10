@@ -1,8 +1,28 @@
 diff --git a/bindings/python/CompBindings.cpp b/bindings/python/CompBindings.cpp
-index 77d26408f..192fc5f88 100644
+index 77d26408f..d70202de7 100644
 --- a/bindings/python/CompBindings.cpp
 +++ b/bindings/python/CompBindings.cpp
-@@ -189,6 +189,11 @@ void registerCompilation(nb::module_& m, nb::module_& ast, nb::module_& driver)
+@@ -5,6 +5,9 @@
+ //------------------------------------------------------------------------------
+ #include "pyslang.h"
+ 
++#include <string>
++#include <vector>
++
+ #include "slang/analysis/AnalysisManager.h"
+ #include "slang/ast/Compilation.h"
+ #include "slang/ast/ScriptSession.h"
+@@ -157,7 +160,8 @@ void registerCompilation(nb::module_& m, nb::module_& ast, nb::module_& driver)
+         .value("IncludeDirectives", PreprocessOutputFlags::IncludeDirectives)
+         .value("ObfuscateIds", PreprocessOutputFlags::ObfuscateIds)
+         .value("UseFixedObfuscationSeed", PreprocessOutputFlags::UseFixedObfuscationSeed)
+-        .value("IncludeSourceInfo", PreprocessOutputFlags::IncludeSourceInfo);
++        .value("IncludeSourceInfo", PreprocessOutputFlags::IncludeSourceInfo)
++        .value("AnnotateMacros", PreprocessOutputFlags::AnnotateMacros);
+ 
+     nb::enum_<MinTypMax>(ast, "MinTypMax")
+         .value("Min", MinTypMax::Min)
+@@ -189,6 +193,11 @@ void registerCompilation(nb::module_& m, nb::module_& ast, nb::module_& driver)
      nb::class_<CompilationOptions>(ast, "CompilationOptions")
          .def(nb::init<>())
          .def_rw("flags", &CompilationOptions::flags)
@@ -14,6 +34,72 @@ index 77d26408f..192fc5f88 100644
          .def_rw("maxInstanceDepth", &CompilationOptions::maxInstanceDepth)
          .def_rw("maxCheckerInstanceDepth", &CompilationOptions::maxCheckerInstanceDepth)
          .def_rw("maxGenerateSteps", &CompilationOptions::maxGenerateSteps)
+@@ -358,6 +367,21 @@ void registerCompilation(nb::module_& m, nb::module_& ast, nb::module_& driver)
+                 return self.parseCommandLine(arg, parseOptions);
+             },
+             "arg"_a, "parseOptions"_a = CommandLine::ParseOptions{})
++        .def(
++            "parseCommandLine",
++            [](Driver& self, std::vector<std::string> args,
++               CommandLine::ParseOptions parseOptions) {
++                std::vector<const char*> argv;
++                argv.reserve(args.size());
++                for (auto const& arg : args)
++                    argv.push_back(arg.c_str());
++                parseOptions.ignoreProgramName = true;
++                return self.parseCommandLine(static_cast<int>(argv.size()), argv.data(),
++                                             parseOptions);
++            },
++            "args"_a, "parseOptions"_a = CommandLine::ParseOptions{})
++        .def_prop_ro("numThreads",
++                     [](Driver const& self) { return self.options.numThreads; })
+         .def("processCommandFiles", &Driver::processCommandFiles, "fileName"_a, "makeRelative"_a,
+              "separateUnit"_a)
+         .def("processOptions", &Driver::processOptions, "checkFiles"_a = true)
+diff --git a/bindings/python/SyntaxBindings.cpp b/bindings/python/SyntaxBindings.cpp
+index 7e43ebb92..6fbba0ec3 100644
+--- a/bindings/python/SyntaxBindings.cpp
++++ b/bindings/python/SyntaxBindings.cpp
+@@ -10,6 +10,7 @@
+ #include "slang/parsing/LexerFacts.h"
+ #include "slang/parsing/Parser.h"
+ #include "slang/parsing/Preprocessor.h"
++#include "slang/parsing/PreprocessorMetadata.h"
+ #include "slang/syntax/CSTSerializer.h"
+ #include "slang/syntax/SyntaxNode.h"
+ #include "slang/syntax/SyntaxPrinter.h"
+@@ -494,6 +495,20 @@ void registerSyntax(nb::module_& syntax, nb::module_& parsing) {
+         .def_prop_ro("options", &SyntaxTree::options)
+         .def_prop_ro("sourceLibrary", &SyntaxTree::getSourceLibrary)
+         .def("getIncludeDirectives", &SyntaxTree::getIncludeDirectives)
++        .def("get_macro_refs",
++             [](const SyntaxTree& self) {
++                 nb::list result;
++                 for (auto const& ref : self.getMacroRefs())
++                     result.append(nb::cast(ref));
++                 return result;
++             })
++        .def("get_defined_macros",
++             [](const SyntaxTree& self) {
++                 nb::list result;
++                 for (auto const* def : self.getDefinedMacros())
++                     result.append(nb::cast(def, byrefint, nb::cast(&self)));
++                 return result;
++             })
+         .def_static("getDefaultSourceManager", &SyntaxTree::getDefaultSourceManager, byref)
+         .def("validate", &SyntaxTree::validate)
+         .def(
+@@ -509,6 +524,10 @@ void registerSyntax(nb::module_& syntax, nb::module_& parsing) {
+             "Convert this syntax tree to JSON string with optional formatting "
+             "mode");
+ 
++    nb::class_<parsing::MacroRefMetadata>(m, "MacroRef")
++        .def_ro("syntax", &parsing::MacroRefMetadata::syntax, byrefint)
++        .def_ro("definition", &parsing::MacroRefMetadata::definition, byrefint);
++
+     nb::class_<CommentHandler> commentHandler(m, "CommentHandler");
+     commentHandler.def(nb::init<>())
+         .def(nb::init<CommentHandler::Kind, std::string_view>(), "kind"_a, "endRegion"_a)
 diff --git a/include/slang/driver/Driver.h b/include/slang/driver/Driver.h
 index 0f9cff2a3..fecc13013 100644
 --- a/include/slang/driver/Driver.h

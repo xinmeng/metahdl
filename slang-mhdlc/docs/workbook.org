@@ -654,3 +654,94 @@ python3 <repo>/scripts/gen_module_dep_pruned.py
 | Netlist DOT | include/netlist/NetlistDot.hpp |
 | pyslang 绑定 | bindings/python/*.cpp；pyslang_netlist 位于 slang-netlist/bindings/python |
 | 本地补丁 | vendor/patches/slang/local.patch；涉及 slang/bindings/python/CompBindings.cpp、slang/driver/Driver.*、tools/driver/slang_main.cpp |
+
+* slang-mhdlc-py：交互式 Shell 与 NDJSON Server
+
+本节记录 `slang_mhdlc_py` 分支工作：把一次 build 的结果留在 Python 进程内，用交互式 shell
+或 NDJSON 服务反复查询网表。代码在 `slang-mhdlc/src/slang-netlist/python/slang_mhdlc_py/`。
+
+** 功能
+
+- `DesignSession.build()` 依次执行 parse、elaborate、freeze、analysis 与 `graph.build`，
+  各阶段耗时记入 `session.timings`；Driver、Compilation、AnalysisManager、NetlistGraph
+  全部保留，查询不再重新 elaborate。
+- 三种前端：
+  - 本地 REPL：`slang-mhdlc-py <compile args> --interactive`，默认 `IPython.embed`，
+    `--plain` 或导入失败时退回 `code.interact` + readline 历史；命名空间含 `s`、`graph`、
+    `compilation`、`analysis_manager`、`driver` 及全部查询同名 helper。
+  - NDJSON server：`--server --socket PATH [--listen HOST:PORT] [--allow-eval]`，
+    `ThreadingUnixStreamServer` + 全局锁把 pyslang 调用串行化。
+  - 客户端：`--attach PATH --interactive`（远程 REPL）或
+    `--attach PATH <method> '{json}'`（一次性调用，输出 JSON）。
+- 协议（`protocol.py`，`PROTOCOL_VERSION = 1`）：逐行 NDJSON，一请求一响应并回带 `id`；
+  启动打印 ready 行 `{"event":"ready","socket":...,"pid":...,"protocol":1}`；错误码
+  `invalid_params`、`not_found`、`unavailable`、`eval_disabled`、`internal`；单行请求上限
+  16MB（超限回错误但不断连）；socket 文件 0600、由 server 新建的父目录 0700；已存在且不是
+  socket 的路径拒绝接管（不删除原文件）；SIGINT/SIGTERM 与 `shutdown` 方法都优雅退出并删除
+  socket 文件（退出码 0）。
+- 客户端连接后先探测 `status` 校验协议版本，不匹配即关闭并报错。
+- `status` 按 spec §6.2 返回 `protocol`、`tool_version`（`importlib.metadata`，未以发行包安装时
+  为 `"unknown"`）、`top`、`ast_available`、`counts`、`build_options`、`timings`、
+  `elapsed_seconds`（timings 之和）。
+
+** 绑定新增
+
+| 仓库 | 文件 | 新增绑定 |
+|---|---|---|
+| slang | bindings/python/CompBindings.cpp | `Driver.parseCommandLine`（argv 列表与整串两种重载）、`Driver.numThreads` 只读属性、`PreprocessOutputFlags.AnnotateMacros` |
+| slang | bindings/python/SyntaxBindings.cpp | `SyntaxTree.get_macro_refs`、`SyntaxTree.get_defined_macros` |
+| slang-netlist | bindings/python/pyslang_netlist.cpp | `NetlistGraph.find_node_by_id`、`get_bit_drivers`、`file_table`、`filter_nodes`；节点 `ID`/`kind`/`path`/`bounds`/`in_edges`/`out_edges`/`get_source_location`；边 `source`/`target`/`symbol_name`/`symbol_path`/`bounds`/`edge_kind`/`disabled`；`CombLoops`、`NetlistSerializer`（serialize/deserialize） |
+
+** Python 包与测试
+
+| 文件 | 作用 |
+|---|---|
+| `__init__.py`、`__main__.py` | 包入口，支持 `python -m slang_mhdlc_py` |
+| `cli.py` | 参数拆分与模式分派（`--interactive` / `--server` / `--attach` / `--load-netlist`） |
+| `session.py` | `DesignSession`、`BuildOptions`、`BuildError` |
+| `queries.py` | spec §6 全部查询方法（`METHODS` 表） |
+| `protocol.py` | 协议版本、错误码、`RpcError` |
+| `server.py` | Unix/TCP NDJSON server、socket 生命周期、`eval` |
+| `client.py` | `RemoteSession`、一次性调用 |
+| `shell.py`、`fmt.py` | REPL 命名空间/helper 与简单表格渲染 |
+| `noderef.py` | NodeRef/EdgeRef 构造与 target 解析 |
+
+- 打包：`pyproject.toml` 增加 `[project.scripts] slang-mhdlc-py = slang_mhdlc_py.cli:main`
+  与 `wheel.packages = ["python/slang_mhdlc_py"]`。
+- 测试：`tests/python/shell/`（12 个 `test_*.py`，fixtures 为 `basic.sv`/`macros.sv`/`generate.sv`），
+  ctest 名称 `python-shell-tests`（`unittest discover`，注入 PYTHONPATH 与
+  `SLANG_NETLIST_BIN`），当前 66 个用例。
+
+** --load-netlist 语义
+
+- `DesignSession.build([], load_netlist=...)` 用 `NetlistSerializer.deserialize` 装载图，
+  不建立 Driver/Compilation（`ast_available=False`）。
+- 可用：图查询 `find`、`node`、`drivers`、`loads`、`fan_in`/`fan_out`、`path`、
+  `sensitivity`、`constant_drivers`、`comb_loops`、`registers`、`ports`、`status`。
+- 需要 AST 的方法返回错误码 `unavailable`：`params`、`connections`、`hierarchy`、`macros`、
+  `scan_macro_uses`、`macro_expansion_at`、`print_syntax`、`source_at`。
+- `where` 只返回节点的 file/line/column（`macro` 为 null）。
+- `ports` 退回图信息：`direction`/`width` 取自 Port 节点，`type` 为 null，`connected` 近似为
+  “该 Port 节点存在入边或出边”。
+
+** 记录在案的偏差
+
+- 嵌套宏使用：vendored slang 只在 `Preprocessor` 顶层记录 `macroRefs`，宏体内的嵌套展开不
+  记录；因此 `scan_macro_uses(nested=...)` 由“实际展开过的宏定义体中的 directive token”推导
+  嵌套使用（`call_site` 是定义体内位置，`enclosing_macro` 是外层宏名）。`where` 的展开链跳过
+  `isMacroArgLoc` 的实参伪位置，避免产生指向 define 行且 `call_text` 为空的步骤；当前 buffer
+  取不到文本时回退到 fully-original 区间取原文。
+- generate 作用域遍历：`_find_instance`/`hierarchy` 递归 `GenerateBlock`/`GenerateBlockArray`，
+  用完整 `hierarchicalPath`（如 `top.g[0].u`）匹配；`depth` 只计实例层级，不计 generate 块。
+- `drivers` 同时接受两种 range 写法：`target.range`（spec §6.1）与作为兄弟字段的 `range`
+  （spec §6.2 与 §8.2 wire 示例）；`{"id": N}` 目标经 `find_node_by_id` 解析，要求节点有层次路径。
+
+** Vendored 快照
+
+本次工作收尾时执行 `python3 scripts/vendor.py snapshot slang slang-netlist`，
+`python3 scripts/vendor.py check` 对 9 个仓库全部 PASS：
+
+| 仓库 | base | localTree（快照后） | patch |
+|---|---|---|---|
+| slang | 0d63890389a0 | 89a2930f16f0e3629c7a191aa5929887de8f4537 | vendor/patches/slang/local.patch |
+| slang-netlist | 6122956f4a6a | 8bc269fee8dfa969d351e68990f394b72a85dde0 | vendor/patches/slang-netlist/local.patch |
