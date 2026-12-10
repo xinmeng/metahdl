@@ -1,5 +1,8 @@
 """Query implementations shared by shell, server and client."""
 
+import re
+from fnmatch import fnmatchcase
+
 import pyslang
 import pyslang_netlist
 
@@ -460,6 +463,338 @@ def hierarchy(session, scope=None, depth=None, include_interfaces=True,
     return {"instances": window, "truncated": truncated}
 
 
+def _loc_dict(sm, loc):
+    if loc is None or not loc:
+        return None
+    return {
+        "file": str(sm.getFileName(loc)),
+        "line": sm.getLineNumber(loc),
+        "column": sm.getColumnNumber(loc),
+    }
+
+
+def _range_text(sm, source_range):
+    start = source_range.start
+    end = source_range.end
+    text = str(sm.getSourceText(start.buffer))
+    return text[start.offset:end.offset]
+
+
+def _offset_of(text, line, column):
+    if line < 1:
+        raise RpcError("invalid_params", "line is 1-based")
+    offset = 0
+    current = 1
+    while current < line:
+        newline = text.find("\n", offset)
+        if newline < 0:
+            raise RpcError("invalid_params", "line out of range")
+        offset = newline + 1
+        current += 1
+    return offset + column
+
+
+def _macro_definitions(session):
+    sm = session.require_ast().sourceManager
+    definitions = {}
+    for tree in session.syntax_trees:
+        for macro in tree.get_defined_macros():
+            location = macro.directive.location
+            if not sm.isFileLoc(location):
+                continue
+            name = str(macro.name.valueText)
+            definitions.setdefault(name, []).append(location)
+    return definitions
+
+
+def _definition_before(sm, definitions, name, call_site):
+    found = None
+    for loc in definitions.get(name, ()):
+        try:
+            before = sm.isBeforeInCompilationUnit(loc, call_site)
+        except Exception:
+            before = None
+        if before:
+            found = loc
+    return _loc_dict(sm, sm.getFullyOriginalLoc(found)) if found else None
+
+
+def _macro_chain(session, loc):
+    sm = session.require_ast().sourceManager
+    definitions = _macro_definitions(session)
+    chain = []
+    current = loc
+    for _ in range(64):
+        if not (sm.isMacroLoc(current) or sm.isMacroArgLoc(current)):
+            break
+        name = str(sm.getMacroName(current))
+        call_range = sm.getExpansionRange(current)
+        written = sm.getFullyOriginalLoc(call_range.start)
+        expanded = sm.getFullyExpandedLoc(call_range.start)
+        chain.append({
+            "macro": name,
+            "call_site": _loc_dict(sm, written),
+            "expanded_at": _loc_dict(sm, expanded),
+            "call_text": _range_text(sm, call_range),
+            "definition": _definition_before(sm, definitions, name,
+                                             call_range.start),
+        })
+        current = sm.getExpansionLoc(current)
+    return chain
+
+
+def _expanded_definitions(session):
+    sm = session.source_manager
+    keys = set()
+    for tree in session.syntax_trees:
+        for ref in tree.get_macro_refs():
+            loc = ref.definition.directive.location
+            keys.add((str(loc.buffer), loc.offset))
+    return keys
+
+
+def _body_call_text(body, start):
+    text = str(body[start].rawText)
+    depth = 0
+    for token in body[start + 1:]:
+        raw = str(token.rawText)
+        text += raw
+        if raw == "(":
+            depth += 1
+        elif raw == ")":
+            depth -= 1
+            if depth == 0:
+                break
+    return text
+
+
+def _nested_uses(session, definitions, expanded_defs):
+    sm = session.source_manager
+    for tree in session.syntax_trees:
+        for macro in tree.get_defined_macros():
+            def_loc = macro.directive.location
+            if not sm.isFileLoc(def_loc):
+                continue
+            if (str(def_loc.buffer), def_loc.offset) not in expanded_defs:
+                continue
+            body = list(macro.body)
+            for index, token in enumerate(body):
+                if token.kind != pyslang.parsing.TokenKind.Directive:
+                    continue
+                name = _usage_macro_name(token)
+                if name not in definitions:
+                    continue
+                yield {
+                    "name": name,
+                    "token": token,
+                    "enclosing": str(macro.name.valueText),
+                    "call_text": _body_call_text(body, index),
+                }
+
+
+def _usage_ref_at(session, buffer_id, offset):
+    for tree in session.syntax_trees:
+        for ref in tree.get_macro_refs():
+            if ref.syntax.kind != pyslang.syntax.SyntaxKind.MacroUsage:
+                continue
+            source_range = ref.syntax.sourceRange
+            if source_range.start.buffer != buffer_id:
+                continue
+            if source_range.start.offset <= offset <= source_range.end.offset:
+                return ref
+    return None
+
+
+def macros(session, file=None):
+    session.require_ast()
+    sm = session.source_manager
+    items = []
+    seen = set()
+    for tree in session.syntax_trees:
+        for macro in tree.get_defined_macros():
+            loc = macro.directive.location
+            if not sm.isFileLoc(loc):
+                continue
+            name = str(macro.name.valueText)
+            path = str(sm.getFileName(loc))
+            if file is not None and not fnmatchcase(path, file):
+                continue
+            key = (name, path, sm.getLineNumber(loc))
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({
+                "name": name,
+                "file": path,
+                "line": sm.getLineNumber(loc),
+                "column": sm.getColumnNumber(loc),
+                "text": _syntax_text(macro),
+            })
+    items.sort(key=lambda item: (item["file"], item["line"]))
+    return {"macros": items}
+
+
+def _matcher(pattern, match):
+    if match == "wildcard":
+        return lambda name: fnmatchcase(name, pattern)
+    if match == "regex":
+        compiled = re.compile(pattern)
+        return lambda name: compiled.fullmatch(name) is not None
+    raise RpcError("invalid_params", "match must be 'wildcard' or 'regex'")
+
+
+def _usage_macro_name(token):
+    # Macro-usage tokens keep the leading backtick in valueText
+    # (Preprocessor::findMacro strips it the same way).
+    name = str(token.valueText)
+    if name.startswith("`"):
+        name = name[1:]
+    if name.startswith("\\"):
+        name = name[1:]
+    return name
+
+
+def scan_macro_uses(session, pattern, match="wildcard", file=None,
+                    nested="exclude", limit=DEFAULT_LIMIT, offset=0):
+    if nested not in ("exclude", "only", "include"):
+        raise RpcError("invalid_params",
+                       "nested must be 'exclude', 'only' or 'include'")
+    session.require_ast()
+    sm = session.source_manager
+    matches = _matcher(pattern, match)
+    items = []
+    seen = set()
+
+    def add(name, written, definition, call_text, is_nested, enclosing):
+        path = str(sm.getFileName(written))
+        if file is not None and not fnmatchcase(path, file):
+            return
+        key = (name, path, sm.getLineNumber(written),
+               sm.getColumnNumber(written),
+               None if definition is None else definition["line"])
+        if key in seen:
+            return
+        seen.add(key)
+        items.append({
+            "name": name,
+            "call_site": {
+                "file": path,
+                "line": sm.getLineNumber(written),
+                "column": sm.getColumnNumber(written),
+            },
+            "definition": definition,
+            "call_text": call_text,
+            "nested": is_nested,
+            "enclosing_macro": enclosing,
+        })
+
+    for tree in session.syntax_trees:
+        for ref in tree.get_macro_refs():
+            if ref.syntax.kind != pyslang.syntax.SyntaxKind.MacroUsage:
+                continue
+            usage = ref.syntax.directive.location
+            name = _usage_macro_name(ref.syntax.directive)
+            if not matches(name):
+                continue
+            is_nested = bool(sm.isMacroLoc(usage) or sm.isMacroArgLoc(usage))
+            if nested == "exclude" and is_nested:
+                continue
+            if nested == "only" and not is_nested:
+                continue
+            written = sm.getFullyOriginalLoc(usage)
+            definition = ref.definition.directive.location
+            definition_dict = _loc_dict(
+                sm, sm.getFullyOriginalLoc(definition))
+            add(name, written, definition_dict, _syntax_text(ref.syntax),
+                is_nested,
+                str(sm.getMacroName(usage)) if is_nested else None)
+
+    if nested != "exclude":
+        definitions = _macro_definitions(session)
+        expanded = _expanded_definitions(session)
+        for use in _nested_uses(session, definitions, expanded):
+            if not matches(use["name"]):
+                continue
+            written = use["token"].location
+            definition = _definition_before(sm, definitions, use["name"],
+                                            written)
+            add(use["name"], written, definition, use["call_text"], True,
+                use["enclosing"])
+
+    items.sort(key=lambda item: (item["call_site"]["file"],
+                                 item["call_site"]["line"],
+                                 item["call_site"]["column"]))
+    window, truncated = _window(items, limit, offset)
+    return {"uses": window, "truncated": truncated}
+
+
+def macro_expansion_at(session, file, line, column=0):
+    sm = session.source_manager
+    buffer_id = session.buffer_id_for_path(file)
+    text = str(sm.getSourceText(buffer_id))
+    offset = _offset_of(text, line, column)
+    ref = _usage_ref_at(session, buffer_id, offset)
+    if ref is None:
+        return {"is_macro": False, "chain": []}
+    definitions = _macro_definitions(session)
+    name = _usage_macro_name(ref.syntax.directive)
+    loc = ref.syntax.directive.location
+    chain = [{
+        "macro": name,
+        "call_site": _loc_dict(sm, sm.getFullyOriginalLoc(loc)),
+        "expanded_at": _loc_dict(sm, sm.getFullyExpandedLoc(loc)),
+        "call_text": _syntax_text(ref.syntax),
+        "definition": _definition_before(sm, definitions, name, loc),
+    }]
+    return {"is_macro": True, "chain": chain}
+
+
+def where(session, target):
+    graph = session.graph
+    node_obj = resolve_target(graph, target)[0]
+    ref = node_ref(graph, node_obj)
+    if not session.ast_available:
+        return {"node": ref, "source": ref["location"], "macro": None}
+    sm = session.source_manager
+    loc = node_obj.get_source_location()
+    if loc is None or not loc:
+        return {"node": ref, "source": ref["location"], "macro": None}
+    chain = _macro_chain(session, loc)
+    source = _loc_dict(sm, sm.getFullyExpandedLoc(loc) if chain else loc)
+    return {"node": ref, "source": source, "macro": chain or None}
+
+
+def source_at(session, file, line, column=0, radius=0):
+    sm = session.source_manager
+    buffer_id = session.buffer_id_for_path(file)
+    text = str(sm.getSourceText(buffer_id))
+    lines = text.splitlines()
+    if line < 1 or line > len(lines) + 1:
+        raise RpcError("invalid_params", "line out of range")
+    low = max(0, line - 1 - radius)
+    high = min(len(lines), line + radius)
+    return {"text": "\n".join(lines[low:high])}
+
+
+def print_syntax(session, scope=None, expand_macros=True):
+    session.require_ast()
+    printer = pyslang.syntax.SyntaxPrinter(session.source_manager)
+    printer.setExpandMacros(bool(expand_macros))
+    printer.setIncludeTrivia(True)
+    node = None
+    if scope is not None:
+        inst = _find_instance(session, scope)
+        node = inst.definition.syntax
+        if node is None:
+            node = inst.syntax
+    if node is not None:
+        printer.print(node)
+    else:
+        for tree in session.syntax_trees:
+            printer.print(tree)
+    return {"text": printer.str()}
+
+
 def _glob(text, pattern):
     from fnmatch import fnmatchcase
     return fnmatchcase(text, pattern)
@@ -482,4 +817,10 @@ METHODS = {
     "params": params,
     "connections": connections,
     "hierarchy": hierarchy,
+    "macros": macros,
+    "scan_macro_uses": scan_macro_uses,
+    "macro_expansion_at": macro_expansion_at,
+    "where": where,
+    "source_at": source_at,
+    "print_syntax": print_syntax,
 }
