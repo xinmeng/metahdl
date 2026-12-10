@@ -26,7 +26,7 @@
       "ref": "55f9368",
       "dest": "src/json",
       "branch": "mhdlc/local",
-      "localTree": null,
+      "localTree": "1eb780542e829bf1615828ed0d5f407497bbce7b",
       "patch": null
     },
     "doxygen-awesome-css": {
@@ -35,7 +35,7 @@
       "ref": "d52eafe",
       "dest": "src/doxygen-awesome-css",
       "branch": "mhdlc/local",
-      "localTree": null,
+      "localTree": "5dc7b8803ee1a2da43ae7a1ad12ebc86742988c3",
       "patch": null
     },
     "boost_regex": {
@@ -44,7 +44,7 @@
       "ref": "2b3ac08",
       "dest": "src/boost_regex",
       "branch": "mhdlc/local",
-      "localTree": null,
+      "localTree": "d2f0f7b19eb367e786640b18386baf8c901beee2",
       "patch": null
     },
     "catch2": {
@@ -53,7 +53,7 @@
       "ref": "b670de4f",
       "dest": "src/catch2",
       "branch": "mhdlc/local",
-      "localTree": null,
+      "localTree": "510e8727ec4a06c47be1b2e2804911943005c0f8",
       "patch": null
     },
     "fmt": {
@@ -62,7 +62,7 @@
       "ref": "407c905e",
       "dest": "src/fmt",
       "branch": "mhdlc/local",
-      "localTree": null,
+      "localTree": "07e6ac840f6697f4a83181d249a4c6aaf23b374e",
       "patch": null
     },
     "nanobind": {
@@ -71,7 +71,7 @@
       "ref": "db4827f",
       "dest": "src/nanobind",
       "branch": "mhdlc/local",
-      "localTree": null,
+      "localTree": "a655aba8b5991f6e6d85a3df1f591088c102a75f",
       "patch": null
     },
     "tomlplusplus": {
@@ -80,7 +80,7 @@
       "ref": "3017243",
       "dest": "src/tomlplusplus",
       "branch": "mhdlc/local",
-      "localTree": null,
+      "localTree": "f566f1b23e28cc6afcb9a124ad5422282c3a8156",
       "patch": null
     }
   }

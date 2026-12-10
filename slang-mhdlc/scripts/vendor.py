@@ -140,6 +140,17 @@ class Vendor:
             raise VendorError(f"[{name}] commit not found: {rev}")
         return self._commit_of(name, rev)
 
+    def _gitlink_paths(self, name, rev):
+        proc = self._repo_git(name, ["ls-tree", "-r", "-z", rev])
+        paths = []
+        for entry in proc.stdout.split("\0"):
+            if not entry:
+                continue
+            meta, path = entry.split("\t", 1)
+            if meta.split()[0] == "160000":
+                paths.append(path)
+        return paths
+
     def _worktree_tree(self, name, work_tree, start_rev):
         fd, path = tempfile.mkstemp(prefix=f"vendor-{name}-", suffix=".index")
         os.close(fd)
@@ -147,7 +158,14 @@ class Vendor:
         index.unlink()
         try:
             self._repo_git(name, ["read-tree", start_rev], index_file=index)
-            self._repo_git(name, ["add", "-A"], work_tree=work_tree,
+            add_args = ["add", "-A"]
+            gitlinks = self._gitlink_paths(name, start_rev)
+            if gitlinks:
+                add_args.append("--")
+                add_args.append(".")
+                add_args.extend(
+                    f":(exclude,literal){path}" for path in gitlinks)
+            self._repo_git(name, add_args, work_tree=work_tree,
                            index_file=index, cwd=work_tree)
             return self._repo_git(
                 name, ["write-tree"], index_file=index).stdout.strip()

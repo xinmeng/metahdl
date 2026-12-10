@@ -206,6 +206,8 @@ class VendorTestCase(unittest.TestCase):
         src2 = ws2 / "src" / "foo"
         src2.parent.mkdir(parents=True)
         shutil.copytree(parent, src2, ignore=shutil.ignore_patterns(".git"))
+        (src2 / "ext" / "sub" / ".git").write_text(
+            "gitdir: ../../.git/modules/ext/sub\n")
         lock2 = ws2 / "vendor" / "vendor.lock.json"
         lock2.parent.mkdir(parents=True)
         lock2.write_text(json.dumps({

@@ -20,7 +20,7 @@
 - 自底向上分析框架已跑通：437 个模块、719 条模块依赖、SQLite 记录、增量重分析。
 - 自研脚本已迁入本仓库：层次/依赖图脚本在 `scripts/`，分析框架在 `scripts/analysis/`。
 - vendored 源码已建立 cache + lock + patch 更新机制：`scripts/vendor.py`，
-  本地改动固化在 `vendor/patches/`。
+  9 个仓库已初始化并通过 `check`，本地改动固化在 `vendor/patches/`。
 - 已为 slang 驱动增加宏展开注解选项，可输出带调用点原文注释的预处理文件。
 - 参数 override 报告、真实模块分析器、netlist 序列化 Python 绑定仍是待办。
 
@@ -50,6 +50,7 @@
 
 #+begin_example
 slang-mhdlc/
+├── .gitignore              # __pycache__ / *.pyc
 ├── src/
 │   ├── slang-netlist/      # 上游 jameshanlon/slang-netlist
 │   ├── slang/              # 上游 MikePopoloski/slang，本地有补丁
@@ -170,11 +171,23 @@ python3 scripts/vendor.py abort slang
   （构建产物属于预期行为）。
 - submodule 内容会随导出递归复制；submodule 内部的本地修改目前不作为
   父仓库 patch 捕获。
+- submodule 的 `.git` 元数据不进入快照/导出，只保留 submodule 文件内容。
 - cache 丢失后，可以从上游 clone、checkout `base`、应用 `local.patch`
   恢复；`src/` 本身仍是权威副本，也可以重新 `init`。
 - `status`/`check`/`snapshot`/`export` 可离线使用；`update` 需要网络。
 - 当前 slang 的本地改动保存在 `vendor/patches/slang/local.patch`：
   `setFlagsBits` 绑定、宏注解预处理、`--annotate-macros` 选项。
+
+*** 初始化与演练结果
+
+- 9 个仓库 `init` 完成，`check` 全部通过。
+- slang patch：4 个文件，+82/−2；`export slang` 后 4 个补丁文件的 SHA-256 不变。
+- 真实 no-op 升级：`update slang --ref 0d63890` 保持基线。
+- 真实冲突演练：在 cache 中构造 synthetic upstream commit 修改
+  `source/driver/Driver.cpp` 的同一区域，`update` 返回冲突、`src/slang`
+  校验和不变；`abort` 后状态清理，`check` 恢复通过。
+- 单元测试：12 个用例通过，覆盖 snapshot、二进制 patch、无冲突升级、
+  冲突暂停/继续、abort、patch 篡改、更新中保护、gitlink/submodule 目录。
 
 * 构建与运行环境
 
@@ -453,6 +466,8 @@ slang -E --preprocess-source -I <src> <file.sv>
 | `make -W` 测试无效果 | `~/works` 是符号链接，路径未规范化 | filelist 路径使用 realpath |
 | 改共享头文件触发 416 个模块重建 | 传递 include 依赖真实存在 | 语义正确；如需缩小可关闭 include 闭包 |
 | 942MB netlist JSON 加载慢 | JSON 体积大 | 目前接受；后续可评估二进制格式或按需加载 |
+| `git apply -3` 无法用 patch 直接合并 | 缺少 postimage blob | `snapshot` 成 commit 后用 cherry-pick/rebase |
+| vendored nanobind 快照失败 | 复制保留的 submodule `.git` 指向不存在的 gitdir | `_worktree_tree` 排除 base 中的 gitlink 路径，保留 gitlink；移除快照中的 `.git` 元数据 |
 
 * 代码改动清单
 
@@ -520,6 +535,9 @@ AnnotateMacros = 1 << 5
 | 分析 SQLite | 437 行、0 时序违规 |
 | netlist | 1,227,327 节点 / 1,952,184 边，942MB |
 | 宏注解 pp | 5 个文件，558 处注解 |
+| vendor 单测 | 12 个用例通过（临时 Git 仓库） |
+| vendor 初始化 | 9 个仓库 `check` 全部通过 |
+| vendor 真实演练 | no-op update、export slang/fmt、synthetic conflict + abort，src 不变 |
 
 * 待办事项
 
