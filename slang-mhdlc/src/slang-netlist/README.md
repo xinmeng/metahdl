@@ -202,3 +202,22 @@ guidelines](https://github.com/jameshanlon/slang-netlist/blob/main/CONTRIBUTING.
 ## License
 
 Slang Netlist is licensed under the MIT license. See [LICENSE](LICENSE) for details.
+
+## Interactive shell and RPC server
+
+Build with Python bindings (`-DENABLE_PY_BINDINGS=ON`), then:
+
+    # Interactive REPL (uses the same compile arguments as slang-netlist)
+    slang-mhdlc-py -f design.f --top top --interactive
+
+    # Resident server; queries skip re-elaboration
+    slang-mhdlc-py -f design.f --top top --server --socket /tmp/design.sock
+
+    # Query from agents or scripts
+    slang-mhdlc-py --attach /tmp/design.sock drivers '{"target": {"path": "top.sig"}}'
+
+Shell helpers mirror the RPC methods: `drivers`, `loads`, `fan_in`,
+`fan_out`, `path`, `sensitivity`, `constant_drivers`, `comb_loops`,
+`registers`, `find`, `node`, `ports`, `params`, `connections`,
+`hierarchy`, `macros`, `scan_macro_uses`, `macro_expansion_at`, `where`,
+`source_at`, `print_syntax`, `status`.
