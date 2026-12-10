@@ -10,6 +10,7 @@
 #include "slang/parsing/LexerFacts.h"
 #include "slang/parsing/Parser.h"
 #include "slang/parsing/Preprocessor.h"
+#include "slang/parsing/PreprocessorMetadata.h"
 #include "slang/syntax/CSTSerializer.h"
 #include "slang/syntax/SyntaxNode.h"
 #include "slang/syntax/SyntaxPrinter.h"
@@ -494,6 +495,20 @@ void registerSyntax(nb::module_& syntax, nb::module_& parsing) {
         .def_prop_ro("options", &SyntaxTree::options)
         .def_prop_ro("sourceLibrary", &SyntaxTree::getSourceLibrary)
         .def("getIncludeDirectives", &SyntaxTree::getIncludeDirectives)
+        .def("get_macro_refs",
+             [](const SyntaxTree& self) {
+                 nb::list result;
+                 for (auto const& ref : self.getMacroRefs())
+                     result.append(nb::cast(ref));
+                 return result;
+             })
+        .def("get_defined_macros",
+             [](const SyntaxTree& self) {
+                 nb::list result;
+                 for (auto const* def : self.getDefinedMacros())
+                     result.append(nb::cast(def, byrefint, nb::cast(&self)));
+                 return result;
+             })
         .def_static("getDefaultSourceManager", &SyntaxTree::getDefaultSourceManager, byref)
         .def("validate", &SyntaxTree::validate)
         .def(
@@ -508,6 +523,10 @@ void registerSyntax(nb::module_& syntax, nb::module_& parsing) {
             "mode"_a = CSTJsonMode::Full,
             "Convert this syntax tree to JSON string with optional formatting "
             "mode");
+
+    nb::class_<parsing::MacroRefMetadata>(m, "MacroRef")
+        .def_ro("syntax", &parsing::MacroRefMetadata::syntax, byrefint)
+        .def_ro("definition", &parsing::MacroRefMetadata::definition, byrefint);
 
     nb::class_<CommentHandler> commentHandler(m, "CommentHandler");
     commentHandler.def(nb::init<>())
