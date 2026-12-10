@@ -57,9 +57,14 @@ class MacroQueryTest(unittest.TestCase):
         assignment_ids = [item["driver"]["id"] for item in drivers["bits"]
                           if item["driver"]["kind"] == "Assignment"]
         self.assertTrue(assignment_ids)
-        result = queries.where(self.session, {"id": assignment_ids[0]})
-        self.assertIn("source", result)
-        self.assertIn("macro", result)
+        for node_id in assignment_ids:
+            result = queries.where(self.session, {"id": node_id})
+            self.assertIsNotNone(result["source"])
+            self.assertTrue(result["macro"])
+            outer = result["macro"][-1]
+            self.assertIn("ASSIGN", outer["macro"])
+            self.assertTrue(outer["call_text"].startswith("`"))
+            self.assertIn(outer["call_site"]["line"], (6, 7))
 
     def test_source_at(self):
         result = queries.source_at(self.session, file=self.macros_file,

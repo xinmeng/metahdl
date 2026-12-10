@@ -24,9 +24,18 @@ def _top_names(session):
             for instance in session.compilation.getRoot().topInstances]
 
 
+def _tool_version():
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version("slang-netlist")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def status(session):
     return {
         "protocol": PROTOCOL_VERSION,
+        "tool_version": _tool_version(),
         "top": _top_names(session),
         "ast_available": session.ast_available,
         "counts": {
@@ -41,6 +50,7 @@ def status(session):
         },
         "timings": {name: round(seconds, 3)
                     for name, seconds in session.timings.items()},
+        "elapsed_seconds": round(sum(session.timings.values()), 3),
     }
 
 
@@ -85,15 +95,23 @@ def node(session, target):
     }
 
 
-def drivers(session, target, dedup=False, limit=DEFAULT_LIMIT, offset=0):
+def drivers(session, target, range=None, dedup=False, limit=DEFAULT_LIMIT,
+            offset=0):
     graph = session.graph
     path = target.get("path")
+    if path is None and "id" in target:
+        node_obj = graph.find_node_by_id(int(target["id"]))
+        if node_obj is None:
+            raise RpcError("not_found", f"no node with id {target['id']}")
+        path = node_obj.path
+        if not path:
+            raise RpcError("invalid_params",
+                           "target node has no hierarchical path")
     if not path:
-        raise RpcError("invalid_params",
-                       "drivers needs a named target with 'path'")
+        raise RpcError("invalid_params", "drivers needs a named target")
     if graph.lookup(path) is None:
         raise RpcError("not_found", f"no node matching {path}")
-    bit_range = target.get("range")
+    bit_range = range if range is not None else target.get("range")
     if dedup:
         if bit_range is not None:
             upper, lower = bit_range
@@ -477,7 +495,13 @@ def _range_text(sm, source_range):
     start = source_range.start
     end = source_range.end
     text = str(sm.getSourceText(start.buffer))
-    return text[start.offset:end.offset]
+    piece = text[start.offset:end.offset]
+    if piece:
+        return piece
+    orig_start = sm.getFullyOriginalLoc(start)
+    orig_end = sm.getFullyOriginalLoc(end)
+    text = str(sm.getSourceText(orig_start.buffer))
+    return text[orig_start.offset:orig_end.offset]
 
 
 def _offset_of(text, line, column):
@@ -527,6 +551,9 @@ def _macro_chain(session, loc):
     for _ in range(64):
         if not (sm.isMacroLoc(current) or sm.isMacroArgLoc(current)):
             break
+        if sm.isMacroArgLoc(current):
+            current = sm.getExpansionLoc(current)
+            continue
         name = str(sm.getMacroName(current))
         call_range = sm.getExpansionRange(current)
         written = sm.getFullyOriginalLoc(call_range.start)
@@ -600,7 +627,7 @@ def _usage_ref_at(session, buffer_id, offset):
             source_range = ref.syntax.sourceRange
             if source_range.start.buffer != buffer_id:
                 continue
-            if source_range.start.offset <= offset <= source_range.end.offset:
+            if source_range.start.offset <= offset < source_range.end.offset:
                 return ref
     return None
 

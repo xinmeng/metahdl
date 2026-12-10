@@ -107,6 +107,55 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(Path(path).read_text(), "keep me")
 
+    def test_drivers_range_wire(self):
+        response = rpc(self.socket_path, "drivers",
+                       {"target": {"path": "top.u_mid.o0"},
+                        "range": [7, 0]})
+        self.assertTrue(response["ok"])
+        self.assertGreaterEqual(len(response["result"]["bits"]), 1)
+
+    def test_concurrent_clients(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as first, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as second:
+            first.connect(self.socket_path)
+            second.connect(self.socket_path)
+            first_reader = first.makefile("rb")
+            second_reader = second.makefile("rb")
+            first.sendall(json.dumps(
+                {"id": 1, "method": "status", "params": {}}).encode() + b"\n")
+            second.sendall(json.dumps(
+                {"id": 2, "method": "drivers",
+                 "params": {"target": {"path": "top.u_mid.o0"}}}).encode()
+                + b"\n")
+            first_response = json.loads(first_reader.readline())
+            second_response = json.loads(second_reader.readline())
+        self.assertTrue(first_response["ok"])
+        self.assertEqual(first_response["id"], 1)
+        self.assertTrue(second_response["ok"])
+        self.assertEqual(second_response["id"], 2)
+
+    def test_sigterm_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "term.sock")
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "slang_mhdlc_py",
+                 str(FIXTURES / "basic.sv"),
+                 "--server", "--socket", path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                ready = json.loads(proc.stdout.readline())
+                self.assertEqual(ready["event"], "ready")
+                time.sleep(0.2)
+                proc.terminate()
+                proc.wait(timeout=15)
+                self.assertEqual(proc.returncode, 0)
+                self.assertFalse(os.path.exists(path))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.stdout.close()
+                proc.stderr.close()
+
     def test_zz_shutdown(self):
         response = rpc(self.socket_path, "shutdown")
         self.assertTrue(response["ok"])

@@ -36,15 +36,19 @@ class LoadNetlistTest(unittest.TestCase):
         self.assertGreaterEqual(len(drivers["bits"]), 1)
 
     def test_ast_queries_unavailable(self):
-        with self.assertRaises(RpcError) as caught:
-            queries.params(self.session, instance="top.u_mid")
-        self.assertEqual(caught.exception.code, "unavailable")
+        for method, params in (("params", {"instance": "top.u_mid"}),
+                               ("connections", {"instance": "top.u_mid"}),
+                               ("macros", {})):
+            with self.assertRaises(RpcError) as caught:
+                getattr(queries, method)(self.session, **params)
+            self.assertEqual(caught.exception.code, "unavailable")
 
     def test_where_returns_location_only(self):
         drivers = queries.drivers(self.session, {"path": "top.u_mid.o0"})
         node_id = drivers["bits"][0]["driver"]["id"]
         result = queries.where(self.session, {"id": node_id})
         self.assertIn("source", result)
+        self.assertIsNotNone(result["source"])
         self.assertIsNone(result["macro"])
 
 

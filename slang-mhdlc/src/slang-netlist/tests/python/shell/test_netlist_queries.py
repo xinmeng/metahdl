@@ -1,5 +1,8 @@
 """Graph-level queries over a small design."""
 
+import json
+import os
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -84,6 +87,33 @@ class NetlistQueryTest(unittest.TestCase):
         detail = queries.node(self.session, target={"id": node_id})
         self.assertEqual(detail["node"]["path"], "top.u_mid.i1")
         self.assertGreaterEqual(len(detail["out_edges"]), 1)
+
+    def test_drivers_wire_range(self):
+        result = queries.drivers(self.session,
+                                 {"path": "top.u_mid.o0"}, range=[7, 0])
+        self.assertGreaterEqual(len(result["bits"]), 1)
+        for item in result["bits"]:
+            hi, lo = item["bounds"]
+            self.assertGreaterEqual(hi, lo)
+
+    def test_drivers_id_target(self):
+        found = queries.find(self.session, pattern="top.u_mid.o0")
+        result = queries.drivers(self.session,
+                                 {"id": found["nodes"][0]["id"]}, dedup=True)
+        self.assertGreaterEqual(len(result["drivers"]), 1)
+
+    def test_drivers_match_cli(self):
+        binary = os.environ["SLANG_NETLIST_BIN"]
+        completed = subprocess.run(
+            [binary, str(FIXTURES / "basic.sv"),
+             "--drivers", "top.u_mid.o0", "--format", "json"],
+            capture_output=True, text=True, check=True)
+        cli = json.loads(completed.stdout)
+        result = queries.drivers(self.session, {"path": "top.u_mid.o0"})
+        query_paths = [item["driver"]["path"] for item in result["bits"]]
+        self.assertEqual(len(cli), len(result["bits"]))
+        for entry in cli:
+            self.assertIn(entry["driver"].split()[-1], query_paths)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(result["ast_available"])
         self.assertGreater(result["counts"]["nodes"], 0)
         self.assertIn("netlist", result["timings"])
+        self.assertIn("tool_version", result)
+        self.assertGreaterEqual(result["elapsed_seconds"], 0)
 
     def test_session_keeps_objects_alive(self):
         self.assertIsNotNone(self.session.driver)
