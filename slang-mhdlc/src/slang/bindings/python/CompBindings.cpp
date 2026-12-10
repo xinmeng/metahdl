@@ -5,6 +5,9 @@
 //------------------------------------------------------------------------------
 #include "pyslang.h"
 
+#include <string>
+#include <vector>
+
 #include "slang/analysis/AnalysisManager.h"
 #include "slang/ast/Compilation.h"
 #include "slang/ast/ScriptSession.h"
@@ -157,7 +160,8 @@ void registerCompilation(nb::module_& m, nb::module_& ast, nb::module_& driver) 
         .value("IncludeDirectives", PreprocessOutputFlags::IncludeDirectives)
         .value("ObfuscateIds", PreprocessOutputFlags::ObfuscateIds)
         .value("UseFixedObfuscationSeed", PreprocessOutputFlags::UseFixedObfuscationSeed)
-        .value("IncludeSourceInfo", PreprocessOutputFlags::IncludeSourceInfo);
+        .value("IncludeSourceInfo", PreprocessOutputFlags::IncludeSourceInfo)
+        .value("AnnotateMacros", PreprocessOutputFlags::AnnotateMacros);
 
     nb::enum_<MinTypMax>(ast, "MinTypMax")
         .value("Min", MinTypMax::Min)
@@ -363,6 +367,21 @@ void registerCompilation(nb::module_& m, nb::module_& ast, nb::module_& driver) 
                 return self.parseCommandLine(arg, parseOptions);
             },
             "arg"_a, "parseOptions"_a = CommandLine::ParseOptions{})
+        .def(
+            "parseCommandLine",
+            [](Driver& self, std::vector<std::string> args,
+               CommandLine::ParseOptions parseOptions) {
+                std::vector<const char*> argv;
+                argv.reserve(args.size());
+                for (auto const& arg : args)
+                    argv.push_back(arg.c_str());
+                parseOptions.ignoreProgramName = true;
+                return self.parseCommandLine(static_cast<int>(argv.size()), argv.data(),
+                                             parseOptions);
+            },
+            "args"_a, "parseOptions"_a = CommandLine::ParseOptions{})
+        .def_prop_ro("numThreads",
+                     [](Driver const& self) { return self.options.numThreads; })
         .def("processCommandFiles", &Driver::processCommandFiles, "fileName"_a, "makeRelative"_a,
              "separateUnit"_a)
         .def("processOptions", &Driver::processOptions, "checkFiles"_a = true)
