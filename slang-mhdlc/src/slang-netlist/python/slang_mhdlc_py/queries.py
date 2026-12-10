@@ -1,5 +1,6 @@
 """Query implementations shared by shell, server and client."""
 
+import pyslang
 import pyslang_netlist
 
 from .noderef import edge_ref, kind_name, node_ref, resolve_target
@@ -255,6 +256,172 @@ def registers(session, scope=None, name=None, limit=DEFAULT_LIMIT, offset=0):
     return {"nodes": window, "truncated": truncated}
 
 
+def _find_instance(session, path=None):
+    compilation = session.require_ast()
+    root = compilation.getRoot()
+    tops = list(root.topInstances)
+    if path is None:
+        if len(tops) != 1:
+            raise RpcError(
+                "invalid_params",
+                f"design has {len(tops)} top instances; pass an instance path")
+        return tops[0]
+    scope = root
+    instance = None
+    for segment in path.split("."):
+        instance = None
+        for symbol in scope:
+            if (str(symbol.name) == segment
+                    and symbol.kind == pyslang.ast.SymbolKind.Instance):
+                instance = symbol
+                break
+        if instance is None:
+            raise RpcError("not_found", f"instance not found: {path}")
+        scope = instance.body
+    return instance
+
+
+def _type_text(type_obj):
+    if type_obj is None:
+        return None
+    printer = pyslang.ast.TypePrinter()
+    printer.append(type_obj)
+    return printer.toString()
+
+
+def _syntax_text(syntax_node):
+    printer = pyslang.syntax.SyntaxPrinter()
+    printer.setIncludeTrivia(False)
+    printer.print(syntax_node)
+    return printer.str()
+
+
+def _is_empty_expression(expression):
+    return expression is None or kind_name(expression.kind) == "EmptyArgument"
+
+
+def _connection_actual(expression):
+    """Expression written at the instantiation site for a port connection.
+
+    Output and inout connections are modelled as an assignment from the
+    port to the actual, and elaboration inserts implicit conversions; both
+    wrappers have no syntax of their own, so the text must come from the
+    expression they hide.
+    """
+    if kind_name(expression.kind) == "Assignment":
+        expression = expression.left
+    while (kind_name(expression.kind) == "Conversion"
+           and expression.syntax is None):
+        expression = expression.operand
+    return expression
+
+
+def ports(session, instance=None):
+    inst = _find_instance(session, instance)
+    inst_path = str(inst.hierarchicalPath)
+    connections_by_port = {}
+    for connection in inst.portConnections:
+        connections_by_port.setdefault(str(connection.port.name), connection)
+    items = []
+    for port in inst.body.portList:
+        connection = connections_by_port.get(str(port.name))
+        expression = None if connection is None else connection.expression
+        bounds = None
+        width = None
+        for node_obj in session.graph.find_nodes(f"{inst_path}.{port.name}"):
+            if kind_name(node_obj.kind) == "Port":
+                port_bounds = node_obj.bounds
+                bounds = [port_bounds.upper, port_bounds.lower]
+                width = port_bounds.upper - port_bounds.lower + 1
+                break
+        items.append({
+            "name": str(port.name),
+            "path": f"{inst_path}.{port.name}",
+            "direction": kind_name(port.direction),
+            "width": width,
+            "bounds": bounds,
+            "type": _type_text(port.type),
+            "connected": not _is_empty_expression(expression),
+        })
+    return {"ports": items}
+
+
+def params(session, instance=None):
+    inst = _find_instance(session, instance)
+    items = []
+    for parameter in inst.body.parameters:
+        items.append({
+            "name": str(parameter.name),
+            "value": str(parameter.value),
+            "type": _type_text(parameter.type),
+            "is_overridden": bool(parameter.isOverridden),
+            "is_local_param": bool(parameter.isLocalParam),
+            "is_port_param": bool(parameter.isPortParam),
+            "is_body_param": bool(parameter.isBodyParam),
+        })
+    return {"params": items}
+
+
+def connections(session, instance=None):
+    inst = _find_instance(session, instance)
+    sm = session.require_ast().sourceManager
+    items = []
+    for connection in inst.portConnections:
+        expression = connection.expression
+        if not _is_empty_expression(expression):
+            expression = _connection_actual(expression)
+        actual = None
+        location = None
+        if not _is_empty_expression(expression):
+            actual = _syntax_text(expression.syntax)
+            start = expression.sourceRange.start
+            location = {
+                "file": str(sm.getFileName(start)),
+                "line": sm.getLineNumber(start),
+                "column": sm.getColumnNumber(start),
+            }
+        iface_symbol = connection.ifaceConn[0]
+        items.append({
+            "port": str(connection.port.name),
+            "direction": kind_name(connection.port.direction),
+            "actual": actual,
+            "location": location,
+            "iface": None if iface_symbol is None else str(iface_symbol.name),
+        })
+    return {"connections": items}
+
+
+def hierarchy(session, scope=None, depth=None, include_interfaces=True,
+              limit=DEFAULT_LIMIT, offset=0):
+    compilation = session.require_ast()
+    if scope is None:
+        starts = list(compilation.getRoot().topInstances)
+    else:
+        starts = [_find_instance(session, scope)]
+    instances = []
+
+    def walk(inst, level):
+        instances.append({
+            "path": str(inst.hierarchicalPath),
+            "definition": str(inst.definition.name),
+            "is_interface": bool(inst.isInterface),
+            "depth": level,
+        })
+        if depth is not None and level >= depth:
+            return
+        for symbol in inst.body:
+            if symbol.kind != pyslang.ast.SymbolKind.Instance:
+                continue
+            if not include_interfaces and symbol.isInterface:
+                continue
+            walk(symbol, level + 1)
+
+    for inst in starts:
+        walk(inst, 0)
+    window, truncated = _window(instances, limit, offset)
+    return {"instances": window, "truncated": truncated}
+
+
 def _glob(text, pattern):
     from fnmatch import fnmatchcase
     return fnmatchcase(text, pattern)
@@ -273,4 +440,8 @@ METHODS = {
     "constant_drivers": constant_drivers,
     "comb_loops": comb_loops,
     "registers": registers,
+    "ports": ports,
+    "params": params,
+    "connections": connections,
+    "hierarchy": hierarchy,
 }
