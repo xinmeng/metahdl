@@ -1,5 +1,6 @@
 #include <nanobind/make_iterator.h>
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/vector.h>
@@ -9,11 +10,13 @@
 #include "slang/ast/Compilation.h"
 
 #include "netlist/BuilderOptions.hpp"
+#include "netlist/CombLoops.hpp"
 #include "netlist/DriverBitRange.hpp"
 #include "netlist/NetlistEdge.hpp"
 #include "netlist/NetlistGraph.hpp"
 #include "netlist/NetlistNode.hpp"
 #include "netlist/NetlistPath.hpp"
+#include "netlist/NetlistSerializer.hpp"
 #include "netlist/PathFinder.hpp"
 #include "netlist/VisitAll.hpp"
 
@@ -203,6 +206,68 @@ NB_MODULE(pyslang_netlist, m) {
            nb::arg("pattern"), nb::rv_policy::reference,
            "Find named nodes matching a regex pattern.")
       .def(
+          "find_node_by_id",
+          [](netlist::NetlistGraph const &self,
+             size_t id) -> netlist::NetlistNode * {
+            for (size_t i = 0; i < self.numNodes(); ++i) {
+              auto &node = self.getNode(i);
+              if (node.ID == id) {
+                return &node;
+              }
+            }
+            return nullptr;
+          },
+          nb::arg("id"), nb::rv_policy::reference_internal,
+          "Find the node with the given global ID, or None if the graph "
+          "holds no such node.")
+      .def(
+          "get_bit_drivers",
+          [](netlist::NetlistGraph const &self, std::string_view name) {
+            nb::list result;
+            for (auto const &bitDriver : self.getBitDrivers(name)) {
+              result.append(nb::make_tuple(
+                  bitDriver.bounds,
+                  nb::cast(bitDriver.driver, nb::rv_policy::reference)));
+            }
+            return result;
+          },
+          nb::arg("name"),
+          "Return the per-bit drivers of the whole symbol as a list of "
+          "(bounds, driver_node) tuples.")
+      .def(
+          "get_bit_drivers",
+          [](netlist::NetlistGraph const &self, std::string_view name,
+             int32_t lower, int32_t upper) {
+            nb::list result;
+            for (auto const &bitDriver : self.getBitDrivers(
+                     name, netlist::DriverBitRange(lower, upper))) {
+              result.append(nb::make_tuple(
+                  bitDriver.bounds,
+                  nb::cast(bitDriver.driver, nb::rv_policy::reference)));
+            }
+            return result;
+          },
+          nb::arg("name"), nb::arg("lower"), nb::arg("upper"),
+          "Return the per-bit drivers of the symbol over the given bit range "
+          "as a list of (bounds, driver_node) tuples.")
+      .def_prop_ro(
+          "file_table",
+          [](netlist::NetlistGraph &self) -> netlist::FileTable & {
+            return self.fileTable;
+          },
+          nb::rv_policy::reference_internal,
+          "The table mapping source file indices to filenames.")
+      .def(
+          "filter_nodes",
+          [](netlist::NetlistGraph const &self, netlist::NodeKind kind) {
+            nb::list result;
+            for (auto const &node : self.filterNodes(kind)) {
+              result.append(nb::cast(node.get(), nb::rv_policy::reference));
+            }
+            return result;
+          },
+          nb::arg("kind"), "Return all nodes of the given kind.")
+      .def(
           "get_sensitivity",
           [](const netlist::NetlistGraph &self, netlist::NetlistNode &node) {
             nb::list result;
@@ -254,7 +319,47 @@ NB_MODULE(pyslang_netlist, m) {
                                   location->column);
           },
           "Return the node's (file_index, line, column), or None if it has "
-          "no associated source location.");
+          "no associated source location.")
+      .def_prop_ro(
+          "path",
+          [](netlist::NetlistNode const &self) -> std::optional<std::string> {
+            if (auto path = self.getHierarchicalPath()) {
+              return std::string(*path);
+            }
+            return std::nullopt;
+          },
+          "Return the node's hierarchical path, or None if it is unnamed.")
+      .def(
+          "get_source_location",
+          [](netlist::NetlistNode const &self)
+              -> std::optional<SourceLocation> {
+            if (auto location = self.getLocation()) {
+              return location->sourceLocation;
+            }
+            return std::nullopt;
+          },
+          "Return the node's source location, or None if it has no "
+          "associated source location.")
+      .def_prop_ro(
+          "out_edges",
+          [](netlist::NetlistNode &self) {
+            nb::list result;
+            for (auto &edge : self) {
+              result.append(nb::cast(edge.get(), nb::rv_policy::reference));
+            }
+            return result;
+          },
+          "Return the node's outgoing edges.")
+      .def_prop_ro(
+          "in_edges",
+          [](netlist::NetlistNode &self) {
+            nb::list result;
+            for (auto it = self.inBegin(); it != self.inEnd(); ++it) {
+              result.append(nb::cast(*it, nb::rv_policy::reference));
+            }
+            return result;
+          },
+          "Return the node's incoming edges.");
 
   nb::class_<netlist::Port, netlist::NetlistNode>(m, "Port")
       .def_prop_ro("name", [](netlist::Port const &self) { return self.name; })
@@ -343,7 +448,25 @@ NB_MODULE(pyslang_netlist, m) {
                    [](const netlist::NetlistEdge &self) { return self.bounds; })
       .def_prop_ro("disabled", [](const netlist::NetlistEdge &self) {
         return self.disabled;
-      });
+      })
+      .def_prop_ro(
+          "source",
+          [](netlist::NetlistEdge &self) -> netlist::NetlistNode & {
+            return self.getSourceNode();
+          },
+          nb::rv_policy::reference_internal,
+          "The node this edge starts from.")
+      .def_prop_ro(
+          "target",
+          [](netlist::NetlistEdge &self) -> netlist::NetlistNode & {
+            return self.getTargetNode();
+          },
+          nb::rv_policy::reference_internal,
+          "The node this edge points at.")
+      .def_prop_ro(
+          "edge_kind",
+          [](netlist::NetlistEdge const &self) { return self.edgeKind; },
+          "The edge's clocking kind as a `pyslang.ast.EdgeKind`.");
 
   nb::class_<netlist::NetlistPath>(m, "NetlistPath")
       .def(nb::init<>())
@@ -377,4 +500,48 @@ NB_MODULE(pyslang_netlist, m) {
            "Find a combinatorial path between two nodes that does not pass "
            "through State nodes. Return an empty NetlistPath if no "
            "combinatorial path exists.");
+
+  nb::class_<netlist::FileTable>(m, "FileTable")
+      .def(
+          "get_filename",
+          [](netlist::FileTable const &self, uint32_t index) {
+            return std::string(self.getFilename(index));
+          },
+          nb::arg("index"), "Return the filename for the given index.")
+      .def_prop_ro("size", &netlist::FileTable::size,
+                   "Return the number of unique filenames.");
+
+  nb::class_<netlist::CombLoops>(m, "CombLoops")
+      .def(nb::init<netlist::NetlistGraph const &>(), nb::keep_alive<1, 2>(),
+           nb::arg("graph"), "Detect combinational loops in a graph.")
+      .def(
+          "get_all_loops",
+          [](netlist::CombLoops &self) {
+            nb::list loops;
+            for (auto const &loop : self.getAllLoops()) {
+              nb::list nodes;
+              for (auto const *node : loop) {
+                nodes.append(nb::cast(const_cast<netlist::NetlistNode *>(node),
+                                      nb::rv_policy::reference));
+              }
+              loops.append(nodes);
+            }
+            return loops;
+          },
+          "Return every combinational loop as a list of node lists.");
+
+  nb::class_<netlist::NetlistSerializer>(m, "NetlistSerializer")
+      .def_static(
+          "serialize",
+          [](netlist::NetlistGraph const &graph) {
+            return netlist::NetlistSerializer::serialize(graph);
+          },
+          nb::arg("graph"), "Serialise a graph to a JSON string.")
+      .def_static(
+          "deserialize",
+          [](std::string_view json, netlist::NetlistGraph &graph) {
+            netlist::NetlistSerializer::deserialize(json, graph);
+          },
+          nb::arg("json"), nb::arg("graph"),
+          "Deserialise JSON into an empty graph.");
 }
