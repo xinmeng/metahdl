@@ -256,6 +256,21 @@ def registers(session, scope=None, name=None, limit=DEFAULT_LIMIT, offset=0):
     return {"nodes": window, "truncated": truncated}
 
 
+def _instances_under(scope):
+    for symbol in scope:
+        if symbol.kind == pyslang.ast.SymbolKind.Instance:
+            yield symbol
+        elif symbol.kind in (pyslang.ast.SymbolKind.GenerateBlock,
+                             pyslang.ast.SymbolKind.GenerateBlockArray):
+            yield from _instances_under(symbol)
+
+
+def _walk_instances(instances):
+    for instance in instances:
+        yield instance
+        yield from _walk_instances(_instances_under(instance.body))
+
+
 def _find_instance(session, path=None):
     compilation = session.require_ast()
     root = compilation.getRoot()
@@ -266,19 +281,10 @@ def _find_instance(session, path=None):
                 "invalid_params",
                 f"design has {len(tops)} top instances; pass an instance path")
         return tops[0]
-    scope = root
-    instance = None
-    for segment in path.split("."):
-        instance = None
-        for symbol in scope:
-            if (str(symbol.name) == segment
-                    and symbol.kind == pyslang.ast.SymbolKind.Instance):
-                instance = symbol
-                break
-        if instance is None:
-            raise RpcError("not_found", f"instance not found: {path}")
-        scope = instance.body
-    return instance
+    for instance in _walk_instances(tops):
+        if str(instance.hierarchicalPath) == path:
+            return instance
+    raise RpcError("not_found", f"instance not found: {path}")
 
 
 def _type_text(type_obj):
@@ -317,32 +323,66 @@ def _connection_actual(expression):
 
 
 def ports(session, instance=None):
+    if not session.ast_available:
+        return _graph_ports(session, instance)
+    graph = session.graph
     inst = _find_instance(session, instance)
     inst_path = str(inst.hierarchicalPath)
     connections_by_port = {}
     for connection in inst.portConnections:
         connections_by_port.setdefault(str(connection.port.name), connection)
+    nodes_by_path = {}
+    for node_obj in graph.find_nodes(f"{inst_path}.*"):
+        if kind_name(node_obj.kind) == "Port":
+            nodes_by_path[node_obj.path] = node_obj
     items = []
     for port in inst.body.portList:
         connection = connections_by_port.get(str(port.name))
         expression = None if connection is None else connection.expression
+        path = f"{inst_path}.{port.name}"
+        port_node = nodes_by_path.get(path)
         bounds = None
         width = None
-        for node_obj in session.graph.find_nodes(f"{inst_path}.{port.name}"):
-            if kind_name(node_obj.kind) == "Port":
-                port_bounds = node_obj.bounds
-                bounds = [port_bounds.upper, port_bounds.lower]
-                width = port_bounds.upper - port_bounds.lower + 1
-                break
+        if port_node is not None:
+            port_bounds = port_node.bounds
+            bounds = [port_bounds.upper, port_bounds.lower]
+            width = port_bounds.upper - port_bounds.lower + 1
         items.append({
             "name": str(port.name),
-            "path": f"{inst_path}.{port.name}",
+            "path": path,
             "direction": kind_name(port.direction),
             "width": width,
             "bounds": bounds,
             "type": _type_text(port.type),
             "connected": not _is_empty_expression(expression),
+            "node": None if port_node is None else node_ref(graph, port_node),
         })
+    return {"ports": items}
+
+
+def _graph_ports(session, instance):
+    graph = session.graph
+    if instance is None:
+        paths = sorted(node.path for node in graph if node.path)
+        if not paths:
+            return {"ports": []}
+        instance = paths[0].split(".", 1)[0]
+    items = []
+    for node_obj in graph.find_nodes(f"{instance}.*"):
+        if kind_name(node_obj.kind) != "Port":
+            continue
+        bounds = node_obj.bounds
+        items.append({
+            "name": str(node_obj.name),
+            "path": node_obj.path,
+            "direction": kind_name(node_obj.direction),
+            "width": bounds.upper - bounds.lower + 1,
+            "bounds": [bounds.upper, bounds.lower],
+            "type": None,
+            "connected": bool(node_obj.in_edges) or bool(node_obj.out_edges),
+            "node": node_ref(graph, node_obj),
+        })
+    items.sort(key=lambda item: item["name"])
     return {"ports": items}
 
 
@@ -355,7 +395,7 @@ def params(session, instance=None):
             "value": str(parameter.value),
             "type": _type_text(parameter.type),
             "is_overridden": bool(parameter.isOverridden),
-            "is_local_param": bool(parameter.isLocalParam),
+            "is_local": bool(parameter.isLocalParam),
             "is_port_param": bool(parameter.isPortParam),
             "is_body_param": bool(parameter.isBodyParam),
         })
@@ -409,9 +449,7 @@ def hierarchy(session, scope=None, depth=None, include_interfaces=True,
         })
         if depth is not None and level >= depth:
             return
-        for symbol in inst.body:
-            if symbol.kind != pyslang.ast.SymbolKind.Instance:
-                continue
+        for symbol in _instances_under(inst.body):
             if not include_interfaces and symbol.isInterface:
                 continue
             walk(symbol, level + 1)
