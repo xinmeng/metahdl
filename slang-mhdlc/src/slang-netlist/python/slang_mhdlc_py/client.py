@@ -3,7 +3,7 @@
 import json
 import socket
 
-from .protocol import RpcError
+from .protocol import PROTOCOL_VERSION, RpcError
 
 
 class RemoteSession:
@@ -12,6 +12,14 @@ class RemoteSession:
         self._socket.connect(socket_path)
         self._reader = self._socket.makefile("rb")
         self._next_id = 0
+        status = self.call("status")
+        version = status.get("protocol") if isinstance(status, dict) else None
+        if version != PROTOCOL_VERSION:
+            self.close()
+            raise RpcError(
+                "internal",
+                f"protocol mismatch: server={version} "
+                f"client={PROTOCOL_VERSION}")
 
     def call(self, method, **params):
         self._next_id += 1

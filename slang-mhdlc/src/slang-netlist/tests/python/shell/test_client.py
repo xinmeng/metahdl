@@ -2,13 +2,16 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from slang_mhdlc_py.client import RemoteSession
+from slang_mhdlc_py.protocol import RpcError
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -64,6 +67,33 @@ class ClientTest(unittest.TestCase):
             input="status()\n", capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("remote shell", result.stderr)
+
+    def test_protocol_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fake.sock")
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(path)
+            server.listen(1)
+
+            def serve_once():
+                conn, _ = server.accept()
+                with conn:
+                    reader = conn.makefile("rb")
+                    request = json.loads(reader.readline())
+                    conn.sendall(json.dumps({
+                        "id": request["id"],
+                        "ok": True,
+                        "result": {"protocol": 999},
+                    }).encode() + b"\n")
+
+            thread = threading.Thread(target=serve_once, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(RpcError) as caught:
+                    RemoteSession(path)
+                self.assertIn("protocol", str(caught.exception))
+            finally:
+                server.close()
 
 
 if __name__ == "__main__":
