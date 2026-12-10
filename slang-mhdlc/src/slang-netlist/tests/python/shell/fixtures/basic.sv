@@ -16,12 +16,10 @@ module mid #(parameter int W = 8) (
   leaf #(.WIDTH(W)) u_leaf (.a(t), .b(i1), .y(o0));
 endmodule
 
-module top;
-  logic clk;
+module top(input logic clk, output logic [7:0] q);
   logic [7:0] x;
   logic [7:0] z;
   logic [7:0] y;
-  logic [7:0] q;
   mid #(.W(8)) u_mid (.i0(x), .i1(z), .o0(y));
   always_ff @(posedge clk) q <= y;
 endmodule
