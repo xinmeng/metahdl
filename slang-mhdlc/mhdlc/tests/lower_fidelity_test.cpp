@@ -22,7 +22,10 @@ std::string lowerText(std::string_view text, std::string_view name) {
   auto inferred = infer::inferModule(module, std::string(name), fixture.db());
   INFO(test::diagnosticSummary(inferred.diagnostics));
   REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
-  return lower::lowerToSystemVerilog(module, inferred, Options{});
+  Options options;
+  // Goldens predate `line directives; -L keeps them byte-identical.
+  options.noLineDirective = true;
+  return lower::lowerToSystemVerilog(module, inferred, options);
 }
 
 std::string fixtureSource(std::string_view name) {

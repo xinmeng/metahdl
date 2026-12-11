@@ -46,12 +46,18 @@ private:
 ///
 /// The output is deterministic: the module header and the port declarations use
 /// one global alphabetical port list (legacy mhdlc symbol-table order);
-/// synthesized declarations are sorted by name; no timestamps or source paths
-/// are embedded.
+/// synthesized declarations are sorted by name; no timestamps are embedded.
 ///
-/// When @a sourceManager is provided and `Options::codeLocation` is set, each
-/// replaced member is preceded by a `// <file>:<line>` comment pointing back to
-/// the `.mhdl` source (`-CL`). Without a source manager no comments are emitted.
+/// When @a sourceManager is provided, source mapping follows the driver's
+/// options (`-L` disables all of it):
+/// - by default the declaration section is preceded by
+///   `` `line 1 "<source>" 0`` and every lowered ff/fsm/instance chunk by
+///   `` `line <node-start-line> "<source>" 0``, so each generated construct
+///   maps 1:1 to the `.mhdl` line it came from;
+/// - with `Options::codeLocation` (`-CL`) each replaced member is additionally
+///   preceded by a standalone `// <file>:<line>` comment.
+/// The source path is the driver-resolved buffer name. Without a source
+/// manager neither directives nor comments are emitted.
 std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                                  const infer::InferredModule& inferred,
                                  const Options& opt,

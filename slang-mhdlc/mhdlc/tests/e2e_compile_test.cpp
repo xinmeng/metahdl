@@ -26,6 +26,29 @@ std::string readFile(const fs::path& path) {
   return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
+std::vector<std::string> splitLines(std::string_view text) {
+  std::vector<std::string> lines;
+  size_t start = 0;
+  while (start <= text.size()) {
+    size_t end = text.find('\n', start);
+    if (end == std::string_view::npos)
+      end = text.size();
+    lines.emplace_back(text.substr(start, end - start));
+    if (end == text.size())
+      break;
+    start = end + 1;
+  }
+  return lines;
+}
+
+size_t lineIndexContaining(const std::vector<std::string>& lines, std::string_view needle) {
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (lines[i].find(needle) != std::string::npos)
+      return i;
+  }
+  return lines.size();
+}
+
 /// Parses and elaborates generated files together, returning the first error
 /// code as text. Each module is a (file name, text) pair; names keep their
 /// .sv/.v suffix so slang selects the right language version.
@@ -147,6 +170,86 @@ TEST_CASE("-CL code location comments keep output parseable", "[e2e][compile]") 
   const std::string child = readFile(tree.root() / "out/sub/child.sv");
   CHECK(top.find("// ") != std::string::npos);
   CHECK(top.find("top.mhdl:") != std::string::npos);
+  const std::string error = elaborationError({{"top.sv", top}, {"child.sv", child}});
+  INFO(error);
+  CHECK(error.empty());
+}
+
+TEST_CASE("-CL location comments precede the generated member", "[e2e][compile]") {
+  mhdlctest::TempTree tree = makeFixture();
+  mhdlc::Options options = makeOptions(tree.root(), /* verilog */ false);
+  options.codeLocation = true;
+
+  REQUIRE(mhdlc::runCompiler(options) == 0);
+
+  const std::string top = readFile(tree.root() / "out/sub/top.sv");
+  const std::vector<std::string> lines = splitLines(top);
+  const std::string sourcePath = (tree.root() / "mb/sub/top.mhdl").string();
+
+  // The generated instance line itself must not carry the comment; the
+  // standalone `// file:line` comment and the line directive immediately
+  // precede it.
+  const size_t instance = lineIndexContaining(lines, "child u_child");
+  REQUIRE(instance < lines.size());
+  CHECK(lines[instance].find("//") == std::string::npos);
+  REQUIRE(instance >= 2);
+  CHECK(lines[instance - 1] == "`line 11 \"" + sourcePath + "\" 0");
+  CHECK(lines[instance - 2] == "// " + sourcePath + ":11");
+
+  // An unmodified member between two synthesized chunks stays on its own line.
+  const size_t assign = lineIndexContaining(lines, "assign done = sub_q[0];");
+  REQUIRE(assign < lines.size());
+  CHECK(lines[assign].find("//") == std::string::npos);
+
+  // The ff block is anchored the same way.
+  const size_t ff = lineIndexContaining(lines, "always_ff");
+  REQUIRE(ff < lines.size());
+  REQUIRE(ff >= 2);
+  CHECK(lines[ff - 1] == "`line 7 \"" + sourcePath + "\" 0");
+  CHECK(lines[ff - 2] == "// " + sourcePath + ":7");
+
+  const std::string child = readFile(tree.root() / "out/sub/child.sv");
+  const std::string error = elaborationError({{"top.sv", top}, {"child.sv", child}});
+  INFO(error);
+  CHECK(error.empty());
+}
+
+TEST_CASE("line directives map generated code to the .mhdl source by default",
+          "[e2e][compile]") {
+  mhdlctest::TempTree tree = makeFixture();
+  mhdlc::Options options = makeOptions(tree.root(), /* verilog */ false);
+
+  REQUIRE(mhdlc::runCompiler(options) == 0);
+
+  const std::string top = readFile(tree.root() / "out/sub/top.sv");
+  const std::string child = readFile(tree.root() / "out/sub/child.sv");
+  const std::string topPath = (tree.root() / "mb/sub/top.mhdl").string();
+  const std::string childPath = (tree.root() / "mb/sub/child.mhdl").string();
+
+  // Declaration section anchors to file line 1; lowered chunks anchor to
+  // their node start line.
+  CHECK(top.find("`line 1 \"" + topPath + "\" 0") != std::string::npos);
+  CHECK(top.find("`line 7 \"" + topPath + "\" 0") != std::string::npos);
+  CHECK(top.find("`line 11 \"" + topPath + "\" 0") != std::string::npos);
+  CHECK(child.find("`line 1 \"" + childPath + "\" 0") != std::string::npos);
+
+  const std::string error = elaborationError({{"top.sv", top}, {"child.sv", child}});
+  INFO(error);
+  CHECK(error.empty());
+}
+
+TEST_CASE("-L suppresses line directives", "[e2e][compile]") {
+  mhdlctest::TempTree tree = makeFixture();
+  mhdlc::Options options = makeOptions(tree.root(), /* verilog */ false);
+  options.noLineDirective = true;
+
+  REQUIRE(mhdlc::runCompiler(options) == 0);
+
+  const std::string top = readFile(tree.root() / "out/sub/top.sv");
+  const std::string child = readFile(tree.root() / "out/sub/child.sv");
+  CHECK(top.find("`line") == std::string::npos);
+  CHECK(child.find("`line") == std::string::npos);
+
   const std::string error = elaborationError({{"top.sv", top}, {"child.sv", child}});
   INFO(error);
   CHECK(error.empty());

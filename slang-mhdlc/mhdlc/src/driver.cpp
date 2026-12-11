@@ -154,8 +154,13 @@ private:
 
   void reportControlDiagnostics(const MetaHDLVariables& variables,
                                 const slang::SourceManager& sourceManager);
-  void reportParserWarningsAsFatal(const slang::Diagnostics& diagnostics,
-                                   const MetaHDLVariables& variables);
+  /// Prints every parser/preprocessor diagnostic, including warnings, and
+  /// marks a warning fatal when `exitonwarning` is active at its location.
+  /// Warnings are printed before the driver returns exit code 1, so an
+  /// escalation is never silent.
+  void reportParserDiagnostics(const slang::SourceManager& sourceManager,
+                               const slang::Diagnostics& diagnostics,
+                               const MetaHDLVariables& variables);
   void reportInferDiagnostics(const infer::InferredModule& inferred,
                               const MetaHDLVariables& variables,
                               const slang::SourceManager& sourceManager);
@@ -359,13 +364,19 @@ void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
   }
 }
 
-void Compiler::reportParserWarningsAsFatal(const slang::Diagnostics& diagnostics,
-                                           const MetaHDLVariables& variables) {
+void Compiler::reportParserDiagnostics(const slang::SourceManager& sourceManager,
+                                       const slang::Diagnostics& diagnostics,
+                                       const MetaHDLVariables& variables) {
+  // Successful parses can still carry warnings (e.g. a redefined macro); they
+  // must be visible even when the driver exits 0.
+  printSlangDiagnostics(sourceManager, diagnostics);
   for (const auto& diagnostic : diagnostics) {
     if (diagnostic.isError())
       continue;
     if (slang::getDefaultSeverity(diagnostic.code) != slang::DiagnosticSeverity::Warning)
       continue;
+    // The warning has already been printed above; escalation only changes the
+    // final exit code, matching the structured inference-warning policy.
     if (variables.warningIsFatal(diagnostic.location))
       fatalWarning_ = true;
   }
@@ -606,7 +617,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   const std::string defaultName = stemOf(path);
   MetaHDLVariables variables = parseMetaHDLVariables(*unit, defaultName);
   reportControlDiagnostics(variables, parsed->sourceManager());
-  reportParserWarningsAsFatal(parsed->diagnostics(), variables);
+  reportParserDiagnostics(parsed->sourceManager(), parsed->diagnostics(), variables);
 
   for (const auto& action : variables.actions) {
     if (action.kind == ControlActionKind::Message) {
@@ -627,7 +638,6 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   }
 
   if (parsed->hasErrors()) {
-    printSlangDiagnostics(parsed->sourceManager(), parsed->diagnostics());
     hadError_ = true;
     stack.pop_back();
     cache_[canonical] = ModuleCacheEntry{};

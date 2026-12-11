@@ -56,6 +56,8 @@ std::string lowerText(std::string_view text, std::string_view name,
   auto inferred = infer::inferModule(module, std::string(name), fixture.db());
   INFO(test::diagnosticSummary(inferred.diagnostics));
   REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
+  // Goldens predate `line directives; -L keeps them byte-identical.
+  options.noLineDirective = true;
   return lower::lowerToVerilog(module, inferred, options);
 }
 

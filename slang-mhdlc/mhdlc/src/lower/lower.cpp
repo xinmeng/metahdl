@@ -166,18 +166,51 @@ std::string endOfFileTrailingComment(const slang::syntax::MetaHDLModuleSyntax& u
       parent->as<slang::syntax::CompilationUnitSyntax>().endOfFile);
 }
 
+/// Source file name for @a location: the path the driver used to load the
+/// buffer (slang's proximate / `../../..` form is disabled by the frontend).
+std::string_view sourceFileName(const EmitContext& ctx, slang::SourceLocation location) {
+  if (!ctx.sourceManager || !location.valid())
+    return {};
+  return ctx.sourceManager->getFileName(location);
+}
+
 /// `-CL`: a comment linking a generated construct to its `.mhdl` source line.
 /// This mirrors the legacy compiler's `PrintLoc` (`// <file>:<line>`).
+///
+/// The comment is written to a synthesized body buffer (not directly to @a out)
+/// so it always lands on its own line, before the generated construct. The
+/// module-level call is the only caller that appends to an empty @a out.
 void appendCodeLocation(std::string& out, const EmitContext& ctx,
                         slang::SourceLocation location) {
   if (!ctx.options.codeLocation || !ctx.sourceManager || !location.valid())
     return;
-  const slang::SourceManager& sourceManager = *ctx.sourceManager;
   out += "// ";
-  out += std::string(sourceManager.getFileName(location));
+  out += std::string(sourceFileName(ctx, location));
   out += ':';
-  out += std::to_string(sourceManager.getLineNumber(location));
+  out += std::to_string(ctx.sourceManager->getLineNumber(location));
   out += '\n';
+}
+
+/// `` `line <line> "<file>" 0`` for a synthesized chunk (`-L` disables it).
+///
+/// Scheme (W5a Fix D, documented in the W5a report):
+/// - the synthesized declaration section is anchored at source line 1;
+/// - every lowered `ff`/`fsm`/instance chunk is anchored at the line of its
+///   first source token;
+/// - the directive is the last preamble line, directly before the first
+///   generated code line, so that line maps 1:1 to the source line;
+/// - rawcode and unmodified members inherit the preceding directive.
+void appendLineDirective(std::string& out, const EmitContext& ctx,
+                         slang::SourceLocation location,
+                         std::optional<size_t> lineOverride = std::nullopt) {
+  if (ctx.options.noLineDirective || !ctx.sourceManager || !location.valid())
+    return;
+  const size_t line = lineOverride.value_or(ctx.sourceManager->getLineNumber(location));
+  out += "`line ";
+  out += std::to_string(line);
+  out += " \"";
+  out += std::string(sourceFileName(ctx, location));
+  out += "\" 0\n";
 }
 
 } // namespace
@@ -424,6 +457,9 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   if (ctx.options.codeLocation && ctx.sourceManager && !unit.members.empty())
     appendCodeLocation(out, ctx, unit.getFirstToken().location());
   appendModuleHeader(out, inferred);
+  // The header is synthesized; the declaration section is anchored to file
+  // line 1 so every following synthesized block has a deterministic origin.
+  appendLineDirective(out, ctx, unit.getFirstToken().location(), 1);
 
   // Tasks 28/29 replace ff/fsm members; top-level FSM blocks additionally
   // contribute state constants, indices and cs/ns registers to the
@@ -484,7 +520,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
             member->getFirstToken().location()});
       }
       std::string body;
-      appendCodeLocation(out, ctx, member->getFirstToken().location());
+      appendCodeLocation(body, ctx, member->getFirstToken().location());
+      appendLineDirective(body, ctx, member->getFirstToken().location());
       appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index], ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
@@ -494,7 +531,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLFFStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
-      appendCodeLocation(out, ctx, member->getFirstToken().location());
+      appendCodeLocation(body, ctx, member->getFirstToken().location());
+      appendLineDirective(body, ctx, member->getFirstToken().location());
       appendFfBlock(body, member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
                     inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
@@ -506,7 +544,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
         member->kind == slang::syntax::SyntaxKind::MetaHDLFSMNCStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
-      appendCodeLocation(out, ctx, member->getFirstToken().location());
+      appendCodeLocation(body, ctx, member->getFirstToken().location());
+      appendLineDirective(body, ctx, member->getFirstToken().location());
       appendFsmBlock(body, member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
                      inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
@@ -515,10 +554,12 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLRawCode) {
-      appendCodeLocation(out, ctx, member->getFirstToken().location());
-      appendSynthesizedChunk(
-          out, synthesizedLeading(),
-          rawCodeText(member->as<slang::syntax::MetaHDLRawCodeSyntax>()), firstChunk);
+      // Rawcode is emitted verbatim; a location comment still precedes the
+      // block, but no `line directive is emitted inside raw text.
+      std::string body;
+      appendCodeLocation(body, ctx, member->getFirstToken().location());
+      body += rawCodeText(member->as<slang::syntax::MetaHDLRawCodeSyntax>());
+      appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
       continue;
     }

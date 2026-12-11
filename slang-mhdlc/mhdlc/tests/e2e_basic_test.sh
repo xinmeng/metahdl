@@ -3,7 +3,8 @@ set -euo pipefail
 BIN="$1"; TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$TMP/mb/sub" "$TMP/ip" "$TMP/mb2" "$TMP/out" "$TMP/outv" \
-         "$TMP/outc" "$TMP/outf" "$TMP/outm" "$TMP/outr" "$TMP/outl"
+         "$TMP/outc" "$TMP/outf" "$TMP/outm" "$TMP/outr" "$TMP/outl" \
+         "$TMP/outw"
 
 cat > "$TMP/mb/sub/top.mhdl" <<'EOF'
 input clk;
@@ -84,6 +85,26 @@ output o;
 no_such_module u ( .i(i), .o(o) );
 EOF
 
+# A duplicate macro definition is a preprocessor warning that must surface even
+# on a successful parse.
+cat > "$TMP/mb/dupwarn.mhdl" <<'EOF'
+`define FOO 1
+`define FOO 2
+input i;
+output o;
+assign o = i;
+EOF
+
+# The same warning is escalated by exitonwarning; it is still printed first.
+cat > "$TMP/mb/dupfatal.mhdl" <<'EOF'
+metahdl + exitonwarning;
+`define FOO 1
+`define FOO 2
+input i;
+output o;
+assign o = i;
+EOF
+
 # 1. End-to-end SystemVerilog generation mirrors the -mb tree.
 "$BIN" -mb "$TMP/mb" -o "$TMP/out" sub/top.mhdl 2>"$TMP/top.err"
 test -f "$TMP/out/sub/top.sv"
@@ -92,6 +113,9 @@ grep -q '^module top' "$TMP/out/sub/top.sv"
 grep -q '^module child' "$TMP/out/sub/child.sv"
 grep -q 'u_child' "$TMP/out/sub/top.sv"
 grep -q '\.q(sub_q)' "$TMP/out/sub/top.sv"
+# `line directives are on by default (spec 4.5) and name the .mhdl source.
+grep -q '^`line 1 ".*top\.mhdl" 0$' "$TMP/out/sub/top.sv"
+grep -q '^`line 11 ".*top\.mhdl" 0$' "$TMP/out/sub/top.sv"
 
 # 2. -verilog produces Verilog-2001 in the mirrored tree.
 "$BIN" -mb "$TMP/mb" -o "$TMP/outv" -verilog sub/top.mhdl 2>"$TMP/verilog.err"
@@ -99,18 +123,21 @@ test -f "$TMP/outv/sub/top.v"
 test -f "$TMP/outv/sub/child.v"
 grep -q 'input wire clk;' "$TMP/outv/sub/top.v"
 grep -q 'always @' "$TMP/outv/sub/top.v"
+grep -q '^`line 1 ".*top\.mhdl" 0$' "$TMP/outv/sub/top.v"
 if grep -q 'always_ff\|^ *logic ' "$TMP/outv/sub/top.v"; then
   echo "Verilog output still contains SystemVerilog constructs" >&2
   exit 1
 fi
 
-# 3. -CL emits code-location comments.
+# 3. -CL emits code-location comments on their own line before the member.
 "$BIN" -mb "$TMP/mb" -o "$TMP/outl" -CL sub/top.mhdl 2>/dev/null
-grep -q '// .*top\.mhdl:[0-9][0-9]*' "$TMP/outl/sub/top.sv"
+grep -q '^// .*top\.mhdl:[0-9][0-9]*$' "$TMP/outl/sub/top.sv"
+if grep -q ';// ' "$TMP/outl/sub/top.sv"; then
+  echo "code-location comment attached to a statement line" >&2
+  exit 1
+fi
 
-# 4. -L is accepted. M1 lowering synthesizes code instead of streaming
-#    preprocessed tokens, so it emits no `line directives at all; this pins the
-#    documented behavior.
+# 4. -L suppresses every `line directive.
 "$BIN" -mb "$TMP/mb" -o "$TMP/outl" -L sub/top.mhdl 2>/dev/null
 if grep -q '`line' "$TMP/outl/sub/top.sv"; then
   echo "unexpected \`line directive in generated code" >&2
@@ -175,7 +202,21 @@ test "$rc" -eq 1
 grep -q "cannot find" "$TMP/missing.err"
 test ! -f "$TMP/out/missing.sv"
 
-# 11. Usage errors stay exit code 2.
+# 11. Parser/preprocessor warnings are printed on successful parses, and
+#     exitonwarning escalates them visibly (exit 1, output still written).
+"$BIN" -mb "$TMP/mb" -o "$TMP/outw" dupwarn.mhdl 2>"$TMP/dupwarn.err"
+grep -q "warning: macro 'FOO' redefined" "$TMP/dupwarn.err"
+test -f "$TMP/outw/dupwarn.sv"
+
+set +e
+"$BIN" -mb "$TMP/mb" -o "$TMP/outw" dupfatal.mhdl 2>"$TMP/dupfatal.err"
+rc=$?
+set -e
+test "$rc" -eq 1
+grep -q "warning: macro 'FOO' redefined" "$TMP/dupfatal.err"
+test -f "$TMP/outw/dupfatal.sv"
+
+# 12. Usage errors stay exit code 2.
 set +e
 "$BIN" sub/top.mhdl >/dev/null 2>&1
 rc=$?

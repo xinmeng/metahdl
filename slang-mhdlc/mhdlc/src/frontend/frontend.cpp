@@ -16,6 +16,12 @@ ParsedMetaHDLFile::ParsedMetaHDLFile(std::string path, std::string text,
   // The display name controls slang's dialect detection; it must keep the
   // .mhdl suffix. Include paths and -D macros are handed to the preprocessor so
   // `include and `ifdef behave like the legacy compiler.
+  //
+  // Disable slang's "proximate" file names: without this, diagnostics and the
+  // `-CL` / `line` paths are rendered relative to the current directory (e.g.
+  // `../../..` from the build directory), which is not a stable reference back
+  // to the source. The driver already passes the resolved source path.
+  sourceManager_.setDisableProximatePaths(true);
   slang::SourceBuffer buffer = sourceManager_.assignText(path_, text);
 
   slang::Bag ppOptions;

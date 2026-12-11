@@ -25,7 +25,8 @@ enum class Dialect { SystemVerilog, Verilog2001 };
 struct EmitContext {
   Dialect dialect = Dialect::SystemVerilog;
   const Options& options;
-  /// Optional source manager for `-CL` (`// <file>:<line>`) comments.
+  /// Optional source manager for `-CL` comments and default `line directives.
+  /// `Options::noLineDirective` (`-L`) suppresses the directives.
   const slang::SourceManager* sourceManager = nullptr;
 
   bool verilog() const { return dialect == Dialect::Verilog2001; }
