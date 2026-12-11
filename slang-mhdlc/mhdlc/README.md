@@ -58,16 +58,26 @@ M1 编译器模式限制：
 
 - 被例化模块按 `<module>.mhdl/.sv/.v` 文件名自动加载；无法从文件名推断的模块报
   `mhdl::driver.missing-module`。
-- 生成代码不含 `` `line `` 指令：M1 降级是重新合成代码而非复制预处理 token 流；
-  `-L` 保留为兼容选项（当前无效果）。
+- 默认输出 `` `line `` 指令：声明区锚定到源文件第 1 行，每个合成成员
+  （`ff`/`fsm`/例化）锚定到其首 token 所在行，`-L` 关闭这些指令。未修改的
+  body 成员沿用前一条指令，不单独输出逐成员指令（该限制为 M1 已知缺口，
+  逐成员指令留待 M2）。
 - `-C` 复制原始 `.v/.sv` 源文件（旧工具复制的是预处理后的 token 流）。
-- IB 解析只提取 module 端口/参数，不做 body-skip 优化（见 M1 Task 22）。
+- IB 解析只提取 module 端口/参数，不做 body-skip 优化（见 spec §4.4）。
 
 ## 测试
 
-- Catch2 单测：`mhdlc_tests`（`ctest -R 'options|input-resolver|ib-parser|module-db'`）。
+- Catch2 单测：`mhdlc_tests`，按 21 个过滤组注册（完整列表见
+  `ctest --test-dir mhdlc/build -N`）：`options`、`input-resolver`、
+  `ib-parser`、`module-db`、`mhdl-pp`、`mhdl-parser`、`infer-ir`、
+  `infer-direction`、`infer-width`、`infer-oracle`、`infer-params`、
+  `infer-fsm`、`infer-control`、`lower-skeleton`、`lower-ff`、`lower-fsm`、
+  `lower-inst`、`lower-fidelity`、`lower-verilog`、`metahdl-vars`、
+  `e2e-compile`。
 - 集成测试：`analysis-dispatch`（桩 Python 验证 argv/退出码透传）、
-  `driver`（SV/MHDL 编译、`-f`、`-l`、缺 `-mb` 用法错误）、
+  `driver`（SV/MHDL 编译、`-f`、`-l`、用法错误、M1 fail-closed 诊断）、
   `e2e-basic`（输出镜像、`-verilog`、`-CL/-L`、`-C`、`-f`、message/exit、
-  循环/缺失依赖）、`e2e-compile`（生成代码 slang parse+elaborate）、
-  `metahdl-vars`（MVAR/EVAR、portchk、退出控制）。
+  循环/缺失依赖、`-mb`/`-ib` 子目录与 `METAHDL_SEARCH_PATH` include 搜索）、
+  `e2e-compile`（生成代码 slang parse+elaborate）、`golden`（7 个逐字节
+  快照）、`dwc`（外部 DWC PCIe 集成，无源码时 SKIP）。
+

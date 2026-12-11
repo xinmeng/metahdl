@@ -879,8 +879,15 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
 - CST→ModuleIR、作用域解析；net 图与端口方向推断；`nonport` 强制内部网。
 - 宽度推断采用路线 5.3：Phase A 规则表给出固定约束，Phase B 用 slang
   elaboration 类型 oracle 回填 tentative 声明；符号宽度在格上迭代收敛。
-- 不支持的 struct/union/enum/MDA/cast 宽度报
-  `mhdl::infer.m2-unsupported`，保持未知宽度（不猜、不静默截断）。
+- 显式声明的 packed range 保留原边界（`[15:8]`、`[0:7]`）；常量上升范围
+  按 `|left-right|+1` 计算宽度。符号范围若不能证明为下降（LSB 不是常量 0）
+  报一次 `mhdl::infer.range-orientation` warning。
+- 声明类型为 named/struct/union/enum/keyword 或 MDA/非简单 packed 维度时，
+  报 **error** `mhdl::infer.unsupported-decl-width` 并中止（不猜、不静默
+  截断）；仍未能求值的简单范围（如 package localparam）报 warning
+  `mhdl::infer.unresolved-decl-width`，保留声明文本。
+- 声明初始化器使符号保持内部网并原样输出；generate 内的 MetaHDL 构造报
+  error `mhdl::infer.generate-unsupported`。
 - 参数追踪：默认值、例化覆盖、依赖表达式与实例端口宽度约束。
 - FSM 可达性检查；`relaxedfsm` 按 FSM 块位置读取当时的 EVAR 值。
 - ff/fsm 的默认时钟/复位从 `metahdl clock/reset` EVAR 解析，并按位置
@@ -889,14 +896,19 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
 *** 降级与输出（`mhdlc/src/lower/`）
 
 - 模块头/声明合成：旧产物排序优先（spec §6.1），端口和声明均为全局
-  字母序；`--force-width-output` 给端口/内部网补范围。
+  字母序；`--force-width-output` 给端口/内部网补范围。显式声明保留原
+  packed range 文本（`[15:8]`、`[0:7]`），只有推断/合成网才用
+  `(width-1):0`。
 - `ff`、`fsm/fsm_nc` 降级；例化连接规则展开为显式 `.port(net)`。
 - 未修改的 CST 成员用 slang SyntaxPrinter 原样打印，保留原注释、空行和
-  对齐；合成成员使用统一缩进。
+  对齐；合成成员使用统一缩进。初始化声明按原成员打印，不进入声明区。
+- 顶层 `package` 提升到 module 之前，`import` 提升到 module 内声明区之前；
+  `-verilog` 对 package/import 报 `mhdl::verilog-unsupported`。
 - `.sv` 输出与 `-verilog` Verilog-2001 输出；`--*-case-modifier` 三种
   策略；SV-only 构造在 Verilog 模式按 legacy 宏块/报错 fail-closed。
-- 默认输出 `` `line `` 指令，映射回 `.mhdl` 源行，`-L` 关闭；`-CL`
-  输出独立的 `// <file>:<line>` 注释。
+- 默认输出 `` `line `` 指令：声明区锚定第 1 行，ff/fsm/例化合成块锚定各自
+  首 token 行；未修改 body 成员沿用前一条指令（逐成员指令留待 M2）。
+  `-L` 关闭指令；`-CL` 输出独立的 `// <file>:<line>` 注释。
 
 *** 驱动与用户控制（`mhdlc/src/driver.cpp`、`src/driver/metahdl_vars.cpp`）
 
@@ -919,24 +931,23 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
 - DWC runner：真实 254 KB 头文件接口提取、942 端口全连接生成、生成文件
   parse、完整 DWC 库 elaborate 与定义解析守卫（含两个负向自检）。
 
-** M1 验证数据（Task 37 收尾，2026-12-12）
+** M1 验证数据（Task 37 收尾 + 最终修复轮，2026-12-12）
 
 - 统一命令：`cmake -S mhdlc -B mhdlc/build ...` + `cmake --build mhdlc/build -j 8`
-  → 成功；本次增量构建为 `ninja: no work to do`（源码与产物一致），
-  未产生新告警。
+  → 成功；最终修复轮完整重建，未产生新告警。
 - `ctest --test-dir mhdlc/build --output-on-failure` →
-  `100% tests passed out of 26`，5.14 s，含 golden、dwc、analysis-dispatch、
+  `100% tests passed out of 26`，约 6–8 s，含 golden、dwc、analysis-dispatch、
   driver、e2e-basic。
 - `./mhdlc/build/tests/mhdlc_tests` →
-  `All tests passed (1754 assertions in 220 test cases)`。
+  `All tests passed (1888 assertions in 236 test cases)`。
 - golden runner → `golden: 7 case(s) passed`：`ff`、`ff_verilog`、
   `fsm_cmdrx`、`arbiter`、`moda_top`、`modc_wrap`、`fidelity`；每个用例
   逐字节比对 `expected/<case>/`，并检查缺失/多余输出、绝对路径和
-  parse/elaborate。
+  parse/elaborate。最终修复轮未修改任何 golden expected 文件。
 - DWC runner → `dwc: ok (942 DWC ports, 942 expanded connections, full
   elaboration, definition resolved)`。接口快照：942 端口、1 参数、
   input=249 / output=693 / inout=0 / interface=0；生成 `top_pcie.sv`
-  2891 行 / 101854 字节；`DWC_pcie_ctl.lst` 的 673 个文件以单一共享
+  2892 行 / 101905 字节；`DWC_pcie_ctl.lst` 的 673 个文件以单一共享
   预处理编译单元 elaborate，0 error（约 4800 warning，仅 warning）；
   约 743 MiB 峰值 RSS、~0.93 s。Runner 在 300 s 超时/OOM 时回退
   parse-only，本机未触发回退。
@@ -968,14 +979,27 @@ M1 验收按“生成代码可 parse+elaborate、接口/结构等价”判定，
 
 - **interface 自动互连**：只支持显式 `.port(if_instance)`；不支持同名自动
   匹配和 modport 校验；未解析的 interface 默认连接打印为 `.port()`。
-- **struct/MDA**：宽度推断遇到 cast/struct/union/enum/MDA 报
-  `mhdl::infer.m2-unsupported` 并保持未知宽度；不参与宽度/连接推断，
-  也不做接口自动互连。未声明 struct 的唯一 typedef 匹配、MDA 归一索引
-  推断留待 M2。
-- **generate**：generate 区域按原文透传，不逐成员降级；generate 内的
-  ff/fsm 不合成声明；Verilog 重写只在区域内做 `logic→reg`，没有 driver
-  信息；generate 内声明可能重复出现在顶层。generate 常量展开/参数符号化
-  属于 M2。
+- **struct/MDA**：M1 不解析 typedef。声明类型为 named/struct/union/enum/
+  keyword，或 integer/implicit 类型带 MDA/非简单 packed 维度时，推断报
+  **error** `mhdl::infer.unsupported-decl-width` 并中止（不再 1-bit 静默
+  回退）。IB 端口的全部简单 packed 维度都会保留（如 `[3:0][7:0]` 为 32 bit）；
+  named/struct/enum 等无法求宽的 IB 端口标 `widthUnknown`，连接网不再被
+  1-bit 约束，并报 warning `mhdl::infer.unknown-port-width`。cast/struct 成员
+  访问仍在表达式层报 `m2-unsupported`。未声明 struct 的唯一 typedef 匹配、
+  MDA 归一索引推断留待 M2。
+- **package（M1 部分支持，完整解析留待 M2）**：顶层 `package` 声明原样提升到
+  `module` 之前；`import` 仍在 module 内，但提升到合成声明区之前，使引用
+  package localparam 的端口宽度可解析。此类端口保留声明范围文本并只报
+  `mhdl::infer.unresolved-decl-width` warning；`-verilog` 对 package/import 报
+  `mhdl::verilog-unsupported`。推断内部仍不解析 package 常量（故保留符号
+  宽度而非折叠），package 类型/依赖解析留待 M2。
+- **generate**：generate 区域仍是原文透传；其中出现 MetaHDL 构造
+  （ff/fsm/fsm_nc/metahdl control/message/exit/parse/rawcode/nonport/
+  MetaHDLInstance/`moda u;` 式声明）时，推断报 **error**
+  `mhdl::infer.generate-unsupported` 并中止，不再输出未展开的方言语法。
+  纯 SystemVerilog 成员（assign/always/普通层次例化）继续透传；Verilog
+  重写只在区域内做 `logic→reg`，没有 driver 信息。generate 常量展开/
+  参数符号化属于 M2。
 - **`metahdl parse`**：parser 识别并报
   `MetaHDLParseNotSupported`（"metahdl parse statement is not supported"），
   verbatim 代码解析在 M2 实现。
@@ -993,8 +1017,12 @@ M1 验收按“生成代码可 parse+elaborate、接口/结构等价”判定，
 
 - 无尺寸算术按计划取 32 bit（旧工具 1 bit）；sink-only 信号仍为 1 bit。
 - FSM default 赋 `N'hX`（手册/计划要求；旧实现实际赋首状态）。
-- `ff clk;` 无复位值时也输出空复位分支；FSM 不输出 legacy 的
+- `ff clk;` 无复位值时也输出空复位分支，并额外生成一个 `reset_n` 输入端口
+  （旧工具 `ff ID;` 是 reset-less FF，不引入该端口）；FSM 不输出 legacy 的
   `RTL_ASSERTION_ON` 和 `// Sequential part of FSM` 注释。
+- 声明初始化器（含 `const logic [3:0] K = 4'd3;`）按原成员打印在 module body，
+  符号保持内部网、绝不成为端口；SV 输出保留初始化器，`-verilog` 报
+  `mhdl::verilog-unsupported`（旧工具支持 const，其他初始化器报错）。
 - 未命名实例为 `x_<module>`，冲突用 `_2/_3`（按已发射名字去重）；旧工具
   使用每模块实例计数器后缀。
 - 例化参数覆盖只打印源码 CST 覆盖项（源码顺序），不重放默认/依赖参数。
@@ -1032,8 +1060,13 @@ M1 验收按“生成代码可 parse+elaborate、接口/结构等价”判定，
 - IB 解析把 `localparam` 与 `parameter` 同列 `ParamInfo`（无 kind 字段）。
 - IB `widthExpr` 对宏宽度返回预处理后的文本（如 `160-1:0`、`16*8-1:0`），
   宽度正确但丢失原宏名；`-I/-D` 已接入 IB parser。
-- 其他 W3 deferred minor：声明初始化器、subroutine 局部参数/foreach
-  作用域、per-port elaboration 性能、FSM 可达性根选择等未覆盖。
+- include 搜索顺序：slang 先搜索 include 所在文件自身目录，然后依次搜索
+  `-I`（命令行顺序）、`-mb` 根及递归子目录（排序）、每个 `-ib` 根及递归
+  子目录（排序）、`METAHDL_SEARCH_PATH`（空白分隔；非法目录警告并跳过），
+  去重后同时用于 `.mhdl` 预处理器与 IB 解析。旧 mhdlc 对 `.mhdl` 与其他
+  include 分别使用不同列表且非法环境变量直接退出；M1 用统一的超集列表。
+- 其他 W3 deferred minor：subroutine 局部参数/foreach 作用域、per-port
+  elaboration 性能、FSM 可达性根选择等未覆盖。
 - DWC 级 elaboration 峰值约 743 MiB；脚本在 300 s 超时/OOM 时回退
   parse-only，因此完整 elaboration 不保证在所有 CI 机器上发生。
 
