@@ -336,6 +336,7 @@ warning misplaced-trailing-separator MisplacedTrailingSeparator "misplaced trail
 warning qualifiers-on-out-of-block QualifiersOnOutOfBlock "qualifiers are not allowed on out-of-block method definitions"
 warning initializer-required InitializerRequired "initializer expression required"
 warning package-import-in-class PackageImportInClass "package import not allowed in class declaration"
+error MetaHDLGotoOutsideFSM "goto statement can only be used in fsm block"
 note NoteToMatchThis "to match this '{}'"
 note NoteLastBlockStarted "last complete block started here"
 note NoteLastBlockEnded "and ended here"

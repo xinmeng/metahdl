@@ -66,6 +66,16 @@ public:
     }
 
     Diagnostics& diagnostics() { return diagnostics_; }
+    std::string diagSummary() const {
+        std::string result;
+        for (const auto& diag : diagnostics_) {
+            result += std::string(slang::toString(diag.code));
+            result += "@";
+            result += std::to_string(diag.location.offset());
+            result += " ";
+        }
+        return result;
+    }
     bool hasDiag(slang::DiagCode code) const {
         for (const auto& diag : diagnostics_) {
             if (diag.code == code)
@@ -185,6 +195,94 @@ TEST_CASE("MetaHDL ff blocks parse explicit clock and reset", "[mhdl-parser][ff]
                         ->as<MetaHDLFFStatementSyntax>();
     CHECK(clockFf.clock.valueText() == "clk_a");
     CHECK(!clockFf.reset);
+}
+
+TEST_CASE("MetaHDL fsm blocks parse states and goto transitions", "[mhdl-parser][fsm]") {
+    std::string text =
+        "fsm cmdrx, clk, rst_n;\n"
+        "IDLE: begin\n"
+        "   if (req) goto DATA;\n"
+        "   else goto IDLE;\n"
+        "end\n"
+        "DATA: begin\n"
+        "   goto IDLE;\n"
+        "end\n"
+        "endfsm\n";
+    ParseFixture f(text, "fsm.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFSMStatement);
+
+    auto& fsm = module.members[0]->as<MetaHDLFSMStatementSyntax>();
+    CHECK(fsm.keyword.kind == TokenKind::FSMKeyword);
+    CHECK(fsm.name.valueText() == "cmdrx");
+    CHECK(fsm.clock.valueText() == "clk");
+    CHECK(fsm.reset.valueText() == "rst_n");
+    CHECK(fsm.statements.empty());
+    REQUIRE(fsm.states.size() == 2);
+    CHECK(fsm.states[0]->label.valueText() == "IDLE");
+    CHECK(fsm.states[1]->label.valueText() == "DATA");
+    CHECK(fsm.states[0]->body->kind == SyntaxKind::SequentialBlockStatement);
+
+    auto& idle = fsm.states[0]->body->as<BlockStatementSyntax>();
+    REQUIRE(idle.items.size() == 1);
+    REQUIRE(idle.items[0]->kind == SyntaxKind::ConditionalStatement);
+    auto& cond = idle.items[0]->as<ConditionalStatementSyntax>();
+    REQUIRE(cond.statement->kind == SyntaxKind::MetaHDLGotoStatement);
+    CHECK(cond.statement->as<MetaHDLGotoStatementSyntax>().target.valueText() == "DATA");
+
+    CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL fsm_nc sets the nc flag and allows a prologue", "[mhdl-parser][fsm]") {
+    std::string text =
+        "fsm_nc f;\n"
+        "ack = 1'b0;\n"
+        "S1: begin\n"
+        "  goto S1;\n"
+        "end\n"
+        "endfsm\n";
+    ParseFixture f(text, "fsm_nc.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFSMNCStatement);
+
+    auto& fsm = module.members[0]->as<MetaHDLFSMStatementSyntax>();
+    CHECK(fsm.keyword.kind == TokenKind::FSMNCKeyword);
+    CHECK(!fsm.clock);
+    CHECK(!fsm.reset);
+    REQUIRE(fsm.statements.size() == 1);
+    REQUIRE(fsm.states.size() == 1);
+    CHECK(fsm.states[0]->label.valueText() == "S1");
+    CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL goto is only allowed inside an fsm block", "[mhdl-parser][fsm]") {
+    ParseFixture f(
+        "always_comb begin\n"
+        "  goto IDLE;\n"
+        "end\n",
+        "goto_outside.mhdl");
+    f.parseMetaHDL();
+    CHECK(f.hasDiag(slang::diag::MetaHDLGotoOutsideFSM));
+
+    // Standard SV has no `goto` keyword: the same text is just identifiers.
+    ParseFixture sv(
+        "module m;\n"
+        "  logic [3:0] goto;\n"
+        "  assign goto = 4'd0;\n"
+        "endmodule\n",
+        "goto_ident.sv", /* metaHDLMode */ false);
+    sv.parseStandard();
+    CHECK(sv.diagnostics().empty());
 }
 
 TEST_CASE("MetaHDL keywords remain identifiers in .sv files", "[mhdl-parser][keywords]") {

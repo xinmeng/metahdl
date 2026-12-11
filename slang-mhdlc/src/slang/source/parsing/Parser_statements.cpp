@@ -71,6 +71,8 @@ StatementSyntax& Parser::parseStatement(bool allowEmpty, bool allowSuperNew) {
         case TokenKind::BreakKeyword:
         case TokenKind::ContinueKeyword:
             return parseJumpStatement(label, attributes);
+        case TokenKind::GotoKeyword:
+            return parseMetaHDLGotoStatement(label, attributes);
         case TokenKind::Hash:
         case TokenKind::DoubleHash:
         case TokenKind::At: {

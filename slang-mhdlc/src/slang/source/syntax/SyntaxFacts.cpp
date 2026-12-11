@@ -407,6 +407,7 @@ bool SyntaxFacts::isPossibleStatement(TokenKind kind) {
         case TokenKind::ReturnKeyword:
         case TokenKind::BreakKeyword:
         case TokenKind::ContinueKeyword:
+        case TokenKind::GotoKeyword:
         case TokenKind::ForkKeyword:
         case TokenKind::Hash:
         case TokenKind::DoubleHash:

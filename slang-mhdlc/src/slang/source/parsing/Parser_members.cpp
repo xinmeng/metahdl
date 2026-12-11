@@ -253,6 +253,9 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
             return &parseNetAlias(attributes);
         case TokenKind::FFKeyword:
             return &parseMetaHDLFFStatement(attributes);
+        case TokenKind::FSMKeyword:
+        case TokenKind::FSMNCKeyword:
+            return &parseMetaHDLFSMStatement(attributes);
         case TokenKind::SpecifyKeyword:
             errorIfAttributes(attributes);
             return &parseSpecifyBlock(attributes);
