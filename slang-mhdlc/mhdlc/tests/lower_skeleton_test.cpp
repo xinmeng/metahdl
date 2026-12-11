@@ -1,0 +1,139 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <stdexcept>
+#include <string>
+
+#include "infer_test_util.hh"
+#include "mhdlc/lower/lower.hh"
+
+namespace {
+
+using namespace mhdlc;
+
+/// Parses, infers and lowers one module. The parser owns the CST the inferred
+/// module points into, so everything happens inside this helper.
+std::string lowerText(std::string_view text, std::string_view name,
+                      Options options = {}) {
+  test::MetaHDLParser parser(text, std::string(name) + ".mhdl");
+  test::InferFixture fixture;
+  auto& module = parser.module();
+  REQUIRE_FALSE(parser.hasErrors());
+  auto inferred = infer::inferModule(module, std::string(name), fixture.db());
+  return lower::lowerToSystemVerilog(module, inferred, options);
+}
+
+} // namespace
+
+TEST_CASE("module skeleton emits grouped ports and declarations", "[lower][skeleton]") {
+  const std::string sv = lowerText(
+      "input i1;\n"
+      "input i2;\n"
+      "output o;\n"
+      "assign o = i1 & i2;\n",
+      "basic");
+
+  const std::string expected =
+      "module basic (\n"
+      "   i1,\n"
+      "   i2,\n"
+      "   o\n"
+      ");\n"
+      "\n"
+      "   input logic i1;\n"
+      "   input logic i2;\n"
+      "   output logic o;\n"
+      "\n"
+      "   assign o = i1 & i2;\n"
+      "\n"
+      "endmodule\n";
+  CHECK(sv == expected);
+}
+
+TEST_CASE("ports are grouped by direction then sorted by name", "[lower][skeleton]") {
+  const std::string sv = lowerText(
+      "input z_in;\n"
+      "output a_out;\n"
+      "assign a_out = z_in;\n",
+      "grouping");
+
+  const std::string expected =
+      "module grouping (\n"
+      "   z_in,\n"
+      "   a_out\n"
+      ");\n"
+      "\n"
+      "   input logic z_in;\n"
+      "   output logic a_out;\n"
+      "\n"
+      "   assign a_out = z_in;\n"
+      "\n"
+      "endmodule\n";
+  CHECK(sv == expected);
+}
+
+TEST_CASE("declared internal and unused nets become logic declarations",
+          "[lower][skeleton]") {
+  const std::string sv = lowerText(
+      "input b;\n"
+      "input a;\n"
+      "output z;\n"
+      "output [3:0] y;\n"
+      "logic [7:0] tmp;\n"
+      "logic unused;\n"
+      "assign tmp = {6'b0, a, b};\n"
+      "assign z = tmp[0];\n"
+      "assign y = tmp[3:0];\n"
+      "metahdl + relaxedfsm;\n",
+      "internal");
+
+  // Inputs before outputs even though the names are not in global order.
+  CHECK(sv.find("module internal (\n   a,\n   b,\n   y,\n   z\n);") != std::string::npos);
+  CHECK(sv.find("   input logic a;\n   input logic b;\n   output logic [3:0] y;\n"
+                "   output logic z;") != std::string::npos);
+  // Internal declarations are sorted by name and include the unused net.
+  CHECK(sv.find("   logic [7:0] tmp;\n   logic unused;") != std::string::npos);
+  // `metahdl` control statements are consumed, never emitted.
+  CHECK(sv.find("metahdl") == std::string::npos);
+  // Ports are not redeclared as logic (a duplicate variable declaration would
+  // not elaborate).
+  CHECK(sv.find("\n   logic [3:0] y;") == std::string::npos);
+}
+
+TEST_CASE("forceWidthOutput attaches a range to every signal", "[lower][skeleton]") {
+  Options options;
+  options.forceWidthOutput = true;
+  const std::string sv = lowerText(
+      "input i;\n"
+      "output o;\n"
+      "logic tmp;\n"
+      "assign tmp = i;\n"
+      "assign o = tmp;\n",
+      "forced", options);
+
+  CHECK(sv.find("input logic [0:0] i;") != std::string::npos);
+  CHECK(sv.find("output logic [0:0] o;") != std::string::npos);
+  CHECK(sv.find("logic [0:0] tmp;") != std::string::npos);
+}
+
+TEST_CASE("parameters are emitted before declarations", "[lower][skeleton]") {
+  const std::string sv = lowerText(
+      "parameter W = 8;\n"
+      "localparam D = 4;\n"
+      "input [W-1:0] i;\n"
+      "output [W-1:0] o;\n"
+      "assign o = i;\n",
+      "params");
+
+  CHECK(sv.find("   parameter W = 8;\n   localparam D = 4;\n") != std::string::npos);
+  CHECK(sv.find("input logic [W - 1:0] i;") != std::string::npos);
+  CHECK(sv.find("output logic [W - 1:0] o;") != std::string::npos);
+}
+
+TEST_CASE("lowerToVerilog is not implemented in W4a", "[lower][skeleton]") {
+  test::MetaHDLParser parser("input i;\nassign o = i;\n", "verilog.mhdl");
+  test::InferFixture fixture;
+  auto& module = parser.module();
+  auto inferred = infer::inferModule(module, "verilog", fixture.db());
+  CHECK_THROWS_AS(lower::lowerToVerilog(module, inferred, Options{}),
+                  std::runtime_error);
+}
