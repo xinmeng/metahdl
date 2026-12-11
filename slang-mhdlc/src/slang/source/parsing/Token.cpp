@@ -71,6 +71,7 @@ static bool needsRawText(TokenKind kind) {
         case TokenKind::MacroUsage:
         case TokenKind::EmptyMacroArgument:
         case TokenKind::LineContinuation:
+        case TokenKind::MetaHDLRawText:
             return true;
         default:
             return false;
@@ -451,6 +452,7 @@ std::string_view Token::rawText() const {
         case TokenKind::TimeLiteral:
         case TokenKind::EmptyMacroArgument:
         case TokenKind::LineContinuation:
+        case TokenKind::MetaHDLRawText:
             return getRaw(rawLenAndExtra & ~TokenTag);
         case TokenKind::UnbasedUnsizedLiteral:
         case TokenKind::Directive:

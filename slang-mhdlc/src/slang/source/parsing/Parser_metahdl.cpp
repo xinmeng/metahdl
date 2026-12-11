@@ -13,6 +13,7 @@
 namespace slang::parsing {
 
 using namespace syntax;
+using namespace std::literals;
 
 MetaHDLFFItemSyntax& Parser::parseMetaHDLFFItem() {
     auto& target = parseExpression();
@@ -131,6 +132,72 @@ MetaHDLGotoStatementSyntax& Parser::parseMetaHDLGotoStatement(NamedLabelSyntax* 
     auto target = expect(TokenKind::Identifier);
     auto semi = expect(TokenKind::Semicolon);
     return factory.metaHDLGotoStatement(label, attributes, keyword, target, semi);
+}
+
+MemberSyntax& Parser::parseMetaHDLControlStatement(AttrList attributes) {
+    auto keyword = expect(TokenKind::MetaHDLKeyword);
+
+    // `metahdl message "text";`, `metahdl parse "verbatim";` and
+    // `metahdl exit;` use identifiers that are not dialect keywords.
+    if (peek(TokenKind::Identifier)) {
+        std::string_view text = peek().valueText();
+        if (text == "message"sv && peek(1).kind == TokenKind::StringLiteral) {
+            auto message = consume();
+            auto value = consume();
+            auto semi = expect(TokenKind::Semicolon);
+            return factory.metaHDLMessageStatement(attributes, keyword, message, value, semi);
+        }
+
+        if (text == "parse"sv && peek(1).kind == TokenKind::StringLiteral) {
+            auto parseKeyword = consume();
+            auto command = consume();
+            auto semi = expect(TokenKind::Semicolon);
+            addDiag(diag::MetaHDLParseNotSupported, command.range());
+            return factory.metaHDLParseStatement(attributes, keyword, parseKeyword, command, semi);
+        }
+
+        if (text == "exit"sv && peek(1).kind == TokenKind::Semicolon) {
+            auto exitKeyword = consume();
+            auto semi = consume();
+            return factory.metaHDLExitStatement(attributes, keyword, exitKeyword, semi);
+        }
+    }
+
+    // metahdl var; | metahdl + var; | metahdl - var; | metahdl var = value;
+    Token op;
+    if (peek(TokenKind::Plus) || peek(TokenKind::Minus))
+        op = consume();
+
+    auto name = expect(TokenKind::Identifier);
+
+    Token equals;
+    ExpressionSyntax* value = nullptr;
+    if (peek(TokenKind::Equals)) {
+        equals = consume();
+        value = &parseExpression();
+    }
+
+    auto semi = expect(TokenKind::Semicolon);
+    return factory.metaHDLControlStatement(attributes, keyword, op, name, equals, value, semi);
+}
+
+MetaHDLRawCodeSyntax& Parser::parseMetaHDLRawCode(AttrList attributes) {
+    auto keyword = expect(TokenKind::RawCodeKeyword);
+
+    // The lexer hands us the verbatim block contents as a single raw token.
+    SmallVector<Token, 4> content;
+    while (!peek(TokenKind::EndRawCodeKeyword) && !peek(TokenKind::EndOfFile))
+        content.push_back(consume());
+
+    auto endKeyword = expect(TokenKind::EndRawCodeKeyword);
+    return factory.metaHDLRawCode(attributes, keyword, TokenList(alloc, content), endKeyword);
+}
+
+MetaHDLNonPortDeclarationSyntax& Parser::parseMetaHDLNonPortDeclaration(AttrList attributes) {
+    auto keyword = expect(TokenKind::NonPortKeyword);
+    auto name = expect(TokenKind::Identifier);
+    auto semi = expect(TokenKind::Semicolon);
+    return factory.metaHDLNonPortDeclaration(attributes, keyword, name, semi);
 }
 
 } // namespace slang::parsing

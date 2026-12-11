@@ -256,6 +256,12 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
         case TokenKind::FSMKeyword:
         case TokenKind::FSMNCKeyword:
             return &parseMetaHDLFSMStatement(attributes);
+        case TokenKind::MetaHDLKeyword:
+            return &parseMetaHDLControlStatement(attributes);
+        case TokenKind::RawCodeKeyword:
+            return &parseMetaHDLRawCode(attributes);
+        case TokenKind::NonPortKeyword:
+            return &parseMetaHDLNonPortDeclaration(attributes);
         case TokenKind::SpecifyKeyword:
             errorIfAttributes(attributes);
             return &parseSpecifyBlock(attributes);

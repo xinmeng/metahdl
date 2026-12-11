@@ -166,6 +166,7 @@ private:
           Diagnostics& diagnostics, SourceManager& sourceManager, LexerOptions options);
 
     Token lexToken(KeywordVersion keywordVersion);
+    Token lexMetaHDLRawCodeText();
     Token lexEscapeSequence(bool isMacroName);
     Token lexNumericLiteral();
     Token lexDollarSign();
@@ -238,6 +239,10 @@ private:
     // When true, '/' is not treated as the start of a comment in trivia scanning.
     // Used when parsing library map file paths that may contain /* glob patterns.
     bool filePathMode = false;
+
+    // When true, the text following a MetaHDL `rawcode` keyword is captured
+    // verbatim (up to `endrawcode`) as a single MetaHDLRawText token.
+    bool metaHDLRawCodeMode = false;
 
     // temporary storage for building arrays of trivia
     SmallVector<Trivia, 32> triviaBuffer;

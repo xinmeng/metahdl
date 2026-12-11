@@ -240,6 +240,16 @@ Token Lexer::lex() {
 
 Token Lexer::lex(KeywordVersion keywordVersion) {
     triviaBuffer.clear();
+
+    // In a MetaHDL rawcode block everything up to `endrawcode` is captured
+    // verbatim, without any trivia scanning, so that it can be reproduced
+    // exactly when printing the syntax tree back out.
+    if (options.metaHDLDialect && metaHDLRawCodeMode) {
+        metaHDLRawCodeMode = false;
+        mark();
+        return lexMetaHDLRawCodeText();
+    }
+
     lexTrivia<false>();
 
     // lex the next token
@@ -256,6 +266,23 @@ Token Lexer::lex(KeywordVersion keywordVersion) {
     }
 
     return token;
+}
+
+Token Lexer::lexMetaHDLRawCodeText() {
+    // Capture everything up to (but not including) the terminating `endrawcode`
+    // keyword. If it's missing, take the rest of the buffer; the parser will
+    // report the missing terminator.
+    static constexpr std::string_view endKeyword = "endrawcode";
+
+    const char* end = sourceEnd - 1;
+    std::string_view remaining(sourceBuffer, size_t(end - sourceBuffer));
+    size_t offset = remaining.find(endKeyword);
+    if (offset == std::string_view::npos)
+        sourceBuffer = end;
+    else
+        sourceBuffer += offset;
+
+    return create(TokenKind::MetaHDLRawText);
 }
 
 bool Lexer::isNextTokenOnSameLine() {
@@ -614,8 +641,12 @@ Token Lexer::lexToken(KeywordVersion keywordVersion) {
 
             // In the MetaHDL dialect additional contextual keywords are recognized.
             if (options.metaHDLDialect) {
-                if (auto kind = LF::getMetaHDLKeywordKind(lexeme()))
+                if (auto kind = LF::getMetaHDLKeywordKind(lexeme())) {
+                    if (*kind == TokenKind::RawCodeKeyword)
+                        metaHDLRawCodeMode = true;
+
                     return create(*kind);
+                }
             }
 
             return create(TokenKind::Identifier);

@@ -360,3 +360,4 @@ MacroEscapedQuote
 MacroPaste
 EmptyMacroArgument
 LineContinuation
+MetaHDLRawText

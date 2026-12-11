@@ -285,6 +285,117 @@ TEST_CASE("MetaHDL goto is only allowed inside an fsm block", "[mhdl-parser][fsm
     CHECK(sv.diagnostics().empty());
 }
 
+TEST_CASE("MetaHDL control statements parse all forms", "[mhdl-parser][metahdl]") {
+    std::string text =
+        "metahdl portchk;\n"
+        "metahdl + portchk;\n"
+        "metahdl - portchk;\n"
+        "metahdl clock = clk_125M;\n"
+        "metahdl width = 32;\n"
+        "metahdl message \"hi\";\n"
+        "metahdl exit;\n";
+    ParseFixture f(text, "metahdl.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 7);
+
+    auto& bare = module.members[0]->as<MetaHDLControlStatementSyntax>();
+    CHECK(!bare.op);
+    CHECK(bare.name.valueText() == "portchk");
+    CHECK(bare.value == nullptr);
+
+    auto& plus = module.members[1]->as<MetaHDLControlStatementSyntax>();
+    CHECK(plus.op.kind == TokenKind::Plus);
+    CHECK(plus.name.valueText() == "portchk");
+
+    auto& minus = module.members[2]->as<MetaHDLControlStatementSyntax>();
+    CHECK(minus.op.kind == TokenKind::Minus);
+
+    auto& identAssign = module.members[3]->as<MetaHDLControlStatementSyntax>();
+    CHECK(identAssign.name.valueText() == "clock");
+    REQUIRE(identAssign.value);
+    CHECK(identAssign.value->kind == SyntaxKind::IdentifierName);
+    CHECK(identAssign.value->as<IdentifierNameSyntax>().identifier.valueText() == "clk_125M");
+
+    auto& numAssign = module.members[4]->as<MetaHDLControlStatementSyntax>();
+    CHECK(numAssign.name.valueText() == "width");
+    REQUIRE(numAssign.value);
+    CHECK(numAssign.value->kind == SyntaxKind::IntegerLiteralExpression);
+
+    auto& message = module.members[5]->as<MetaHDLMessageStatementSyntax>();
+    CHECK(message.message.valueText() == "message");
+    CHECK(message.text.rawText() == "\"hi\"");
+
+    auto& exit = module.members[6]->as<MetaHDLExitStatementSyntax>();
+    CHECK(exit.exitKeyword.valueText() == "exit");
+
+    CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL rawcode is preserved verbatim", "[mhdl-parser][metahdl]") {
+    std::string text =
+        "rawcode\n"
+        "// passed through verbatim\n"
+        "`ifdef FOO\n"
+        "  assign x = 1'b1;\n"
+        "`endif\n"
+        "endrawcode\n";
+    ParseFixture f(text, "rawcode.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLRawCode);
+
+    auto& raw = module.members[0]->as<MetaHDLRawCodeSyntax>();
+    REQUIRE(raw.content.size() == 1);
+    CHECK(raw.content[0].kind == TokenKind::MetaHDLRawText);
+    CHECK(raw.content[0].rawText() ==
+          "\n// passed through verbatim\n`ifdef FOO\n  assign x = 1'b1;\n`endif\n");
+    CHECK(raw.endKeyword.kind == TokenKind::EndRawCodeKeyword);
+
+    // The preprocessor must not expand directives inside the raw block, and
+    // printing must reproduce the original text exactly.
+    CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL nonport declares an internal net", "[mhdl-parser][metahdl]") {
+    std::string text = "nonport c;\n";
+    ParseFixture f(text, "nonport.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLNonPortDeclaration);
+
+    auto& nonport = module.members[0]->as<MetaHDLNonPortDeclarationSyntax>();
+    CHECK(nonport.name.valueText() == "c");
+    CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL parse statement reports not supported", "[mhdl-parser][metahdl]") {
+    std::string text = "metahdl parse \"mkhdl -o out\";\n";
+    ParseFixture f(text, "parse_stmt.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLParseStatement);
+
+    auto& parse = module.members[0]->as<MetaHDLParseStatementSyntax>();
+    CHECK(parse.parseKeyword.valueText() == "parse");
+    CHECK(parse.command.rawText() == "\"mkhdl -o out\"");
+    CHECK(f.hasDiag(slang::diag::MetaHDLParseNotSupported));
+}
+
 TEST_CASE("MetaHDL keywords remain identifiers in .sv files", "[mhdl-parser][keywords]") {
     // `ff` and `goto` are ordinary identifiers in standard SV, both as
     // declarations and as expressions.
