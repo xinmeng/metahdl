@@ -195,3 +195,37 @@ TEST_CASE("lowerToVerilog emits Verilog-2001 for the same inferred module",
   CHECK(verilog.find("logic") == std::string::npos);
   CHECK(test::elaborationError(verilog, "verilog.v").empty());
 }
+
+TEST_CASE("declared packed ranges survive SystemVerilog lowering",
+          "[lower][skeleton][range]") {
+  const std::string sv = lowerText(
+      "input [15:8] a;\n"
+      "output [0:7] y;\n"
+      "logic [15:8] w;\n"
+      "assign w = a;\n"
+      "assign y = w;\n",
+      "ranges");
+
+  CHECK(sv.find("   input logic [15:8] a;") != std::string::npos);
+  CHECK(sv.find("   output logic [0:7] y;") != std::string::npos);
+  CHECK(sv.find("   logic [15:8] w;") != std::string::npos);
+  CHECK(sv.find("[7:0] a") == std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
+}
+
+TEST_CASE("initialized declarations are printed verbatim and never ports",
+          "[lower][skeleton][init]") {
+  const std::string sv = lowerText(
+      "const logic [3:0] K = 4'd3;\n"
+      "input [7:0] a;\n"
+      "output [3:0] o;\n"
+      "assign o = a ? K : 4'd0;\n",
+      "initconst");
+
+  CHECK(sv.find("const logic [3:0] K = 4'd3;") != std::string::npos);
+  CHECK(sv.find("input logic [3:0] K;") == std::string::npos);
+  CHECK(sv.find("module initconst (\n   a,\n   o\n);") != std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
+}

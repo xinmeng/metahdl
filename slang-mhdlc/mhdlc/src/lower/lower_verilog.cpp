@@ -91,18 +91,6 @@ bool hasDeclaratorInitializer(const DataDeclarationSyntax& declaration) {
   return false;
 }
 
-/// True for a declaration that is a procedural item (inside a named/unnamed
-/// begin-end or directly in a function/task body). Module-level declarations
-/// are handled by validateVerilogDeclarations.
-bool isProceduralDeclaration(const SyntaxNode& node) {
-  const SyntaxNode* parent = node.parent;
-  if (!parent)
-    return false;
-  return BlockStatementSyntax::isKind(parent->kind) ||
-         parent->kind == SyntaxKind::FunctionDeclaration ||
-         parent->kind == SyntaxKind::TaskDeclaration;
-}
-
 /// Rejects SV-only syntax nested anywhere inside a member that would otherwise
 /// be printed as-is. Called for unmodified members and for the synthesized
 /// blocks' expressions, so nothing invalid reaches the output.
@@ -279,10 +267,11 @@ void scanVerilogSyntax(const SyntaxNode& node) {
                     "Verilog-2001; name the block",
                     node.getFirstToken().location());
       }
-      if (isProceduralDeclaration(node) &&
-          hasDeclaratorInitializer(node.as<DataDeclarationSyntax>())) {
-        unsupported("a declaration initializer inside a procedural block is not "
-                    "legal Verilog-2001",
+      // Variable initialization is SV-only at every scope (module, generate,
+      // procedural block). Initialized module-level declarations are printed
+      // verbatim by the SV path, so this is the fail-closed Verilog check.
+      if (hasDeclaratorInitializer(node.as<DataDeclarationSyntax>())) {
+        unsupported("a declaration initializer has no Verilog-2001 spelling",
                     node.getFirstToken().location());
       }
       break;
@@ -420,6 +409,22 @@ void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
   for (const auto* member : unit.members) {
     if (!member)
       continue;
+    // Packages are hoisted to file scope in SystemVerilog mode; Verilog-2001
+    // has no package spelling at all. Check before the synthesized-member skip
+    // because PackageDeclaration is synthesized.
+    if (member->kind == SyntaxKind::PackageDeclaration) {
+      unsupported("package '" +
+                      std::string(member->as<ModuleDeclarationSyntax>()
+                                      .header->name.valueText()) +
+                      "' has no Verilog-2001 spelling",
+                  member->getFirstToken().location());
+    }
+    // Imports are hoisted inside the module in SV mode; Verilog has no
+    // package import at all.
+    if (member->kind == SyntaxKind::PackageImportDeclaration) {
+      unsupported("a package import has no Verilog-2001 spelling",
+                  member->getFirstToken().location());
+    }
     if (isSynthesizedMember(*member, inferred.ir) ||
         isInstanceMember(inferred, *member))
       continue;
@@ -445,6 +450,7 @@ void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
       case SyntaxKind::GenerateRegion:
       case SyntaxKind::HierarchyInstantiation:
       case SyntaxKind::GenvarDeclaration:
+      case SyntaxKind::DataDeclaration:
         scanVerilogSyntax(*member);
         continue;
       default:

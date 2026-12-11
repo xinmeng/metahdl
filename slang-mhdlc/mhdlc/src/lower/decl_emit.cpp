@@ -213,6 +213,11 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   for (const auto& signal : inferred.signals) {
     if (signal.direction != mhdlc::PortDir::NonPort)
       continue;
+    // Initialized declarations are printed verbatim as unmodified members:
+    // synthesizing them here would duplicate the declaration and drop the
+    // initializer.
+    if (signal.hasInitializer)
+      continue;
     std::string text;
     if (ctx.verilog()) {
       text = signal.driverKind == infer::DriverKind::Procedural ? "reg" : "wire";
@@ -221,7 +226,12 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
     else {
       text = "logic";
     }
-    const std::string range = forcedRange(signal.width, opt.forceWidthOutput);
+    // Preserve the declared packed range (`[15:8]`, `[0:7]`) when there is
+    // one; only synthesized/inferred nets get the canonical (width-1):0 form.
+    const std::string range =
+        signal.declaredRangeText.empty()
+            ? forcedRange(signal.width, opt.forceWidthOutput)
+            : signal.declaredRangeText;
     if (!range.empty()) {
       text += " [";
       text += range;

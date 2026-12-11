@@ -191,8 +191,7 @@ TEST_CASE("inferWidth reports M2 diagnostics for casts and aggregates",
   }
 }
 
-TEST_CASE("module inference fills Phase A widths and ranges", "[infer][width][module]") {
-  MetaHDLParser parser(
+TEST_CASE("module inference fills Phase A widths and ranges", "[infer][width][module]") {  MetaHDLParser parser(
       "parameter W = 8;\n"
       "parameter P = N;\n"
       "input [7:0] i;\n"
@@ -324,5 +323,137 @@ TEST_CASE("assignment width mismatches are warnings", "[infer][width]") {
   REQUIRE(conflicts.size() == 2);
   for (const Diagnostic* conflict : conflicts)
     CHECK(conflict->severity == Severity::Warning);
+  CHECK_FALSE(hasErrors(inferred.diagnostics));
+}
+
+TEST_CASE("declared packed ranges keep their bounds and true width",
+          "[infer][width][range]") {
+  MetaHDLParser parser(
+      "input [15:8] a;\n"
+      "output [0:7] y;\n"
+      "logic [15:8] w;\n"
+      "assign w = a;\n"
+      "assign y = w;\n",
+      "widths_ranges.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "ranges", fixture.db());
+
+  // A byte lane keeps its declared indexing: the width is 8, not -6, and the
+  // port text is the declared range, not (width-1):0.
+  REQUIRE(inferred.findSignal("a"));
+  CHECK(inferred.findSignal("a")->width.constantValue() == 8);
+  CHECK(inferred.findSignal("a")->widthExplicit);
+  REQUIRE(inferred.findPort("a"));
+  CHECK(inferred.findPort("a")->info.widthExpr == "15:8");
+
+  // Ascending constant ranges are eight-bit vectors too.
+  REQUIRE(inferred.findSignal("y"));
+  CHECK(inferred.findSignal("y")->width.constantValue() == 8);
+  REQUIRE(inferred.findPort("y"));
+  CHECK(inferred.findPort("y")->info.widthExpr == "0:7");
+
+  // Internal declarations carry the declared text for the emitter.
+  REQUIRE(inferred.findSignal("w"));
+  CHECK(inferred.findSignal("w")->width.constantValue() == 8);
+  CHECK(inferred.findSignal("w")->declaredRangeText == "15:8");
+  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdl::infer.range-orientation"));
+}
+
+TEST_CASE("symbolic non-descending ranges warn once and preserve text",
+          "[infer][width][range]") {
+  MetaHDLParser parser(
+      "parameter W = 8;\n"
+      "input [0:W-1] a;\n"
+      "output o;\n"
+      "assign o = a[0];\n",
+      "widths_ascending.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "ascending", fixture.db());
+
+  REQUIRE(inferred.findPort("a"));
+  CHECK(inferred.findPort("a")->info.widthExpr == "0:W - 1");
+  CHECK(countCode(inferred.diagnostics, "mhdl::infer.range-orientation") == 1);
+  CHECK_FALSE(hasErrors(inferred.diagnostics));
+}
+
+TEST_CASE("initialized declarations stay internal and keep their width",
+          "[infer][width][init]") {
+  MetaHDLParser parser(
+      "const logic [3:0] K = 4'd3;\n"
+      "input [7:0] a;\n"
+      "output [3:0] o;\n"
+      "assign o = a ? K : 4'd0;\n",
+      "widths_init.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "init", fixture.db());
+
+  REQUIRE(inferred.findSignal("K"));
+  CHECK(inferred.findSignal("K")->direction == PortDir::NonPort);
+  CHECK(inferred.findSignal("K")->hasInitializer);
+  CHECK(inferred.findSignal("K")->width.constantValue() == 4);
+  CHECK(inferred.findPort("K") == nullptr);
+  CHECK(inferred.findPort("a"));
+  CHECK(inferred.findPort("o"));
+}
+
+TEST_CASE("unsupported declaration types are inference errors",
+          "[infer][width][failclosed]") {
+  MetaHDLParser parser(
+      "input logic [3:0][7:0] bus;\n"
+      "output o;\n"
+      "assign o = bus[0][0];\n",
+      "widths_mda_error.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "mda_error", fixture.db());
+
+  const std::vector<const Diagnostic*> errors =
+      findAll(inferred.diagnostics, "mhdl::infer.unsupported-decl-width");
+  REQUIRE(errors.size() == 1);
+  CHECK(errors[0]->severity == Severity::Error);
+  CHECK(errors[0]->message.find("bus") != std::string::npos);
+  CHECK(hasErrors(inferred.diagnostics));
+}
+
+TEST_CASE("package-scoped widths warn but keep the declared range",
+          "[infer][width][package]") {
+  MetaHDLParser parser(
+      "package pkg;\n"
+      "  localparam W = 8;\n"
+      "endpackage\n"
+      "import pkg::*;\n"
+      "input [W-1:0] a;\n"
+      "output o;\n"
+      "assign o = a[0];\n",
+      "widths_package.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "pkgwidth", fixture.db());
+
+  REQUIRE(inferred.findPort("a"));
+  CHECK(inferred.findPort("a")->info.widthExpr == "W - 1:0");
+  const std::vector<const Diagnostic*> warnings =
+      findAll(inferred.diagnostics, "mhdl::infer.unresolved-decl-width");
+  REQUIRE(warnings.size() == 1);
+  CHECK(warnings[0]->severity == Severity::Warning);
+  CHECK(warnings[0]->message.find("'a'") != std::string::npos);
   CHECK_FALSE(hasErrors(inferred.diagnostics));
 }

@@ -96,8 +96,26 @@ bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
     case SyntaxKind::MetaHDLExitStatement:
       // `metahdl exit;` terminates the compiler run; it is never emitted.
       return true;
-    case SyntaxKind::DataDeclaration:
-      return !isInstanceDeclaration(ir, member.as<slang::syntax::DataDeclarationSyntax>());
+    case SyntaxKind::PackageDeclaration:
+      // Hoisted to file scope before the module header (I3); never a member.
+      return true;
+    case SyntaxKind::PackageImportDeclaration:
+      // Hoisted to the top of the module body so port widths that reference a
+      // package localparam resolve (I3); never printed in source order.
+      return true;
+    case SyntaxKind::DataDeclaration: {
+      auto& declaration = member.as<slang::syntax::DataDeclarationSyntax>();
+      if (isInstanceDeclaration(ir, declaration))
+        return false;
+      for (const auto* declarator : declaration.declarators) {
+        if (declarator && declarator->initializer) {
+          // Initialized declarations carry their own storage and initializer;
+          // lowering prints the original member verbatim (I1).
+          return false;
+        }
+      }
+      return true;
+    }
     default:
       return false;
   }
@@ -456,7 +474,42 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   std::string out;
   if (ctx.options.codeLocation && ctx.sourceManager && !unit.members.empty())
     appendCodeLocation(out, ctx, unit.getFirstToken().location());
+  // Packages are file-scope constructs: hoist every top-level package verbatim
+  // above the module so package declarations and their imports are legal
+  // SystemVerilog (I3). The body loop skips them as synthesized members.
+  std::string fileScope;
+  for (const auto* member : unit.members) {
+    if (!member || member->kind != slang::syntax::SyntaxKind::PackageDeclaration)
+      continue;
+    std::string chunk = dialectText(*member, ctx);
+    if (fileScope.empty())
+      chunk = std::string(stripLeadingNewlines(chunk));
+    appendChunk(fileScope, chunk, fileScope.empty());
+    if (!fileScope.empty() && fileScope.back() != '\n')
+      fileScope += '\n';
+  }
+  if (!fileScope.empty()) {
+    fileScope += '\n';
+    out += fileScope;
+  }
   appendModuleHeader(out, inferred);
+
+  // Imports stay inside the module but move above the synthesized declaration
+  // section: a port width that references a package localparam must see the
+  // import at its point of declaration.
+  bool anyImport = false;
+  for (const auto* member : unit.members) {
+    if (!member || member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
+      continue;
+    std::string chunk = dialectText(*member, ctx);
+    chunk = std::string(stripLeadingNewlines(chunk));
+    appendChunk(out, chunk, /* firstChunk */ true);
+    if (out.back() != '\n')
+      out += '\n';
+    anyImport = true;
+  }
+  if (anyImport)
+    appendBlankLine(out);
   // The header is synthesized; the declaration section is anchored to file
   // line 1 so every following synthesized block has a deterministic origin.
   appendLineDirective(out, ctx, unit.getFirstToken().location(), 1);

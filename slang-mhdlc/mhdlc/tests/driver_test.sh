@@ -64,3 +64,133 @@ grep -q 'ok.sv' "$TMP/log"
 "$BIN" -mb "$TMP/mb" -o "$TMP/out" -l "$TMP/log" top.mhdl >/dev/null 2>&1
 grep -q 'top ' "$TMP/log"
 grep -q 'top.mhdl' "$TMP/log"
+
+# --- M1 final-fix fail-closed diagnostics -----------------------------------
+mkdir -p "$TMP/ip" "$TMP/outfix"
+cat > "$TMP/ip/moda.sv" <<'MODAEOF'
+module moda (input logic i1, output logic o1);
+endmodule
+MODAEOF
+
+cat > "$TMP/mb/mda_bad.mhdl" <<'MDAEOF'
+input logic [3:0][7:0] bus;
+output o;
+assign o = bus[0][0];
+MDAEOF
+cat > "$TMP/mb/struct_bad.mhdl" <<'STRUCTEOF'
+input pair_t din;
+output o;
+assign o = din.f[0];
+STRUCTEOF
+cat > "$TMP/mb/named_bad.mhdl" <<'NAMEDEOF'
+pair_t p;
+input i;
+output o;
+assign p = i;
+assign o = p.f[0];
+NAMEDEOF
+for bad in mda_bad struct_bad named_bad; do
+  set +e
+  "$BIN" -mb "$TMP/mb" -o "$TMP/outfix" "$bad.mhdl" 2>"$TMP/$bad.err"
+  rc=$?
+  set -e
+  test "$rc" -eq 1
+  grep -q 'unsupported-decl-width' "$TMP/$bad.err"
+  test ! -f "$TMP/outfix/$bad.sv"
+done
+
+# Packages are hoisted; unresolved simple ranges only warn.
+cat > "$TMP/mb/pkg_ok.mhdl" <<'PKGEOF'
+package pkg;
+  localparam W = 8;
+endpackage
+import pkg::*;
+input [W-1:0] a;
+output o;
+assign o = a[0];
+PKGEOF
+"$BIN" -mb "$TMP/mb" -o "$TMP/outfix" -L pkg_ok.mhdl 2>"$TMP/pkg.err"
+grep -q 'unresolved-decl-width' "$TMP/pkg.err"
+if grep -q 'error:' "$TMP/pkg.err"; then
+  cat "$TMP/pkg.err" >&2
+  exit 1
+fi
+test -f "$TMP/outfix/pkg_ok.sv"
+pkg_line=$(grep -n '^package pkg;' "$TMP/outfix/pkg_ok.sv" | cut -d: -f1)
+mod_line=$(grep -n '^module pkg_ok' "$TMP/outfix/pkg_ok.sv" | cut -d: -f1)
+test "$pkg_line" -lt "$mod_line"
+
+set +e
+"$BIN" -mb "$TMP/mb" -o "$TMP/outfix" -verilog pkg_ok.mhdl 2>"$TMP/pkgv.err"
+rc=$?
+set -e
+test "$rc" -eq 1
+grep -q 'verilog-unsupported' "$TMP/pkgv.err"
+test ! -f "$TMP/outfix/pkg_ok.v"
+
+# MetaHDL constructs inside generate regions fail closed; pure SV generates
+# still pass through.
+cat > "$TMP/mb/gen_ff.mhdl" <<'GENFFEOF'
+input clk;
+input rst_n;
+output q;
+generate
+  if (1) begin : g
+    ff clk, rst_n;
+      q, 1'b1, 1'b0;
+    endff
+  end
+endgenerate
+GENFFEOF
+cat > "$TMP/mb/gen_inst.mhdl" <<'GENINSTEOF'
+input i;
+output o;
+generate
+  if (1) begin : g
+    moda u;
+  end
+endgenerate
+GENINSTEOF
+cat > "$TMP/mb/gen_ok.mhdl" <<'GENOKEOF'
+input i;
+output o;
+generate
+  if (1) begin : g
+    assign o = i;
+  end
+endgenerate
+GENOKEOF
+for bad in gen_ff gen_inst; do
+  set +e
+  "$BIN" -mb "$TMP/mb" -ib "$TMP/ip" -o "$TMP/outfix" "$bad.mhdl" 2>"$TMP/$bad.err"
+  rc=$?
+  set -e
+  test "$rc" -eq 1
+  grep -q 'generate-unsupported' "$TMP/$bad.err"
+  test ! -f "$TMP/outfix/$bad.sv"
+done
+"$BIN" -mb "$TMP/mb" -ib "$TMP/ip" -o "$TMP/outfix" -L gen_ok.mhdl 2>/dev/null
+test -f "$TMP/outfix/gen_ok.sv"
+grep -q 'assign o = i;' "$TMP/outfix/gen_ok.sv"
+
+# Initialized declarations stay internal and are emitted verbatim; Verilog
+# rejects them.
+cat > "$TMP/mb/init_ok.mhdl" <<'INITEOF'
+const logic [3:0] K = 4'd3;
+input [7:0] a;
+output [3:0] o;
+assign o = a ? K : 4'd0;
+INITEOF
+"$BIN" -mb "$TMP/mb" -o "$TMP/outfix" -L init_ok.mhdl 2>"$TMP/init.err"
+grep -q "const logic \[3:0\] K = 4'd3;" "$TMP/outfix/init_ok.sv"
+if grep -q 'input logic \[3:0\] K;' "$TMP/outfix/init_ok.sv"; then
+  echo "initialized declaration became an input port" >&2
+  exit 1
+fi
+set +e
+"$BIN" -mb "$TMP/mb" -o "$TMP/outfix" -verilog init_ok.mhdl 2>"$TMP/initv.err"
+rc=$?
+set -e
+test "$rc" -eq 1
+grep -q 'verilog-unsupported' "$TMP/initv.err"
+grep -q 'initializer' "$TMP/initv.err"

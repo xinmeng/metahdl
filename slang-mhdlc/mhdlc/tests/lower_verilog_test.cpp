@@ -833,3 +833,19 @@ TEST_CASE("a for-init declaration is a fatal verilog diagnostic",
       "end\n",
       "forinitbad", "logic", "for loop initializer");
 }
+
+TEST_CASE("verilog preserves declared packed ranges", "[lower][verilog][range]") {
+  const std::string v = lowerText(
+      "input [15:8] a;\n"
+      "output [0:7] y;\n"
+      "logic [15:8] w;\n"
+      "assign w = a;\n"
+      "assign y = w;\n",
+      "verilogranges");
+
+  CHECK(v.find("   input wire [15:8] a;") != std::string::npos);
+  CHECK(v.find("   output wire [0:7] y;") != std::string::npos);
+  CHECK(v.find("   wire [15:8] w;") != std::string::npos);
+  INFO(verilogElaborationError(v));
+  CHECK(verilogElaborationError(v).empty());
+}

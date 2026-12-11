@@ -521,6 +521,11 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
 
+  // Generate regions are printed verbatim in M1; a MetaHDL construct nested in
+  // one would reach the output as unexpanded syntax. Fail closed before any
+  // lowering runs (I2).
+  appendDiagnostics(result.diagnostics, collectGenerateDiagnostics(unit, db));
+
   // `metahdl name;` is accepted by the parser but does nothing; report the
   // legacy warning once per statement. The statement itself is a no-op for
   // every control (portchk/relaxedfsm/clock/reset/...).

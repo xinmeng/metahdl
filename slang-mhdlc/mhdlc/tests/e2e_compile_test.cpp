@@ -254,3 +254,78 @@ TEST_CASE("-L suppresses line directives", "[e2e][compile]") {
   INFO(error);
   CHECK(error.empty());
 }
+
+TEST_CASE("package declarations are hoisted above the module",
+          "[e2e][compile][package]") {
+  mhdlctest::TempTree tree(
+      {{"mb/pkg.mhdl",
+        "package pkg;\n"
+        "  localparam W = 8;\n"
+        "endpackage\n"
+        "import pkg::*;\n"
+        "input [W-1:0] a;\n"
+        "output o;\n"
+        "assign o = a[0];\n"}});
+
+  mhdlc::Options options;
+  options.mhdlBase = (tree.root() / "mb").string();
+  options.outputBase = (tree.root() / "out").string();
+  options.files = {"pkg.mhdl"};
+
+  REQUIRE(mhdlc::runCompiler(options) == 0);
+
+  const fs::path path = tree.root() / "out/pkg.sv";
+  REQUIRE(fs::exists(path));
+  const std::string sv = readFile(path);
+  const size_t package = sv.find("package pkg;");
+  const size_t module = sv.find("module pkg");
+  const size_t import = sv.find("import pkg::*;");
+  REQUIRE(package != std::string::npos);
+  REQUIRE(module != std::string::npos);
+  REQUIRE(import != std::string::npos);
+  CHECK(package < module);
+  CHECK(module < import);
+  CHECK(sv.find("input logic [W - 1:0] a;") != std::string::npos);
+
+  // The package/import/declaration order must be legal SystemVerilog.
+  const std::string error = elaborationError({{"pkg.sv", sv}});
+  INFO(error);
+  CHECK(error.empty());
+
+  // Verilog-2001 has no package spelling: fail closed without output.
+  mhdlc::Options verilog = options;
+  verilog.verilog = true;
+  REQUIRE(mhdlc::runCompiler(verilog) == 1);
+  CHECK_FALSE(fs::exists(tree.root() / "out/pkg.v"));
+}
+
+TEST_CASE("unsupported declaration widths fail closed without output",
+          "[e2e][compile][width]") {
+  mhdlctest::TempTree tree({
+      {"mb/mda.mhdl",
+       "input logic [3:0][7:0] bus;\n"
+       "output o;\n"
+       "assign o = bus[0][0];\n"},
+      {"mb/struct.mhdl",
+       "input pair_t din;\n"
+       "output o;\n"
+       "assign o = din.f[0];\n"},
+      {"mb/named.mhdl",
+       "pair_t p;\n"
+       "input i;\n"
+       "output o;\n"
+       "assign p = i;\n"
+       "assign o = p.f[0];\n"},
+  });
+
+  for (const char* name : {"mda.mhdl", "struct.mhdl", "named.mhdl"}) {
+    INFO(name);
+    mhdlc::Options options;
+    options.mhdlBase = (tree.root() / "mb").string();
+    options.outputBase = (tree.root() / "out").string();
+    options.files = {name};
+    REQUIRE(mhdlc::runCompiler(options) == 1);
+    const std::string stem = fs::path(name).stem().string();
+    CHECK_FALSE(fs::exists(tree.root() / "out" / (stem + ".sv")));
+  }
+}

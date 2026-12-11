@@ -999,7 +999,12 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
     const DeclIR* decl = explicitInfo.count(name) ? explicitInfo[name] : nullptr;
 
     PortDir direction = PortDir::NonPort;
-    if (decl && decl->hasExplicitDirection) {
+    if (decl && decl->hasInitializer) {
+      // A declarator initializer gives the variable its own storage: it is
+      // internal regardless of reads/drives and must never become a port.
+      direction = PortDir::NonPort;
+    }
+    else if (decl && decl->hasExplicitDirection) {
       direction = decl->direction;
       if (decl->isInterface)
         direction = PortDir::Interface;

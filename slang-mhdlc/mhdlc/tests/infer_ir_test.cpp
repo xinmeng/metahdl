@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "infer_test_util.hh"
+#include "mhdlc/infer/infer.hh"
 #include "mhdlc/infer/ir.hh"
 
 using namespace mhdlc;
@@ -157,4 +158,78 @@ TEST_CASE("infer IR keeps typedef-typed declarations as declarations",
   CHECK(ir.instances.empty());
   REQUIRE(ir.findDecl("p"));
   CHECK(ir.findDecl("p")->kind == DeclIR::Kind::Data);
+}
+
+TEST_CASE("generate regions reject nested MetaHDL constructs",
+          "[infer][ir][generate]") {
+  {
+    MetaHDLParser parser(
+        "input clk;\n"
+        "input rst_n;\n"
+        "output q;\n"
+        "generate\n"
+        "  if (1) begin : g\n"
+        "    ff clk, rst_n;\n"
+        "      q, 1'b1, 1'b0;\n"
+        "    endff\n"
+        "  end\n"
+        "endgenerate\n",
+        "generate_ff.mhdl");
+    auto& module = parser.module();
+    INFO(parser.diagnosticSummary());
+    REQUIRE_FALSE(parser.hasErrors());
+
+    InferFixture fixture;
+    const std::vector<Diagnostic> diagnostics =
+        collectGenerateDiagnostics(module, fixture.db());
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].code == "mhdl::infer.generate-unsupported");
+    CHECK(diagnostics[0].severity == Severity::Error);
+    CHECK(diagnostics[0].message.find("ff") != std::string::npos);
+  }
+
+  {
+    // The `moda u;` fallback is a declaration until ModuleIR resolves it; the
+    // generate walker must apply the same instance test.
+    MetaHDLParser parser(
+        "input i;\n"
+        "output o;\n"
+        "generate\n"
+        "  if (1) begin : g\n"
+        "    moda u;\n"
+        "  end\n"
+        "endgenerate\n",
+        "generate_instance.mhdl");
+    auto& module = parser.module();
+    REQUIRE_FALSE(parser.hasErrors());
+
+    InferFixture fixture;
+    REQUIRE(fixture.db().find("moda") != nullptr);
+    const std::vector<Diagnostic> diagnostics =
+        collectGenerateDiagnostics(module, fixture.db());
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].code == "mhdl::infer.generate-unsupported");
+
+    // inferModule appends the same diagnostics so the driver aborts.
+    InferredModule inferred = inferModule(module, "gen_inst", fixture.db());
+    CHECK(hasErrors(inferred.diagnostics));
+  }
+
+  {
+    // Plain SystemVerilog generate bodies stay pass-through.
+    MetaHDLParser parser(
+        "input i;\n"
+        "output o;\n"
+        "generate\n"
+        "  if (1) begin : g\n"
+        "    assign o = i;\n"
+        "  end\n"
+        "endgenerate\n",
+        "generate_ok.mhdl");
+    auto& module = parser.module();
+    REQUIRE_FALSE(parser.hasErrors());
+
+    InferFixture fixture;
+    CHECK(collectGenerateDiagnostics(module, fixture.db()).empty());
+  }
 }
