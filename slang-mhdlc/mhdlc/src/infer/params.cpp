@@ -329,6 +329,11 @@ ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
 }
 
 WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params) {
+  // A named/struct/enum/MDA type or a non-simple packed dimension has no width
+  // M1 can compute. Do not fall back to the 1-bit default: the caller must
+  // leave the connected net unconstrained and report the unknown port width.
+  if (port.widthUnknown)
+    return WidthExpr::unknown();
   if (port.widthExpr.empty())
     return WidthExpr::constant(1);
   if (std::optional<WidthExpr> folded = slangPortWidth(port, params))

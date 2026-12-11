@@ -5,9 +5,11 @@
 #include <vector>
 
 #include "infer_test_util.hh"
+#include "mhdlc/ib_parser.hh"
 #include "mhdlc/infer/infer.hh"
 #include "mhdlc/infer/net_graph.hh"
 #include "mhdlc/infer/params.hh"
+#include "test_util.hh"
 
 using namespace mhdlc;
 using namespace mhdlc::infer;
@@ -29,6 +31,15 @@ bool hasCode(const std::vector<Diagnostic>& diagnostics, std::string_view code) 
       return true;
   }
   return false;
+}
+
+const Diagnostic* findCode(const std::vector<Diagnostic>& diagnostics,
+                           std::string_view code) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.code == code)
+      return &diagnostic;
+  }
+  return nullptr;
 }
 
 std::string diagnosticSummary(const std::vector<Diagnostic>& diagnostics) {
@@ -188,4 +199,85 @@ TEST_CASE("unknown named parameter overrides are rejected", "[infer][params]") {
   InferFixture fixture;
   InferredModule inferred = inferModule(unit, "modd", fixture.db());
   CHECK(hasCode(inferred.diagnostics, "mhdl::infer.unknown-param"));
+}
+
+TEST_CASE("IB multi-dimensional packed ports carry their full width",
+          "[infer][params][ib][mda]") {
+  mhdlctest::TempTree tree({
+      {"ip/mda_ip.sv",
+       "module mda_ip (\n"
+       "  input  logic [3:0][7:0] bus,\n"
+       "  output logic [3:0][7:0] out\n"
+       ");\n"
+       "endmodule\n"},
+  });
+  const mhdlc::ModuleInterface iface =
+      mhdlc::parseIbInterface((tree.root() / "ip/mda_ip.sv").string(), "mda_ip");
+  REQUIRE(iface.ports.size() == 2);
+  CHECK(iface.ports[0].widthExpr == "3:0][7:0");
+  CHECK_FALSE(iface.ports[0].widthUnknown);
+
+  const ParamEnv noOverrides;
+  CHECK(instancePortWidth(iface.ports[0], noOverrides).constantValue() == 32);
+  CHECK(instancePortWidth(iface.ports[1], noOverrides).constantValue() == 32);
+
+  // The constraint reaches the connected nets: both become 32 bits instead of
+  // the first packed dimension (4 bits).
+  MetaHDLParser parser(
+      "mda_ip u ( .bus(bus), .out(result) );\n"
+      "assign bus = 32'd0;\n",
+      "mda_top.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  fixture.db().add(iface);
+  InferredModule inferred = inferModule(unit, "mda_top", fixture.db());
+  INFO(diagnosticSummary(inferred.diagnostics));
+  CHECK(signalWidth(inferred, "bus").constantValue() == 32);
+  CHECK(signalWidth(inferred, "result").constantValue() == 32);
+}
+
+TEST_CASE("IB unresolved port types do not constrain net widths",
+          "[infer][params][ib][failclosed]") {
+  mhdlctest::TempTree tree({
+      {"ip/struct_ip.sv",
+       "module struct_ip (\n"
+       "  input  pair_t din,\n"
+       "  output logic  o\n"
+       ");\n"
+       "endmodule\n"},
+  });
+  const mhdlc::ModuleInterface iface =
+      mhdlc::parseIbInterface((tree.root() / "ip/struct_ip.sv").string(),
+                              "struct_ip");
+  REQUIRE(iface.ports.size() == 2);
+  CHECK(iface.ports[0].widthUnknown);
+  CHECK(iface.ports[0].typeText == "pair_t");
+  const ParamEnv noOverrides;
+  CHECK(instancePortWidth(iface.ports[0], noOverrides).isUnknown());
+
+  MetaHDLParser parser(
+      "struct_ip u ( .din(din), .o(o) );\n"
+      "assign din = 8'd0;\n",
+      "struct_top.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  fixture.db().add(iface);
+  InferredModule inferred = inferModule(unit, "struct_top", fixture.db());
+  INFO(diagnosticSummary(inferred.diagnostics));
+
+  // The unresolved port is reported instead of silently imposing 1 bit; other
+  // width evidence (the assignment) determines the net.
+  const Diagnostic* warning =
+      findCode(inferred.diagnostics, "mhdl::infer.unknown-port-width");
+  REQUIRE(warning);
+  CHECK(warning->severity == Severity::Warning);
+  CHECK(warning->message.find("struct_ip") != std::string::npos);
+  CHECK(warning->message.find("din") != std::string::npos);
+  CHECK(signalWidth(inferred, "din").constantValue() == 8);
 }

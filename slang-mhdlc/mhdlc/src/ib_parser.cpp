@@ -104,35 +104,92 @@ std::string firstDimensionText(const SourceManager& sourceManager,
   return dimensionText(sourceManager, **dims.begin());
 }
 
-/// Returns the text of the first packed dimension declared by a data type.
-std::string packedWidth(const SourceManager& sourceManager, const DataTypeSyntax& type) {
+/// Extracted packed width of one IB port.
+struct PackedWidthInfo {
+  /// Range text without brackets. Multiple simple ranges are joined as
+  /// `a:b][c:d` so the caller can wrap the whole thing in one `[ ... ]`.
+  std::string text;
+  /// True when the declared type (or one of its dimensions) cannot be reduced
+  /// to simple ranges; the connection width is then unknown, not 1 bit.
+  bool unknown = false;
+};
+
+PackedWidthInfo packedDimensions(const SourceManager& sourceManager,
+                                 const SyntaxList<VariableDimensionSyntax>& dims) {
+  PackedWidthInfo result;
+  if (dims.empty())
+    return result;
+
+  std::string joined;
+  for (const auto* dim : dims) {
+    if (!dim || !dim->specifier ||
+        dim->specifier->kind != SyntaxKind::RangeDimensionSpecifier) {
+      result.unknown = true;
+      return result;
+    }
+    const SelectorSyntax* selector =
+        dim->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+    if (!selector || !RangeSelectSyntax::isKind(selector->kind)) {
+      result.unknown = true;
+      return result;
+    }
+    if (!joined.empty())
+      joined += "][";
+    joined += dimensionText(sourceManager, *dim);
+  }
+  result.text = std::move(joined);
+  return result;
+}
+
+/// Width of an IB port declaration.
+///
+/// Every simple packed dimension is kept (multi-dimensional packed arrays are
+/// multiplied by evalRangeText); a non-simple dimension or an unresolved type
+/// marks the width unknown instead of silently keeping only the first
+/// dimension.
+PackedWidthInfo packedWidth(const SourceManager& sourceManager, const DataTypeSyntax& type) {
   if (IntegerTypeSyntax::isKind(type.kind))
-    return firstDimensionText(sourceManager, type.as<IntegerTypeSyntax>().dimensions);
+    return packedDimensions(sourceManager, type.as<IntegerTypeSyntax>().dimensions);
 
   switch (type.kind) {
-    case SyntaxKind::StructType:
-    case SyntaxKind::UnionType:
-      return firstDimensionText(sourceManager, type.as<StructUnionTypeSyntax>().dimensions);
-    case SyntaxKind::EnumType:
-      return firstDimensionText(sourceManager, type.as<EnumTypeSyntax>().dimensions);
     case SyntaxKind::ImplicitType:
-      return firstDimensionText(sourceManager, type.as<ImplicitTypeSyntax>().dimensions);
+      return packedDimensions(sourceManager, type.as<ImplicitTypeSyntax>().dimensions);
+    case SyntaxKind::StructType:
+    case SyntaxKind::UnionType: {
+      PackedWidthInfo result;
+      result.unknown = true;
+      result.text = firstDimensionText(sourceManager,
+                                       type.as<StructUnionTypeSyntax>().dimensions);
+      return result;
+    }
+    case SyntaxKind::EnumType: {
+      PackedWidthInfo result;
+      result.unknown = true;
+      result.text = firstDimensionText(sourceManager, type.as<EnumTypeSyntax>().dimensions);
+      return result;
+    }
     case SyntaxKind::NamedType: {
       // A packed dimension on a named type is parsed as part of the type name,
-      // e.g. `byte_t [3:0] x`.
+      // e.g. `byte_t [3:0] x`. The type itself is unresolved in M1.
+      PackedWidthInfo result;
+      result.unknown = true;
       auto& name = *type.as<NamedTypeSyntax>().name;
       if (name.kind != SyntaxKind::IdentifierSelectName)
-        return {};
+        return result;
       auto& selectName = name.as<IdentifierSelectNameSyntax>();
       if (selectName.selectors.empty())
-        return {};
+        return result;
       const auto* select = *selectName.selectors.begin();
       if (!select->selector)
-        return {};
-      return stripWhitespace(rawText(sourceManager, *select->selector));
+        return result;
+      result.text = stripWhitespace(rawText(sourceManager, *select->selector));
+      return result;
     }
-    default:
-      return {};
+    default: {
+      PackedWidthInfo result;
+      result.unknown = true;
+      return result;
+    }
   }
 }
 
@@ -266,7 +323,8 @@ void appendPortExpression(const PortExpressionSyntax& expr, std::vector<PortInfo
 
 void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& member,
                     PortDir& currentDirection, std::string& lastTypeText,
-                    std::string& lastWidth, std::vector<PortInfo>& ports) {
+                    std::string& lastWidth, bool& lastWidthUnknown,
+                    std::vector<PortInfo>& ports) {
   PortInfo port;
   switch (member.kind) {
     case SyntaxKind::ImplicitAnsiPort: {
@@ -289,12 +347,16 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
         // `var`, and the data type are all omitted; otherwise it is 1-bit logic.
         port.typeText = lastTypeText;
         port.widthExpr = lastWidth;
+        port.widthUnknown = lastWidthUnknown;
       }
       else {
         port.typeText = typeTextOf(sourceManager, type);
-        port.widthExpr = packedWidth(sourceManager, type);
+        const PackedWidthInfo width = packedWidth(sourceManager, type);
+        port.widthExpr = width.text;
+        port.widthUnknown = width.unknown;
         lastTypeText = port.typeText;
         lastWidth = port.widthExpr;
+        lastWidthUnknown = port.widthUnknown;
       }
       break;
     }
@@ -314,8 +376,13 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
 
 void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDeclarationSyntax& module,
                            std::vector<PortInfo>& ports) {
-  std::unordered_map<std::string, std::pair<PortDir, std::pair<std::string, std::string>>>
-      declared;
+  struct DeclaredPort {
+    PortDir dir = PortDir::Input;
+    std::string typeText;
+    std::string width;
+    bool widthUnknown = false;
+  };
+  std::unordered_map<std::string, DeclaredPort> declared;
   for (auto member : module.members) {
     if (member->kind != SyntaxKind::PortDeclaration)
       continue;
@@ -324,17 +391,17 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
     if (header.isInterface) {
       for (auto declarator : declaration.declarators) {
         declared[std::string(declarator->name.valueText())] = {
-            PortDir::Interface, {header.interfaceName, {}}};
+            PortDir::Interface, header.interfaceName, {}, false};
       }
       continue;
     }
     if (!header.dataType)
       continue;
     const std::string typeText = typeTextOf(sourceManager, *header.dataType);
-    const std::string width = packedWidth(sourceManager, *header.dataType);
+    const PackedWidthInfo width = packedWidth(sourceManager, *header.dataType);
     for (auto declarator : declaration.declarators) {
-      declared[std::string(declarator->name.valueText())] = {header.direction,
-                                                             {typeText, width}};
+      declared[std::string(declarator->name.valueText())] = {
+          header.direction, typeText, width.text, width.unknown};
     }
   }
 
@@ -342,9 +409,10 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
     auto it = declared.find(port.name);
     if (it == declared.end())
       continue;
-    port.dir = it->second.first;
-    port.typeText = it->second.second.first;
-    port.widthExpr = it->second.second.second;
+    port.dir = it->second.dir;
+    port.typeText = it->second.typeText;
+    port.widthExpr = it->second.width;
+    port.widthUnknown = it->second.widthUnknown;
   }
 }
 
@@ -370,9 +438,10 @@ ModuleInterface buildInterface(const SourceManager& sourceManager,
     PortDir currentDirection = PortDir::Input;
     std::string lastTypeText;
     std::string lastWidth;
+    bool lastWidthUnknown = false;
     for (auto port : portList->as<AnsiPortListSyntax>().ports)
       appendAnsiPort(sourceManager, *port, currentDirection, lastTypeText, lastWidth,
-                     result.ports);
+                     lastWidthUnknown, result.ports);
   }
   else if (portList && portList->kind == SyntaxKind::NonAnsiPortList) {
     for (auto port : portList->as<NonAnsiPortListSyntax>().ports) {

@@ -1005,6 +1005,24 @@ WidthExpr dimensionWidth(const VariableDimensionSyntax& dimension, const Scope& 
       WidthExpr right = evalImpl(*range.right, context);
       if (left.isUnknown() || right.isUnknown())
         return WidthExpr::unknown();
+      // A constant range has |left-right|+1 bits regardless of direction:
+      // [15:8] and [8:15] are both eight-bit vectors. The previous
+      // left-right+1 produced negative widths for ascending ranges.
+      if (left.isConstant() && right.isConstant()) {
+        const int64_t lhs = left.value;
+        const int64_t rhs = right.value;
+        return WidthExpr::constant(lhs >= rhs ? lhs - rhs + 1 : rhs - lhs + 1);
+      }
+      // Symbolic bounds cannot be oriented at compile time. M1 keeps the
+      // legacy descending-range formula; warn when the range is not provably
+      // descending (only a constant zero LSB is safe).
+      if (!(right.isConstant() && right.value == 0) && diagnostics) {
+        diagnostics->push_back(Diagnostic::warning(
+            "mhdl::infer.range-orientation",
+            "symbolic packed range is not provably descending; M1 assumes "
+            "descending symbolic bounds",
+            range.getFirstToken().location()));
+      }
       return WidthExpr::add(WidthExpr::sub(std::move(left), std::move(right)),
                             WidthExpr::constant(1));
     }
@@ -1036,6 +1054,24 @@ bool isSimplePackedArray(const SyntaxList<VariableDimensionSyntax>& dimensions) 
   const SelectorSyntax* selector =
       dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
   return selector && RangeSelectSyntax::isKind(selector->kind);
+}
+
+/// Packed dimensions of the data types that spell them on the type itself.
+/// Named types keep them inside the type name instead.
+const SyntaxList<VariableDimensionSyntax>* packedDimensionsOf(const DataTypeSyntax& type) {
+  if (IntegerTypeSyntax::isKind(type.kind))
+    return &type.as<IntegerTypeSyntax>().dimensions;
+  switch (type.kind) {
+    case SyntaxKind::ImplicitType:
+      return &type.as<ImplicitTypeSyntax>().dimensions;
+    case SyntaxKind::StructType:
+    case SyntaxKind::UnionType:
+      return &type.as<StructUnionTypeSyntax>().dimensions;
+    case SyntaxKind::EnumType:
+      return &type.as<EnumTypeSyntax>().dimensions;
+    default:
+      return nullptr;
+  }
 }
 
 } // namespace
@@ -1088,6 +1124,45 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
     return WidthExpr::unknown();
   }
   return WidthExpr::unknown();
+}
+
+bool isUnsupportedDeclType(const DataTypeSyntax& type) {
+  if (IntegerTypeSyntax::isKind(type.kind))
+    return !isSimplePackedArray(type.as<IntegerTypeSyntax>().dimensions);
+  switch (type.kind) {
+    case SyntaxKind::ImplicitType:
+      return !isSimplePackedArray(type.as<ImplicitTypeSyntax>().dimensions);
+    case SyntaxKind::NamedType:
+    case SyntaxKind::StructType:
+    case SyntaxKind::UnionType:
+    case SyntaxKind::EnumType:
+      return true;
+    default:
+      break;
+  }
+  return KeywordTypeSyntax::isKind(type.kind);
+}
+
+std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
+  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
+  if (!dimensions || dimensions->size() != 1)
+    return {};
+  const VariableDimensionSyntax* dimension = *dimensions->begin();
+  if (!dimension || !dimension->specifier ||
+      dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+    return {};
+  const SelectorSyntax* selector =
+      dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+  if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect)
+    return {};
+  auto& range = selector->as<RangeSelectSyntax>();
+  if (!range.left || !range.right)
+    return {};
+  const WidthExpr left = evalConstant(*range.left, scope);
+  const WidthExpr right = evalConstant(*range.right, scope);
+  if (left.isUnknown() || right.isUnknown())
+    return printCompact(*range.left) + ":" + printCompact(*range.right);
+  return left.toString() + ":" + right.toString();
 }
 
 std::string widthRangeText(const WidthExpr& widthBits) {

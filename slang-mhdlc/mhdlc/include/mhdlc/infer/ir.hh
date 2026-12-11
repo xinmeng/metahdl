@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "mhdlc/infer/diagnostics.hh"
 #include "mhdlc/module_db.hh"
 #include "slang/parsing/Token.h"
 #include "slang/syntax/AllSyntax.h"
@@ -140,6 +141,10 @@ struct DeclIR {
   const slang::syntax::DataTypeSyntax* type = nullptr;
   const slang::syntax::DeclaratorSyntax* declarator = nullptr;
   const slang::syntax::MemberSyntax* member = nullptr;
+  /// True when any declarator of the declaring member has an initializer. The
+  /// whole declaration then provides its own storage: it is never a port and
+  /// is printed verbatim (I1).
+  bool hasInitializer = false;
   slang::SourceLocation location;
 };
 
@@ -270,6 +275,19 @@ PortDir portDirOf(const slang::parsing::Token& token);
 /// cache) to recognise `moda u;` declarations as instances, per the W3 ruling.
 ModuleIR buildModuleIR(const slang::syntax::MetaHDLModuleSyntax& unit,
                        std::string_view moduleName, const mhdlc::ModuleDB& db);
+
+/// Collects fail-closed diagnostics for MetaHDL constructs nested inside a
+/// generate region (I2).
+///
+/// M1 prints generate regions verbatim, so `ff`/`fsm`/`metahdl`/`rawcode`/
+/// `nonport`/instance declarations inside them would reach the output as
+/// broken syntax. Every such node is reported as an error
+/// `mhdl::infer.generate-unsupported` at its own location; pure SystemVerilog
+/// members (assign/always/plain hierarchy instantiations) stay pass-through.
+/// The whole generate subtree is walked, so nested generate regions are
+/// covered too.
+std::vector<Diagnostic> collectGenerateDiagnostics(
+    const slang::syntax::MetaHDLModuleSyntax& unit, const mhdlc::ModuleDB& db);
 
 /// Creates a procedure scope for a statement that introduces one
 /// (begin/end block, for loop body), collecting its direct local declarations.

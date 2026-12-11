@@ -99,8 +99,26 @@ WidthExpr dimensionWidth(const slang::syntax::VariableDimensionSyntax& dimension
 WidthExpr typeWidth(const slang::syntax::DataTypeSyntax& type, const Scope& scope,
                     std::vector<Diagnostic>* diagnostics = nullptr);
 
+/// True when M1 cannot infer a width for @a type: named/struct/union/enum and
+/// non-integer keyword types, plus integer/implicit types with a
+/// multi-dimensional packed array or a non-simple packed dimension. M1 does not
+/// resolve typedefs, so callers must not emit a guessed width for these.
+bool isUnsupportedDeclType(const slang::syntax::DataTypeSyntax& type);
+
 /// Canonical range text (without brackets) for a width in bits: 8 -> "7:0",
 /// 1 -> "" (scalar), a symbolic W -> "W - 1:0". Unknown -> empty.
 std::string widthRangeText(const WidthExpr& widthBits);
+
+/// Declared packed range text (without brackets) of @a type, e.g. `[15:8]` ->
+/// "15:8", `[0:7]` -> "0:7", `[W-1:0]` -> "W - 1:0".
+///
+/// M1 preserves the indexing a declaration spells out instead of rewriting
+/// every range to `(width-1):0`. Only a type with exactly one packed dimension
+/// of the simple-range form is rewritten; anything else returns an empty
+/// string and callers fall back to widthRangeText(). Bounds are evaluated
+/// symbolically; when either bound is unknown the original tokens are printed
+/// compactly so the generated range still refers to the same names.
+std::string declaredRangeText(const slang::syntax::DataTypeSyntax& type,
+                              const Scope& scope);
 
 } // namespace mhdlc::infer

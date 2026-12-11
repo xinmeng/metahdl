@@ -169,6 +169,22 @@ WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate) {
   return WidthExpr::max(current, candidate);
 }
 
+/// True when @a width is unknown or mentions a name that is not a module
+/// parameter. Such a width (e.g. an imported package localparam) must resolve
+/// in the generated context; M1 preserves the declared range text and warns
+/// instead of substituting a guessed value.
+bool hasUnresolvedSymbol(const WidthExpr& width, const ParamEnv& params) {
+  if (width.isUnknown())
+    return true;
+  if (width.kind == WidthExpr::Kind::Symbol)
+    return params.find(width.name) == nullptr;
+  for (const auto& arg : width.args) {
+    if (hasUnresolvedSymbol(arg, params))
+      return true;
+  }
+  return false;
+}
+
 /// Initial Phase A width of one declaration.
 ///
 /// `nonport` declarations are internal signals with an inferred width: they
@@ -449,6 +465,20 @@ std::vector<WidthConstraint> instanceWidthConstraints(
         }
         if (!port)
           continue;
+        // A port whose declared type M1 cannot resolve (MDA whose dimensions
+        // are not all simple ranges, struct/named/enum/...) has no known
+        // width. Never constrain the connected net to the 1-bit fallback;
+        // report the missing constraint instead of silently narrowing it.
+        if (port->widthUnknown) {
+          diagnostics.push_back(Diagnostic::warning(
+              "mhdl::infer.unknown-port-width",
+              "module '" + resolved.interface->name + "' port '" +
+                  connection.portName +
+                  "': M1 cannot determine this port's width; its connections do "
+                  "not constrain net widths",
+              connection.location));
+          continue;
+        }
         width = instancePortWidth(*port, instanceParams);
       }
       else {
@@ -707,12 +737,53 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
 
   result.ir.moduleScope->setWidthLookup(nullptr);
 
+  // Fail closed on declarations whose type M1 cannot resolve. A silent 1-bit
+  // fallback would emit a wrong or unparseable net (MDA is truncated to one
+  // dimension, struct/named/enum declarations are retyped). Unresolved
+  // expressions (an imported package localparam, for example) are kept
+  // symbolic: the declared range text is preserved and a warning asks the
+  // generated context to resolve it.
+  std::set<std::string> reportedUnsupportedDecls;
+  std::set<std::string> reportedUnresolvedDecls;
+  for (const auto& decl : result.ir.decls) {
+    if (!decl.type || decl.isInterface)
+      continue;
+    if (isUnsupportedDeclType(*decl.type)) {
+      if (!reportedUnsupportedDecls.insert(decl.name).second)
+        continue;
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.unsupported-decl-width",
+          "declaration '" + decl.name +
+              "' uses a type whose width M1 cannot infer (MDA/struct/named/enum); "
+              "supported from M2",
+          decl.location));
+      continue;
+    }
+    const auto widthIt = widths.find(decl.name);
+    if (widthIt == widths.end() || !hasUnresolvedSymbol(widthIt->second, moduleParams))
+      continue;
+    if (!reportedUnresolvedDecls.insert(decl.name).second)
+      continue;
+    result.diagnostics.push_back(Diagnostic::warning(
+        "mhdl::infer.unresolved-decl-width",
+        "width of '" + decl.name +
+            "' could not be resolved; the declared range text is preserved and "
+            "must resolve in the generated context",
+        decl.location));
+  }
+
   // Nets with no width evidence keep the legacy 1-bit default. Sink-only
-  // signals (clocks, resets, unconstrained data) end up here.
+  // signals (clocks, resets, unconstrained data) end up here. Declared
+  // signals are excluded: their width is either an M2 error (unsupported
+  // type) or unresolved on purpose (the declared range is preserved).
   for (auto& [name, width] : widths) {
     (void)name;
-    if (width.isUnknown())
+    if (width.isUnknown()) {
+      const DeclIR* decl = directionDecl(result.ir, name);
+      if (decl && decl->type && !decl->isInterface)
+        continue;
       width = WidthExpr::constant(1);
+    }
   }
 
   // A symbolic max join has no SystemVerilog range syntax. Report it instead
@@ -791,8 +862,12 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     signal.direction = direction;
     signal.explicitDirection = decl && decl->hasExplicitDirection;
     signal.isInterface = decl && decl->isInterface;
+    signal.hasInitializer = decl && decl->hasInitializer;
     signal.location = signalLocation(decl, node);
     signal.widthExplicit = explicitWidths.contains(name);
+    if (decl && decl->type && !decl->isInterface)
+      signal.declaredRangeText =
+          declaredRangeText(*decl->type, *result.ir.moduleScope);
     auto widthIt = widths.find(name);
     if (widthIt != widths.end())
       signal.width = widthIt->second;
@@ -812,7 +887,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     port.name = signal.name;
     port.info.name = signal.name;
     port.info.dir = signal.direction;
-    port.info.widthExpr = widthRangeText(signal.width);
+    port.info.widthExpr = signal.declaredRangeText.empty()
+                              ? widthRangeText(signal.width)
+                              : signal.declaredRangeText;
     port.drivers = signal.drivers;
     port.sinks = signal.sinks;
     port.driverKind = signal.driverKind;

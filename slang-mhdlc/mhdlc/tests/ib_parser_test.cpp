@@ -132,3 +132,41 @@ TEST_CASE("applies -D predefines to IP sources", "[ib-parser]") {
   REQUIRE(defined.ports.size() == 1);
   REQUIRE(defined.ports[0].widthExpr == "8-1:0");
 }
+
+TEST_CASE("keeps every simple packed dimension and flags unresolved types",
+          "[ib-parser][width]") {
+  mhdlctest::TempTree tree({
+      {"ip/typed_ip.sv",
+       "module typed_ip (\n"
+       "  input  logic [3:0][7:0] bus,\n"
+       "  input  logic [W-1:0]    d,\n"
+       "  input  pair_t           s,\n"
+       "  input  pair_t           s2,\n"
+       "  output logic [3:0][7:0] out\n"
+       ");\n"
+       "endmodule\n"},
+  });
+  auto iface = mhdlc::parseIbInterface((tree.root() / "ip/typed_ip.sv").string(),
+                                       "typed_ip");
+  REQUIRE(iface.ports.size() == 5);
+
+  // Multi-dimensional packed arrays keep all dimensions; evalRangeText
+  // multiplies them when the connection width is formed.
+  REQUIRE(iface.ports[0].name == "bus");
+  CHECK(iface.ports[0].widthExpr == "3:0][7:0");
+  CHECK_FALSE(iface.ports[0].widthUnknown);
+  REQUIRE(iface.ports[4].name == "out");
+  CHECK(iface.ports[4].widthExpr == "3:0][7:0");
+  CHECK_FALSE(iface.ports[4].widthUnknown);
+
+  REQUIRE(iface.ports[1].name == "d");
+  CHECK(iface.ports[1].widthExpr == "W-1:0");
+  CHECK_FALSE(iface.ports[1].widthUnknown);
+
+  // A named type has no width M1 can resolve; the type text is kept.
+  for (const auto& port : {iface.ports[2], iface.ports[3]}) {
+    CHECK(port.typeText == "pair_t");
+    CHECK(port.widthExpr.empty());
+    CHECK(port.widthUnknown);
+  }
+}

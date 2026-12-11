@@ -16,6 +16,11 @@ struct PortInfo {
   PortDir dir = PortDir::Input;
   std::string typeText;  // 类型原文；空表示逻辑网
   std::string widthExpr; // 原文宽度表达式，不含 []；空表示 1bit
+  /// True when the declared type is named/struct/union/enum/keyword, or when
+  /// its packed dimensions cannot all be reduced to simple ranges. M1 cannot
+  /// determine such a port's width, so instance connections must not constrain
+  /// the connected net (C2).
+  bool widthUnknown = false;
   std::string modport;   // interface 端口使用
 };
 

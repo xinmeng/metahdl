@@ -42,8 +42,17 @@ struct InferredSignal {
   std::vector<std::string> sinks;
   /// Width in bits (Phase A, later joined with the slang oracle).
   WidthExpr width;
+  /// Declared packed range text without brackets (`15:8`, `0:7`, `W - 1:0`)
+  /// when the declaration spells out a single simple packed range. Preserved
+  /// verbatim in the output so non-zero/ascending index lanes survive M1.
+  std::string declaredRangeText;
   /// True when the width comes from an explicit declaration and is fixed.
   bool widthExplicit = false;
+  /// True when the matching declaration has a declarator initializer. Such a
+  /// declaration provides its own storage, so the signal is never a port and
+  /// is printed verbatim instead of being synthesized in the declaration
+  /// section (I1).
+  bool hasInitializer = false;
   bool explicitDirection = false;
   bool isInterface = false;
   /// Driver kind from the net graph (W4b2 wire/reg classification).

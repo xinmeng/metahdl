@@ -67,6 +67,16 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
                     const DataTypeSyntax* type,
                     const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
                     bool isPort, bool hasDirection, PortDir direction) {
+  // One initialized declarator makes the whole member a verbatim declaration:
+  // lowering prints the member once, so every declarator of it is internal and
+  // skipped by the declaration synthesizer.
+  bool anyInitializer = false;
+  for (auto* declarator : declarators) {
+    if (declarator && declarator->initializer) {
+      anyInitializer = true;
+      break;
+    }
+  }
   for (auto* declarator : declarators) {
     if (!declarator || declarator->name.isMissing())
       continue;
@@ -79,6 +89,7 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
     decl.type = type;
     decl.declarator = declarator;
     decl.member = &member;
+    decl.hasInitializer = anyInitializer;
     decl.location = declarator->name.location();
     const std::string name = decl.name;
     ir.decls.push_back(std::move(decl));
@@ -685,6 +696,76 @@ void appendCompact(const SyntaxNode& node, std::string& out) {
 std::string printCompact(const SyntaxNode& node) {
   std::string result;
   appendCompact(node, result);
+  return result;
+}
+
+namespace {
+
+std::string_view generateKindLabel(const SyntaxNode& node) {
+  switch (node.kind) {
+    case SyntaxKind::MetaHDLFFStatement:
+      return "ff";
+    case SyntaxKind::MetaHDLFSMStatement:
+      return "fsm";
+    case SyntaxKind::MetaHDLFSMNCStatement:
+      return "fsm_nc";
+    case SyntaxKind::MetaHDLControlStatement:
+      return "metahdl control";
+    case SyntaxKind::MetaHDLMessageStatement:
+      return "metahdl message";
+    case SyntaxKind::MetaHDLExitStatement:
+      return "metahdl exit";
+    case SyntaxKind::MetaHDLParseStatement:
+      return "metahdl parse";
+    case SyntaxKind::MetaHDLRawCode:
+      return "rawcode";
+    case SyntaxKind::MetaHDLNonPortDeclaration:
+      return "nonport";
+    case SyntaxKind::MetaHDLInstance:
+      return "instance";
+    default:
+      return {};
+  }
+}
+
+void walkGenerateNode(const SyntaxNode& node, const ModuleDB& db,
+                      std::vector<Diagnostic>& diagnostics) {
+  const std::string_view label = generateKindLabel(node);
+  if (!label.empty()) {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.generate-unsupported",
+        "MetaHDL '" + std::string(label) +
+            "' inside a generate region is not supported in M1; deferred to M2",
+        node.getFirstToken().location()));
+    return;
+  }
+  // `moda u;` is parsed as a declaration; ModuleIR resolves a declaration whose
+  // type names a known module as an instance. Inside a generate region lowering
+  // cannot expand it, so it must fail closed as well.
+  if (node.kind == SyntaxKind::DataDeclaration &&
+      isInstanceDeclaration(node.as<DataDeclarationSyntax>(), db)) {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.generate-unsupported",
+        "MetaHDL 'instance' inside a generate region is not supported in M1; "
+        "deferred to M2",
+        node.getFirstToken().location()));
+    return;
+  }
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const SyntaxNode* child = node.childNode(i))
+      walkGenerateNode(*child, db, diagnostics);
+  }
+}
+
+} // namespace
+
+std::vector<Diagnostic> collectGenerateDiagnostics(const MetaHDLModuleSyntax& unit,
+                                                   const ModuleDB& db) {
+  std::vector<Diagnostic> result;
+  for (const auto* member : unit.members) {
+    if (member && member->kind == SyntaxKind::GenerateRegion)
+      walkGenerateNode(*member, db, result);
+  }
   return result;
 }
 
