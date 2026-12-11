@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mhdlc {
@@ -25,6 +29,30 @@ struct ModuleInterface {
   std::string sourcePath;
   std::vector<PortInfo> ports;
   std::vector<ParamInfo> params;
+};
+
+/// Lazily loads module interfaces through an InputResolver.
+class ModuleDB {
+public:
+  explicit ModuleDB(class InputResolver& resolver);
+
+  /// Returns the interface for @a name, parsing its source file on first use.
+  /// Returns nullptr when no source file can be located, or when the located
+  /// file is MetaHDL (only SystemVerilog IP files are loaded in M0).
+  /// Throws UsageError for ambiguous module files and std::runtime_error for
+  /// parse errors.
+  const ModuleInterface* find(std::string_view name);
+
+  void add(ModuleInterface iface);
+
+  /// Number of interfaces parsed from source so far (cache misses only).
+  size_t parseCount() const { return parseCount_; }
+
+private:
+  class InputResolver& resolver_;
+  std::unordered_map<std::string, ModuleInterface> cache_;
+  std::unordered_set<std::string> notFound_;
+  size_t parseCount_ = 0;
 };
 
 } // namespace mhdlc
