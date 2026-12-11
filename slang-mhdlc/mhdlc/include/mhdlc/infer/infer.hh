@@ -40,6 +40,29 @@ struct InferredPort {
   std::vector<std::string> sinks;
 };
 
+/// One MetaHDL instance after W3 connection-rule expansion.
+///
+/// Lowering (W4) must not re-derive rule semantics or parameter substitution,
+/// so the resolved connections of `resolveInstances` are retained here. The
+/// connection list contains every port of the instantiated module (in module
+/// declaration order) with defaults, explicit connections and `x_ +` /
+/// `+ _22` / regex rules already applied. Pointer members reference the CST
+/// owned by the caller of `inferModule`.
+struct InferredInstance {
+  std::string moduleName;
+  /// Explicit instance name as written; empty when the source omitted it.
+  std::string instanceName;
+  /// False when ModuleDB could not resolve the module. Lowering reports this
+  /// as a fatal `mhdl::lower.unknown-module` diagnostic instead of emitting
+  /// unresolved MetaHDL syntax.
+  bool moduleFound = false;
+  std::vector<InstanceConnection> connections;
+  const slang::syntax::MetaHDLInstanceSyntax* syntax = nullptr;
+  const slang::syntax::DataDeclarationSyntax* declaration = nullptr;
+  const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
+  slang::SourceLocation location;
+};
+
 /// Statistics about the slang type oracle (Phase B) round trips.
 struct InferenceStats {
   /// Total number of Phase A fixed-point rounds run (all invocations).
@@ -61,6 +84,8 @@ struct InferredModule {
   std::vector<InferredSignal> signals;
   /// Ports only, sorted by name.
   std::vector<InferredPort> ports;
+  /// Instances in source order with their expanded connections (Task 30).
+  std::vector<InferredInstance> instances;
   /// Checked FSM blocks, in source order.
   std::vector<FsmInfo> fsms;
   /// Structured diagnostics, sorted by source location. Inference never throws

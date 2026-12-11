@@ -1,6 +1,8 @@
 #include "mhdlc/lower/lower.hh"
 
 #include <algorithm>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -36,6 +38,44 @@ bool isInstanceDeclaration(const infer::ModuleIR& ir,
       return true;
   }
   return false;
+}
+
+/// Returns the index of the inferred instance for @a member, or nullopt.
+///
+/// `InferredInstance` carries the W3-resolved connections, so lowering never
+/// re-runs connection rules or parameter substitution.
+std::optional<size_t> findInferredInstance(const infer::InferredModule& inferred,
+                                           const slang::syntax::MemberSyntax& member) {
+  for (size_t i = 0; i < inferred.instances.size(); ++i) {
+    const infer::InferredInstance& instance = inferred.instances[i];
+    if (instance.syntax == &member || instance.declaration == &member)
+      return i;
+  }
+  return std::nullopt;
+}
+
+/// Output names of every inferred instance in source order.
+///
+/// An omitted instance name defaults to `x_<module>`. Duplicate synthesized
+/// names get a deterministic `_2`, `_3`, ... suffix (legacy used its per-module
+/// instance counter for the same purpose).
+std::vector<std::string> instanceOutputNames(const infer::InferredModule& inferred) {
+  std::vector<std::string> names;
+  names.reserve(inferred.instances.size());
+  std::set<std::string> used;
+  for (const auto& instance : inferred.instances) {
+    std::string name = instance.instanceName;
+    if (name.empty()) {
+      const std::string base = "x_" + instance.moduleName;
+      name = base;
+      int suffix = 2;
+      while (used.contains(name))
+        name = base + "_" + std::to_string(suffix++);
+    }
+    used.insert(name);
+    names.push_back(std::move(name));
+  }
+  return names;
 }
 
 /// Members that are replaced by synthesized declarations or consumed by
@@ -257,11 +297,34 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   }
   appendDeclarations(out, inferred, unit, opt, extraDecls);
 
+  const std::vector<std::string> instanceNames = instanceOutputNames(inferred);
+
   size_t fallbackOrder = 0;
   for (const auto* member : unit.members) {
     const size_t memberOrder = fallbackOrder++;
     if (!member || isSynthesizedMember(*member, inferred.ir))
       continue;
+
+    // MetaHDL instances (including the `moda u;` declaration fallback) are
+    // replaced by explicit `.port(expr)` connections from W3's resolution.
+    const bool instanceMember =
+        member->kind == slang::syntax::SyntaxKind::MetaHDLInstance ||
+        (member->kind == slang::syntax::SyntaxKind::DataDeclaration &&
+         isInstanceDeclaration(inferred.ir,
+                               member->as<slang::syntax::DataDeclarationSyntax>()));
+    if (instanceMember) {
+      const std::optional<size_t> index = findInferredInstance(inferred, *member);
+      if (!index) {
+        throw LowerError(Diagnostic{
+            "mhdl::lower.missing-instance-data",
+            "instance '" + syntaxText(*member) +
+                "' has no resolved connection data; inferModule must run first",
+            member->getFirstToken().location()});
+      }
+      appendInstanceBlock(out, inferred.instances[*index], instanceNames[*index]);
+      appendBlankLine(out);
+      continue;
+    }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLFFStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);

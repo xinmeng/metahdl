@@ -77,6 +77,12 @@ void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
 void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
                     const infer::ModuleIR& ir, size_t order);
 
+/// Appends one MetaHDL instance with every port connection expanded to an
+/// explicit `.port(expr)` (Task 30). Throws `LowerError` with
+/// `mhdl::lower.unknown-module` when the module was not resolved by ModuleDB.
+void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
+                         std::string_view instanceName);
+
 /// Appends parameters, port declarations and internal net declarations.
 void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
                         const slang::syntax::MetaHDLModuleSyntax& unit,

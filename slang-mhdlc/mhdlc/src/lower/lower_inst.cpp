@@ -1,0 +1,197 @@
+#include <algorithm>
+#include <cctype>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "mhdlc/lower/lower_internal.hh"
+
+namespace mhdlc::lower {
+
+namespace {
+
+using namespace slang::syntax;
+
+constexpr int kModuleIndent = 3;
+constexpr int kConnectionIndent = 6;
+
+/// True for expressions whose base is a plain net that a connection regex can
+/// legitimately rewrite to nothing. W3 marks such a rule result as
+/// `unconnected` with an empty net name, but keeps the original expression.
+bool isPlainNetExpression(const ExpressionSyntax& expr) {
+  switch (expr.kind) {
+    case SyntaxKind::IdentifierName:
+    case SyntaxKind::IdentifierSelectName:
+    case SyntaxKind::ElementSelectExpression:
+    case SyntaxKind::ParenthesizedExpression:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// Replaces the leading identifier of @a text with @a netName, so a rule that
+/// renamed an explicitly connected net is reflected in the printed connection
+/// (legacy mhdlc mutates the connected symbol name). Selectors and member
+/// accesses after the base identifier are preserved.
+std::string renameBase(std::string_view text, std::string_view netName) {
+  size_t start = 0;
+  while (start < text.size() &&
+         (std::isspace(static_cast<unsigned char>(text[start])) != 0 ||
+          text[start] == '(')) {
+    ++start;
+  }
+  if (start >= text.size())
+    return std::string(text);
+
+  size_t end = start;
+  if (text[start] == '\\') {
+    // Escaped identifier: the source terminator is whitespace.
+    end = start + 1;
+    while (end < text.size() && std::isspace(static_cast<unsigned char>(text[end])) == 0)
+      ++end;
+  }
+  else {
+    const unsigned char c = static_cast<unsigned char>(text[start]);
+    if (std::isalpha(c) == 0 && c != '_' && c != '$')
+      return std::string(text);
+    end = start + 1;
+    while (end < text.size()) {
+      const unsigned char next = static_cast<unsigned char>(text[end]);
+      if (std::isalnum(next) == 0 && next != '_' && next != '$')
+        break;
+      ++end;
+    }
+  }
+
+  std::string result(text.substr(0, start));
+  result += netName;
+  result += text.substr(end);
+  return result;
+}
+
+/// Prints one expanded connection expression.
+std::string connectionExpression(const infer::InstanceConnection& connection) {
+  if (!connection.expr)
+    return connection.netName;
+
+  const std::string text = expressionText(*connection.expr);
+  if (connection.netName.empty()) {
+    // A regex rule can rewrite a plain net to an empty or numeric name; W3
+    // represents that as an unconnected port. Literal and non-lvalue
+    // expressions are printed as written.
+    if (connection.unconnected && isPlainNetExpression(*connection.expr))
+      return {};
+    return text;
+  }
+  if (text == connection.netName)
+    return text;
+  return renameBase(text, connection.netName);
+}
+
+/// Prints the parameter override list in CST order. Named overrides print as
+/// `.P(expr)`; MetaHDL's `P = expr` spelling is a named override and is
+/// normalized to the same form. Ordered overrides keep their positional form.
+std::string parameterOverrides(const infer::InferredInstance& instance) {
+  if (!instance.parameters)
+    return {};
+
+  std::vector<std::string> parts;
+  for (const auto* assignment : instance.parameters->parameters) {
+    if (!assignment)
+      continue;
+    if (assignment->kind == SyntaxKind::NamedParamAssignment) {
+      const auto& named = assignment->as<NamedParamAssignmentSyntax>();
+      std::string part = ".";
+      part += named.name.valueText();
+      part += '(';
+      if (named.expr)
+        part += expressionText(*named.expr);
+      part += ')';
+      parts.push_back(std::move(part));
+      continue;
+    }
+
+    const auto& ordered = assignment->as<OrderedParamAssignmentSyntax>();
+    const ExpressionSyntax* expr = ordered.expr;
+    // MetaHDL spells named parameter overrides as `A = 2`; the parser stores
+    // them as an assignment expression in an ordered slot.
+    if (expr && expr->kind == SyntaxKind::AssignmentExpression) {
+      const auto& binary = expr->as<BinaryExpressionSyntax>();
+      if (binary.left && binary.left->kind == SyntaxKind::IdentifierName && binary.right) {
+        std::string part = ".";
+        part += binary.left->as<IdentifierNameSyntax>().identifier.valueText();
+        part += '(';
+        part += expressionText(*binary.right);
+        part += ')';
+        parts.push_back(std::move(part));
+        continue;
+      }
+    }
+    parts.push_back(expr ? expressionText(*expr) : std::string());
+  }
+
+  std::string result;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i != 0)
+      result += ", ";
+    result += parts[i];
+  }
+  return result;
+}
+
+} // namespace
+
+void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
+                         std::string_view instanceName) {
+  if (!instance.moduleFound) {
+    throw LowerError(Diagnostic{"mhdl::lower.unknown-module",
+                                "module '" + instance.moduleName +
+                                    "' is not in the module database; cannot expand "
+                                    "instance connections",
+                                instance.location});
+  }
+
+  // Legacy mhdlc prints connections in the alphabetical order of its port map,
+  // independent of the module's declaration order.
+  std::vector<const infer::InstanceConnection*> connections;
+  connections.reserve(instance.connections.size());
+  for (const auto& connection : instance.connections)
+    connections.push_back(&connection);
+  std::stable_sort(connections.begin(), connections.end(),
+                   [](const infer::InstanceConnection* a,
+                      const infer::InstanceConnection* b) {
+                     return a->portName < b->portName;
+                   });
+
+  std::string header(instance.moduleName);
+  const std::string parameters = parameterOverrides(instance);
+  if (!parameters.empty()) {
+    header += " #(";
+    header += parameters;
+    header += ')';
+  }
+  header += ' ';
+  header += instanceName;
+
+  if (connections.empty()) {
+    appendLine(out, kModuleIndent, header + " ();");
+    return;
+  }
+
+  appendLine(out, kModuleIndent, header + " (");
+  for (size_t i = 0; i < connections.size(); ++i) {
+    const infer::InstanceConnection& connection = *connections[i];
+    std::string line = ".";
+    line += connection.portName;
+    line += '(';
+    line += connectionExpression(connection);
+    line += ')';
+    if (i + 1 != connections.size())
+      line += ',';
+    appendLine(out, kConnectionIndent, line);
+  }
+  appendLine(out, kModuleIndent, ");");
+}
+
+} // namespace mhdlc::lower

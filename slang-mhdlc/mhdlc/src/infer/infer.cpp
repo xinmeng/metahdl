@@ -512,6 +512,23 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   const std::vector<ResolvedInstance> instances =
       resolveInstances(result.ir, db, result.diagnostics);
 
+  // Retain the resolved connections for W4 lowering: instance rules and
+  // parameter substitution must not be re-derived there (Task 30).
+  for (const auto& resolved : instances) {
+    if (!resolved.instance)
+      continue;
+    InferredInstance instance;
+    instance.moduleName = resolved.instance->moduleName;
+    instance.instanceName = resolved.instance->instanceName;
+    instance.moduleFound = resolved.interface != nullptr;
+    instance.connections = resolved.connections;
+    instance.syntax = resolved.instance->syntax;
+    instance.declaration = resolved.instance->declaration;
+    instance.parameters = resolved.instance->parameters;
+    instance.location = resolved.instance->location;
+    result.instances.push_back(std::move(instance));
+  }
+
   // Phase A width table. Explicit declarations are fixed; implicit nets start
   // unresolved and are widened by assignments.
   std::map<std::string, WidthExpr> widths;
