@@ -30,7 +30,7 @@ std::string lowerText(std::string_view text, std::string_view name,
 
 } // namespace
 
-TEST_CASE("module skeleton emits sorted header ports and grouped declarations",
+TEST_CASE("module skeleton emits sorted header ports and declarations",
           "[lower][skeleton]") {
   const std::string sv = lowerText(
       "input i1;\n"
@@ -58,7 +58,7 @@ TEST_CASE("module skeleton emits sorted header ports and grouped declarations",
   CHECK(test::elaborationError(sv).empty());
 }
 
-TEST_CASE("header ports are global alphabetical, declarations grouped by direction",
+TEST_CASE("header and declarations are both global alphabetical",
           "[lower][skeleton]") {
   const std::string sv = lowerText(
       "input z_in;\n"
@@ -75,9 +75,9 @@ TEST_CASE("header ports are global alphabetical, declarations grouped by directi
       "   z_in\n"
       ");\n"
       "\n"
-      "   input logic z_in;\n"
       "   output logic a_out;\n"
       "   inout wire io;\n"
+      "   input logic z_in;\n"
       "\n"
       "   assign a_out = z_in;\n"
       "\n"
@@ -102,9 +102,9 @@ TEST_CASE("declared internal nets become logic declarations", "[lower][skeleton]
       "metahdl + relaxedfsm;\n",
       "internal");
 
-  // The header is one global alphabetical list ...
+  // The header and the declaration section are the same global alphabetical
+  // list, so both put a, b, y, z in name order.
   CHECK(sv.find("module internal (\n   a,\n   b,\n   y,\n   z\n);") != std::string::npos);
-  // ... while the declaration section stays grouped by direction.
   CHECK(sv.find("   input logic a;\n   input logic b;\n   output logic [3:0] y;\n"
                 "   output logic z;") != std::string::npos);
   // Internal declarations are sorted by name.

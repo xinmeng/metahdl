@@ -140,7 +140,7 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   if (anyParameter)
     appendBlankLine(out);
 
-  // Port declarations, grouped input -> output -> inout -> interface.
+  // Port declarations: one global alphabetical list shared with the header.
   auto ports = orderedPorts(inferred);
   if (!ports.empty()) {
     for (const auto* port : ports)

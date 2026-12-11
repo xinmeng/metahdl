@@ -29,22 +29,6 @@ std::string_view trim(std::string_view text) {
   return text.substr(begin, end - begin);
 }
 
-int portGroupRank(mhdlc::PortDir dir) {
-  switch (dir) {
-    case mhdlc::PortDir::Input:
-      return 0;
-    case mhdlc::PortDir::Output:
-      return 1;
-    case mhdlc::PortDir::Inout:
-      return 2;
-    case mhdlc::PortDir::Interface:
-      return 3;
-    case mhdlc::PortDir::NonPort:
-      break;
-  }
-  return 4;
-}
-
 bool isInstanceDeclaration(const infer::ModuleIR& ir,
                            const slang::syntax::DataDeclarationSyntax& decl) {
   for (const auto& instance : ir.instances) {
@@ -78,25 +62,8 @@ bool isSynthesizedMember(const slang::syntax::MemberSyntax& member,
   }
 }
 
-/// The module header carries one global alphabetical port list, matching the
-/// legacy mhdlc output (its ports live in a std::map). Direction grouping is
-/// applied only to the declaration section by orderedPorts().
-std::vector<const infer::InferredPort*> headerPorts(const infer::InferredModule& inferred) {
-  std::vector<const infer::InferredPort*> ports;
-  ports.reserve(inferred.ports.size());
-  for (const auto& port : inferred.ports) {
-    if (port.info.dir != mhdlc::PortDir::NonPort)
-      ports.push_back(&port);
-  }
-  std::sort(ports.begin(), ports.end(),
-            [](const infer::InferredPort* a, const infer::InferredPort* b) {
-              return a->name < b->name;
-            });
-  return ports;
-}
-
 void appendModuleHeader(std::string& out, const infer::InferredModule& inferred) {
-  auto ports = headerPorts(inferred);
+  auto ports = orderedPorts(inferred);
   out += "module " + inferred.iface.name;
   if (ports.empty()) {
     out += " ();\n\n";
@@ -123,6 +90,10 @@ void appendRawCode(std::string& out, const slang::syntax::MetaHDLRawCodeSyntax& 
 
 } // namespace
 
+/// The module header and the declaration section both carry one global
+/// alphabetical port list, matching the legacy mhdlc output: its ports live in
+/// a std::map and the manual arbiter example has `input slave_req_*` after
+/// `output slave_grnt_*` (spec §6.1: M1 follows the legacy output order).
 std::vector<const infer::InferredPort*> orderedPorts(const infer::InferredModule& inferred) {
   std::vector<const infer::InferredPort*> ports;
   ports.reserve(inferred.ports.size());
@@ -131,13 +102,10 @@ std::vector<const infer::InferredPort*> orderedPorts(const infer::InferredModule
       continue;
     ports.push_back(&port);
   }
-  // Declaration section only: inferred.ports is already sorted by name, so a
-  // stable sort moves the direction groups around while keeping alphabetical
-  // order inside each group. The header list is global (see headerPorts).
-  std::stable_sort(ports.begin(), ports.end(),
-                   [](const infer::InferredPort* a, const infer::InferredPort* b) {
-                     return portGroupRank(a->info.dir) < portGroupRank(b->info.dir);
-                   });
+  std::sort(ports.begin(), ports.end(),
+            [](const infer::InferredPort* a, const infer::InferredPort* b) {
+              return a->name < b->name;
+            });
   return ports;
 }
 

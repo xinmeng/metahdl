@@ -94,10 +94,10 @@ module cmdrx (
 );
 
    input logic clk;
+   output logic cm_pim_ack;
    input logic pim_cm_eof;
    input logic pim_cm_req;
    input logic rst_n;
-   output logic cm_pim_ack;
 
    const logic [1:0] DATA = 2'b10;
    const logic [1:0] IDLE = 2'b01;

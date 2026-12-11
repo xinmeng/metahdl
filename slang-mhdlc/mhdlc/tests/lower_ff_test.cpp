@@ -77,12 +77,12 @@ module ffsample (
 );
 
    input logic a;
-   input logic b;
-   input logic clk_a;
-   input logic clk_a_rst_n;
    output logic a_ff;
+   input logic b;
    output logic b_ff;
    output logic c_ff;
+   input logic clk_a;
+   input logic clk_a_rst_n;
 
    always_ff @(posedge clk_a or negedge clk_a_rst_n)
       if (!clk_a_rst_n) begin

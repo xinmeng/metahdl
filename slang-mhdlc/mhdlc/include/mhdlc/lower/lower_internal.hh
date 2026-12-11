@@ -18,9 +18,9 @@ struct DeclEntry {
   std::string text;
 };
 
-/// Port declarations in mhdlc order: input, output, inout, interface;
-/// alphabetical inside each group (the inferred port list is already sorted by
-/// name). The module header port list is global alphabetical instead.
+/// Ports in mhdlc order: one global alphabetical list by name. Both the module
+/// header and the port declaration section use it, because legacy mhdlc keeps
+/// ports in a std::map (spec §6.1: M1 follows the legacy output order).
 std::vector<const infer::InferredPort*> orderedPorts(const infer::InferredModule& inferred);
 
 /// Appends @a indent spaces followed by @a text and a newline.
