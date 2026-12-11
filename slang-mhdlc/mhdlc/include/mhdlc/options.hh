@@ -47,6 +47,15 @@ struct UsageError : std::runtime_error {
 /// Throws UsageError on unknown / malformed options.
 Options parseCommandLine(int argc, char** argv);
 
+/// Preprocessor include search path, in legacy order, de-duplicated:
+/// `-I` paths in command-line order, then each `-mb` base with its recursive
+/// subdirectories and each `-ib` base with its recursive subdirectories
+/// (sorted), then the directories listed in `METAHDL_SEARCH_PATH`
+/// (space-separated; invalid entries warn and are skipped). Used for the
+/// `.mhdl` frontend and for IB parsing/ModuleDB; the source-file resolver
+/// keeps its own `-I`-only list.
+std::vector<std::string> preprocessorIncludePaths(const Options& opt);
+
 /// Text printed by -h.
 std::string usageText();
 

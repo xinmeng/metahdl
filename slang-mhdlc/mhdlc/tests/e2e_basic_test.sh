@@ -222,3 +222,53 @@ set +e
 rc=$?
 set -e
 test "$rc" -eq 2
+
+# 13. .mhdl includes search every -mb subdirectory (legacy M_DIRS order).
+mkdir -p "$TMP/mb/sub1" "$TMP/mb/sub2" "$TMP/ip/inc" "$TMP/ip/hdr" "$TMP/envdir"
+cat > "$TMP/mb/sub2/defs.mhdl" <<'MHDLDEFS'
+`define WD 8
+MHDLDEFS
+cat > "$TMP/mb/sub1/main_inc.mhdl" <<'MHDLIN'
+`include "defs.mhdl"
+input [`WD-1:0] i;
+output o;
+assign o = i[0];
+MHDLIN
+"$BIN" -mb "$TMP/mb" -o "$TMP/out" -L sub1/main_inc.mhdl 2>"$TMP/inc.err"
+test -f "$TMP/out/sub1/main_inc.sv"
+grep -q 'input logic \[7:0\] i;' "$TMP/out/sub1/main_inc.sv"
+
+# 14. IB parsing searches every -ib subdirectory (no -I needed).
+cat > "$TMP/ip/inc/widths.svh" <<'MHDLSVH'
+`define DW 8
+MHDLSVH
+cat > "$TMP/ip/hdr/hdr_mod.sv" <<'MHDLMOD'
+`include "widths.svh"
+module hdr_mod (
+  input  logic [`DW-1:0] d,
+  output logic           q
+);
+endmodule
+MHDLMOD
+cat > "$TMP/mb/use_hdr.mhdl" <<'MHDLBODY'
+hdr_mod u ( .d(d), .q(q) );
+assign q = d[0];
+MHDLBODY
+"$BIN" -mb "$TMP/mb" -ib "$TMP/ip" -o "$TMP/out" -L use_hdr.mhdl 2>"$TMP/hdr.err"
+test -f "$TMP/out/use_hdr.sv"
+grep -q 'input logic \[7:0\] d;' "$TMP/out/use_hdr.sv"
+
+# 15. METAHDL_SEARCH_PATH directories are honored (-env advertises it).
+cat > "$TMP/envdir/envdefs.mhdl" <<'MHDLDEFS2'
+`define EW 4
+MHDLDEFS2
+cat > "$TMP/mb/envmain.mhdl" <<'MHDLIN2'
+`include "envdefs.mhdl"
+input [`EW-1:0] e;
+output o;
+assign o = e[0];
+MHDLIN2
+METAHDL_SEARCH_PATH="$TMP/envdir" \
+  "$BIN" -mb "$TMP/mb" -o "$TMP/out" -L envmain.mhdl 2>"$TMP/env.err"
+test -f "$TMP/out/envmain.sv"
+grep -q 'input logic \[3:0\] e;' "$TMP/out/envmain.sv"

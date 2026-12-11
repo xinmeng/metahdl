@@ -1,10 +1,18 @@
 #include "mhdlc/options.hh"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <set>
+#include <sstream>
 #include <string_view>
 
 namespace mhdlc {
 namespace {
+
+namespace fs = std::filesystem;
 
 bool startsWith(std::string_view text, std::string_view prefix) {
   return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
@@ -16,7 +24,84 @@ std::string requireValue(int argc, char** argv, int& index, std::string_view opt
   return argv[++index];
 }
 
+/// Stable de-duplication key for a directory spelling.
+std::string pathKey(const std::string& path) {
+  std::error_code ec;
+  fs::path canonical = fs::weakly_canonical(path, ec);
+  if (!ec)
+    return canonical.string();
+  ec.clear();
+  fs::path absolute = fs::absolute(path, ec);
+  if (!ec)
+    return absolute.lexically_normal().string();
+  return fs::path(path).lexically_normal().string();
+}
+
+void appendPath(std::vector<std::string>& paths, std::set<std::string>& seen,
+                const std::string& path) {
+  const std::string key = pathKey(path);
+  if (seen.insert(key).second)
+    paths.push_back(path);
+}
+
+/// Appends @a base and every directory below it, sorted for determinism.
+void appendDirectoryTree(std::vector<std::string>& paths, std::set<std::string>& seen,
+                         const std::string& base) {
+  std::error_code ec;
+  if (!fs::is_directory(base, ec))
+    return;
+  appendPath(paths, seen, base);
+
+  std::vector<std::string> subdirs;
+  const fs::directory_options options = fs::directory_options::skip_permission_denied;
+  for (fs::recursive_directory_iterator it(base, options, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    std::error_code entryError;
+    if (it->is_directory(entryError))
+      subdirs.push_back(it->path().string());
+  }
+  std::sort(subdirs.begin(), subdirs.end());
+  for (const auto& subdir : subdirs)
+    appendPath(paths, seen, subdir);
+}
+
 } // namespace
+
+std::vector<std::string> preprocessorIncludePaths(const Options& opt) {
+  std::vector<std::string> paths;
+  std::set<std::string> seen;
+
+  // 1. -I paths in command-line order.
+  for (const auto& path : opt.includePaths)
+    appendPath(paths, seen, path);
+
+  // 2./3. -mb and -ib trees (the base plus every recursive subdirectory).
+  if (!opt.mhdlBase.empty())
+    appendDirectoryTree(paths, seen, opt.mhdlBase);
+  for (const auto& base : opt.ipBases)
+    appendDirectoryTree(paths, seen, base);
+
+  // 4. METAHDL_SEARCH_PATH: space-separated directories. The legacy compiler
+  // exited on an invalid entry; M1 warns and skips so a stale environment does
+  // not block compilation.
+  if (const char* env = std::getenv("METAHDL_SEARCH_PATH")) {
+    std::istringstream stream(env);
+    std::string entry;
+    while (stream >> entry) {
+      std::error_code ec;
+      if (fs::is_directory(entry, ec)) {
+        appendPath(paths, seen, entry);
+        continue;
+      }
+      std::fprintf(stderr,
+                   "slang-mhdlc: warning: '%s' is not a valid directory in "
+                   "METAHDL_SEARCH_PATH; skipped\n",
+                   entry.c_str());
+    }
+  }
+  return paths;
+}
+
 
 std::string versionText() {
   return "slang-mhdlc 0.1.0\n";

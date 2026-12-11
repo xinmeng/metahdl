@@ -118,8 +118,10 @@ struct ModuleCacheEntry {
 
 class Compiler {
 public:
-  Compiler(const Options& opt, InputResolver& resolver, ModuleDB& moduleDb) :
-      opt_(opt), resolver_(resolver), moduleDb_(moduleDb) {}
+  Compiler(const Options& opt, InputResolver& resolver, ModuleDB& moduleDb,
+           std::vector<std::string> preprocessorPaths) :
+      opt_(opt), resolver_(resolver), moduleDb_(moduleDb),
+      preprocessorPaths_(std::move(preprocessorPaths)) {}
 
   int run();
 
@@ -172,6 +174,9 @@ private:
   const Options& opt_;
   InputResolver& resolver_;
   ModuleDB& moduleDb_;
+  /// Legacy-compatible include search path (`-I` + mb/ib trees +
+  /// METAHDL_SEARCH_PATH); shared by the .mhdl frontend and IB parsing.
+  std::vector<std::string> preprocessorPaths_;
   std::unordered_map<std::string, std::vector<std::string>> moduleSources_;
   std::unordered_map<std::string, std::vector<std::string>> explicitSources_;
   std::unordered_map<std::string, ModuleCacheEntry> cache_;
@@ -515,7 +520,7 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
   if (!loadedSystemVerilog_.contains(canonical)) {
     std::vector<ModuleInterface> interfaces;
     try {
-      interfaces = parseIbInterfaces(path, opt_.includePaths, opt_.defines);
+      interfaces = parseIbInterfaces(path, preprocessorPaths_, opt_.defines);
     }
     catch (const std::exception& e) {
       // This is a source error, not a driver usage error: anchor it at the
@@ -597,7 +602,11 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 
   std::unique_ptr<ParsedMetaHDLFile> parsed;
   try {
-    parsed = ParsedMetaHDLFile::parse(path, opt_);
+    // The .mhdl frontend gets the full legacy include search path; the
+    // source-file resolver deliberately keeps its -I-only list.
+    Options parseOptions = opt_;
+    parseOptions.includePaths = preprocessorPaths_;
+    parsed = ParsedMetaHDLFile::parse(path, parseOptions);
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.parse", e.what());
@@ -758,10 +767,11 @@ int Compiler::run() {
 } // namespace
 
 int runCompiler(const Options& opt) {
+  const std::vector<std::string> includePaths = preprocessorIncludePaths(opt);
   InputResolver resolver(opt.mhdlBase, opt.ipBases, opt.includePaths, opt.fastDepend);
   resolver.scan();
-  ModuleDB moduleDb(resolver, opt.includePaths, opt.defines);
-  Compiler compiler(opt, resolver, moduleDb);
+  ModuleDB moduleDb(resolver, includePaths, opt.defines);
+  Compiler compiler(opt, resolver, moduleDb, includePaths);
   return compiler.run();
 }
 

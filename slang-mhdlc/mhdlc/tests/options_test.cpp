@@ -1,6 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdlib>
+#include <string>
+#include <vector>
+
 #include "mhdlc/options.hh"
+#include "test_util.hh"
 
 TEST_CASE("parses mhdlc-compatible options", "[options]") {
   const char* argv[] = {"slang-mhdlc", "-mb", "m", "-ib", "p1", "-ib", "p2",
@@ -40,4 +45,51 @@ TEST_CASE("rejects invalid -d value", "[options]") {
   const char* argv[] = {"slang-mhdlc", "-mb", "m", "-d", "ml", "top.mhdl"};
   REQUIRE_THROWS_AS(mhdlc::parseCommandLine(5, const_cast<char**>(argv)),
                     mhdlc::UsageError);
+}
+
+TEST_CASE("preprocessor include paths follow the legacy search order",
+          "[options][include]") {
+  mhdlctest::TempTree tree({
+      {"mb/sub2/b.mhdl", ""},
+      {"mb/a.mhdl", ""},
+      {"ib/z/x.sv", ""},
+      {"inc/.keep", ""},
+      {"env/e.mhdl", ""},
+  });
+  mhdlc::Options opt;
+  opt.mhdlBase = (tree.root() / "mb").string();
+  opt.ipBases = {(tree.root() / "ib").string()};
+  const std::string include = (tree.root() / "inc").string();
+  opt.includePaths = {include, include}; // duplicates collapse
+
+  const std::string envDir = (tree.root() / "env").string();
+  ::setenv("METAHDL_SEARCH_PATH", envDir.c_str(), 1);
+  const std::vector<std::string> paths = mhdlc::preprocessorIncludePaths(opt);
+  ::unsetenv("METAHDL_SEARCH_PATH");
+
+  REQUIRE(paths.size() == 6);
+  CHECK(paths[0] == include);
+  CHECK(paths[1] == (tree.root() / "mb").string());
+  CHECK(paths[2] == (tree.root() / "mb/sub2").string());
+  CHECK(paths[3] == (tree.root() / "ib").string());
+  CHECK(paths[4] == (tree.root() / "ib/z").string());
+  CHECK(paths[5] == envDir);
+}
+
+TEST_CASE("invalid METAHDL_SEARCH_PATH entries are skipped with a warning",
+          "[options][include]") {
+  mhdlctest::TempTree tree({{"mb/top.mhdl", ""}});
+  mhdlc::Options opt;
+  opt.mhdlBase = (tree.root() / "mb").string();
+
+  const std::string searchPath =
+      "/nonexistent-mhdlc-search-dir " + (tree.root() / "mb").string();
+  ::setenv("METAHDL_SEARCH_PATH", searchPath.c_str(), 1);
+  const std::vector<std::string> paths = mhdlc::preprocessorIncludePaths(opt);
+  ::unsetenv("METAHDL_SEARCH_PATH");
+
+  // The invalid entry is dropped; the valid one is deduplicated against the
+  // -mb tree.
+  REQUIRE(paths.size() == 1);
+  CHECK(paths[0] == (tree.root() / "mb").string());
 }
