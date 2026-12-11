@@ -467,14 +467,19 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
           return typeWidth(*type, context.scope, context.diagnostics);
         return WidthExpr::unknown();
       }
-      if (kind == NameClass::ModuleSignal) {
+      if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown) {
         if (const auto* lookup = context.scope.widthLookup()) {
           if (const WidthExpr* width = lookup->findSignalWidth(name))
             return *width;
         }
-        if (const auto* type = context.scope.signalType(name))
-          return typeWidth(*type, context.scope, context.diagnostics);
-        return WidthExpr::constant(1);
+        if (kind == NameClass::ModuleSignal) {
+          if (const auto* type = context.scope.signalType(name))
+            return typeWidth(*type, context.scope, context.diagnostics);
+          return WidthExpr::constant(1);
+        }
+        // Implicit nets stay unresolved until the oracle or an assignment
+        // constrains them.
+        return WidthExpr::unknown();
       }
       if (kind == NameClass::Param) {
         if (const auto* type = context.scope.paramType(name)) {

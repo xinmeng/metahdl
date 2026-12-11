@@ -5,6 +5,8 @@
 #include <set>
 #include <utility>
 
+#include "mhdlc/infer/type_oracle.hh"
+
 namespace mhdlc::infer {
 namespace {
 
@@ -172,9 +174,173 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
                            std::vector<Diagnostic>& diagnostics) {
   if (decl.isInterface)
     return WidthExpr::unknown();
+  if (decl.kind == DeclIR::Kind::NonPort)
+    return WidthExpr::constant(1);
   if (!decl.type)
     return WidthExpr::unknown();
   return typeWidth(*decl.type, scope, &diagnostics);
+}
+
+bool containsMetaHDL(const SyntaxNode& node) {
+  switch (node.kind) {
+    case SyntaxKind::MetaHDLModule:
+    case SyntaxKind::MetaHDLFFStatement:
+    case SyntaxKind::MetaHDLFSMStatement:
+    case SyntaxKind::MetaHDLControlStatement:
+    case SyntaxKind::MetaHDLMessageStatement:
+    case SyntaxKind::MetaHDLExitStatement:
+    case SyntaxKind::MetaHDLParseStatement:
+    case SyntaxKind::MetaHDLRawCode:
+    case SyntaxKind::MetaHDLNonPortDeclaration:
+    case SyntaxKind::MetaHDLInstance:
+      return true;
+    default:
+      break;
+  }
+  for (uint32_t i = 0; i < node.getChildCount(); i++) {
+    if (const SyntaxNode* child = node.childNode(i)) {
+      if (containsMetaHDL(*child))
+        return true;
+    }
+  }
+  return false;
+}
+
+std::string logicDataTypeText(const DataTypeSyntax& type) {
+  if (type.kind == SyntaxKind::ImplicitType) {
+    const auto& implicit = type.as<ImplicitTypeSyntax>();
+    std::string text = "logic";
+    if (implicit.signing)
+      text += " " + std::string(implicit.signing.valueText());
+    for (auto* dimension : implicit.dimensions) {
+      if (dimension)
+        text += " " + printCompact(*dimension);
+    }
+    return text;
+  }
+  if (IntegerTypeSyntax::isKind(type.kind)) {
+    const auto& integer = type.as<IntegerTypeSyntax>();
+    const std::string_view keyword = integer.keyword.valueText();
+    if (keyword == "logic" || keyword == "reg" || keyword == "bit") {
+      std::string text = "logic";
+      if (integer.signing)
+        text += " " + std::string(integer.signing.valueText());
+      for (auto* dimension : integer.dimensions) {
+        if (dimension)
+          text += " " + printCompact(*dimension);
+      }
+      return text;
+    }
+  }
+  return printCompact(type);
+}
+
+/// Rewrites a MetaHDL port declaration as an internal variable declaration so
+/// the oracle module does not need ANSI ports.
+std::string oraclePortDeclaration(const PortDeclarationSyntax& declaration) {
+  if (declaration.header->kind == SyntaxKind::InterfacePortHeader)
+    return {};
+  std::string typeText = "logic";
+  if (declaration.header->kind == SyntaxKind::VariablePortHeader)
+    typeText = logicDataTypeText(
+        *declaration.header->as<VariablePortHeaderSyntax>().dataType);
+  else if (declaration.header->kind == SyntaxKind::NetPortHeader)
+    typeText = logicDataTypeText(*declaration.header->as<NetPortHeaderSyntax>().dataType);
+
+  std::string names;
+  for (auto* declarator : declaration.declarators) {
+    if (!declarator)
+      continue;
+    if (!names.empty())
+      names += ", ";
+    names += std::string(declarator->name.valueText());
+    for (auto* dimension : declarator->dimensions) {
+      if (dimension)
+        names += " " + printCompact(*dimension);
+    }
+  }
+  if (names.empty())
+    return {};
+  return "  " + typeText + " " + names + ";\n";
+}
+
+bool isInstanceDataDeclaration(const ModuleIR& ir, const DataDeclarationSyntax& decl) {
+  for (const auto& instance : ir.instances) {
+    if (instance.declaration == &decl)
+      return true;
+  }
+  return false;
+}
+
+/// Assembles a SystemVerilog module body for the oracle. MetaHDL-only
+/// constructs (ff/fsm/control/raw code/instances) are skipped; packages are
+/// hoisted out of the module and ports/nonports become internal declarations.
+/// Returns an empty body when there is nothing slang can elaborate.
+std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir) {
+  std::string preamble;
+  std::string body;
+  for (auto* member : unit.members) {
+    switch (member->kind) {
+      case SyntaxKind::PackageDeclaration:
+        preamble += printCompact(*member) + "\n";
+        break;
+      case SyntaxKind::PackageImportDeclaration:
+      case SyntaxKind::TypedefDeclaration:
+      case SyntaxKind::ForwardTypedefDeclaration:
+      case SyntaxKind::ParameterDeclarationStatement:
+      case SyntaxKind::NetDeclaration:
+      case SyntaxKind::ContinuousAssign:
+      case SyntaxKind::AlwaysBlock:
+      case SyntaxKind::AlwaysCombBlock:
+      case SyntaxKind::AlwaysFFBlock:
+      case SyntaxKind::AlwaysLatchBlock:
+      case SyntaxKind::InitialBlock:
+      case SyntaxKind::FinalBlock:
+      case SyntaxKind::FunctionDeclaration:
+      case SyntaxKind::TaskDeclaration:
+        if (!containsMetaHDL(*member))
+          body += printCompact(*member) + "\n";
+        break;
+      case SyntaxKind::DataDeclaration:
+        if (!isInstanceDataDeclaration(ir, member->as<DataDeclarationSyntax>()) &&
+            !containsMetaHDL(*member))
+          body += printCompact(*member) + "\n";
+        break;
+      case SyntaxKind::PortDeclaration:
+        body += oraclePortDeclaration(member->as<PortDeclarationSyntax>());
+        break;
+      case SyntaxKind::MetaHDLNonPortDeclaration: {
+        const auto& nonport = member->as<MetaHDLNonPortDeclarationSyntax>();
+        if (nonport.name && !nonport.name.isMissing())
+          body += "  logic " + std::string(nonport.name.valueText()) + ";\n";
+        break;
+      }
+      default:
+        // MetaHDL constructs and SV members the oracle does not need.
+        break;
+    }
+  }
+  return preamble + body;
+}
+
+std::vector<TentativeDecl> tentativeDeclarations(
+    const std::map<std::string, WidthExpr>& widths,
+    const std::set<std::string>& explicitWidths, const NetGraph& graph) {
+  std::vector<TentativeDecl> result;
+  for (const auto& [name, node] : graph.nodes()) {
+    (void)node;
+    if (name.empty() || explicitWidths.contains(name))
+      continue;
+    auto it = widths.find(name);
+    TentativeDecl decl;
+    decl.name = name;
+    if (it != widths.end())
+      decl.width = it->second;
+    result.push_back(std::move(decl));
+  }
+  std::sort(result.begin(), result.end(),
+            [](const TentativeDecl& a, const TentativeDecl& b) { return a.name < b.name; });
+  return result;
 }
 
 } // namespace
@@ -215,7 +381,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     auto [it, inserted] = widths.emplace(decl.name, width);
     if (!inserted && it->second.isUnknown() && !width.isUnknown())
       it->second = width;
-    if (decl.type && !decl.isInterface)
+    if ((decl.type && !decl.isInterface) || decl.kind == DeclIR::Kind::NonPort)
       explicitWidths.insert(decl.name);
   }
 
@@ -244,43 +410,98 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // Width fixed point: assignments propagate RHS widths into undeclared nets.
   std::set<std::string> reportedConflicts;
   std::vector<Diagnostic> constraintDiagnostics;
-  for (int round = 0; round < 16; ++round) {
-    bool changed = false;
-    constraintDiagnostics.clear();
-    for (const auto& constraint : constraints) {
-      const WidthExpr rhs =
-          inferWidth(*constraint.rhs, *result.ir.moduleScope, constraintDiagnostics);
-      if (rhs.isUnknown())
-        continue;
-      for (const auto& name : constraint.targets) {
-        auto it = widths.find(name);
-        if (it == widths.end())
+  auto runPhaseA = [&]() {
+    for (int round = 0; round < 16; ++round) {
+      bool changed = false;
+      constraintDiagnostics.clear();
+      for (const auto& constraint : constraints) {
+        const WidthExpr rhs = inferWidth(*constraint.rhs, *result.ir.moduleScope,
+                                         constraintDiagnostics);
+        if (rhs.isUnknown())
           continue;
-        if (explicitWidths.contains(name)) {
-          if (it->second.isConstant() && rhs.isConstant() &&
-              rhs.value > it->second.value && reportedConflicts.insert(name).second) {
-            const DeclIR* decl = directionDecl(result.ir, name);
-            result.diagnostics.push_back(Diagnostic::error(
-                "mhdlc::infer.width-conflict",
-                "explicit width of '" + name + "' is " +
-                    std::to_string(it->second.value) +
-                    " bit(s) but an assignment needs " + std::to_string(rhs.value) +
-                    " bit(s)",
-                decl ? decl->location : slang::SourceLocation()));
+        for (const auto& name : constraint.targets) {
+          auto it = widths.find(name);
+          if (it == widths.end())
+            continue;
+          if (explicitWidths.contains(name)) {
+            if (it->second.isConstant() && rhs.isConstant() &&
+                rhs.value > it->second.value &&
+                reportedConflicts.insert(name).second) {
+              const DeclIR* decl = directionDecl(result.ir, name);
+              result.diagnostics.push_back(Diagnostic::error(
+                  "mhdlc::infer.width-conflict",
+                  "explicit width of '" + name + "' is " +
+                      std::to_string(it->second.value) +
+                      " bit(s) but an assignment needs " + std::to_string(rhs.value) +
+                      " bit(s)",
+                  decl ? decl->location : slang::SourceLocation()));
+            }
+            continue;
           }
-          continue;
-        }
-        WidthExpr joined = joinWidth(it->second, rhs);
-        if (!(joined == it->second)) {
-          it->second = std::move(joined);
-          changed = true;
+          WidthExpr joined = joinWidth(it->second, rhs);
+          if (!(joined == it->second)) {
+            it->second = std::move(joined);
+            changed = true;
+          }
         }
       }
+      if (!changed)
+        break;
     }
-    if (!changed)
-      break;
-  }
+  };
+  auto hasUnknownWidth = [&]() {
+    for (const auto& [name, width] : widths) {
+      (void)name;
+      if (width.isUnknown())
+        return true;
+    }
+    return false;
+  };
+
+  runPhaseA();
   appendDiagnostics(result.diagnostics, constraintDiagnostics);
+
+  // Phase B: ask the slang type oracle for widths Phase A could not resolve.
+  // Tentative declarations are fed back into Phase A, and the lattice is only
+  // widened, so a bounded number of rounds reaches a fixed point.
+  const std::string oracleBody = buildOracleBody(unit, result.ir);
+  for (int round = 0; round < 8 && hasUnknownWidth(); ++round) {
+    const std::vector<TentativeDecl> tentative =
+        tentativeDeclarations(widths, explicitWidths, graph);
+    if (tentative.empty())
+      break;
+    const OracleResult oracleResult = TypeOracle().query(oracleBody, tentative);
+    ++result.stats.oracleRounds;
+    if (!oracleResult.ok) {
+      result.stats.oracleFailed = true;
+      result.diagnostics.push_back(Diagnostic::warning(
+          "mhdlc::infer.oracle-failed",
+          "slang type oracle failed: " + oracleResult.error));
+      break;
+    }
+    result.stats.usedOracle = true;
+    bool merged = false;
+    for (const auto& [name, bits] : oracleResult.widths) {
+      if (bits <= 0)
+        continue;
+      auto it = widths.find(name);
+      if (it == widths.end())
+        continue;
+      if (explicitWidths.contains(name)) {
+        // Explicit widths are authoritative; Phase A reports conflicts.
+        continue;
+      }
+      WidthExpr joined = joinWidth(it->second, WidthExpr::constant(bits));
+      if (!(joined == it->second)) {
+        it->second = std::move(joined);
+        merged = true;
+      }
+    }
+    if (!merged)
+      break;
+    runPhaseA();
+    appendDiagnostics(result.diagnostics, constraintDiagnostics);
+  }
 
   result.ir.moduleScope->setWidthLookup(nullptr);
 

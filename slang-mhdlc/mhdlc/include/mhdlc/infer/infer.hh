@@ -39,6 +39,16 @@ struct InferredPort {
   std::vector<std::string> sinks;
 };
 
+/// Statistics about the slang type oracle (Phase B) round trips.
+struct InferenceStats {
+  /// Number of oracle queries issued (at most 8).
+  int oracleRounds = 0;
+  /// True when the oracle produced widths for at least one query.
+  bool usedOracle = false;
+  /// True when the oracle reported a parse/elaboration failure.
+  bool oracleFailed = false;
+};
+
 /// Result of inferring one MetaHDL module.
 struct InferredModule {
   /// Interface of the module after inference. Ports and parameters are sorted
@@ -55,6 +65,8 @@ struct InferredModule {
   ModuleIR ir;
   /// True when `metahdl + portchk;` was in effect.
   bool portCheck = false;
+  /// Type-oracle usage information.
+  InferenceStats stats;
 
   const InferredSignal* findSignal(std::string_view name) const;
   const InferredPort* findPort(std::string_view name) const;
