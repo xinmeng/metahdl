@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mhdlc/infer/diagnostics.hh"
+#include "mhdlc/infer/fsm_check.hh"
 #include "mhdlc/infer/ir.hh"
 #include "mhdlc/infer/net_graph.hh"
 #include "mhdlc/infer/width.hh"
@@ -58,6 +59,8 @@ struct InferredModule {
   std::vector<InferredSignal> signals;
   /// Ports only, sorted by name.
   std::vector<InferredPort> ports;
+  /// Checked FSM blocks, in source order.
+  std::vector<FsmInfo> fsms;
   /// Structured diagnostics, sorted by source location. Inference never throws
   /// for user errors; callers decide how to report them.
   std::vector<Diagnostic> diagnostics;

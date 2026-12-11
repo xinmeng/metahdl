@@ -1,7 +1,7 @@
 add_executable(mhdlc_tests options_test.cpp input_resolver_test.cpp ib_parser_test.cpp
                              module_db_test.cpp mhdl_pp_test.cpp mhdl_parser_test.cpp
                              infer_ir_test.cpp infer_direction_test.cpp infer_width_test.cpp
-                             infer_oracle_test.cpp infer_params_test.cpp)
+                             infer_oracle_test.cpp infer_params_test.cpp infer_fsm_test.cpp)
 target_link_libraries(mhdlc_tests PRIVATE mhdlc_core Catch2::Catch2WithMain)
 target_compile_definitions(mhdlc_tests PRIVATE MHDLC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME options COMMAND mhdlc_tests "[options]")
@@ -15,6 +15,7 @@ add_test(NAME infer-direction COMMAND mhdlc_tests "[infer][direction]")
 add_test(NAME infer-width COMMAND mhdlc_tests "[infer][width]")
 add_test(NAME infer-oracle COMMAND mhdlc_tests "[infer][oracle]")
 add_test(NAME infer-params COMMAND mhdlc_tests "[infer][params]")
+add_test(NAME infer-fsm COMMAND mhdlc_tests "[infer][fsm]")
 
 add_test(
   NAME analysis-dispatch

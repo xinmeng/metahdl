@@ -432,6 +432,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   result.ir = buildModuleIR(unit, moduleName, db);
   result.portCheck = controlFlag(result.ir, "portchk", false);
 
+  result.fsms = checkFsms(result.ir, controlFlag(result.ir, "relaxedfsm", true),
+                          result.diagnostics);
+
   const std::vector<ResolvedInstance> instances =
       resolveInstances(result.ir, db, result.diagnostics);
 
