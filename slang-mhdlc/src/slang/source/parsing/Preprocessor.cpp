@@ -134,8 +134,12 @@ void Preprocessor::pushSource(SourceBuffer buffer) {
 
     if (options.bufferChangeCB && includeDepth > 0)
         options.bufferChangeCB(buffer.id, false, false);
+
+    // Select the MetaHDL dialect (extra keywords) based on the buffer name.
+    auto bufferLexerOptions = lexerOptions;
+    bufferLexerOptions.metaHDLDialect = isMetaHDLBufferName(buffer.id);
     lexerStack.emplace_back(
-        std::make_unique<Lexer>(buffer, alloc, diagnostics, sourceManager, lexerOptions));
+        std::make_unique<Lexer>(buffer, alloc, diagnostics, sourceManager, bufferLexerOptions));
 
     headerGuardStack.emplace_back(branchStack.size());
 

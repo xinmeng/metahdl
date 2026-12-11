@@ -45,6 +45,9 @@ public:
     static const flat_hash_map<std::string_view, TokenKind>* getKeywordTable(
         KeywordVersion version);
 
+    /// Returns the keyword kind for a MetaHDL dialect keyword, if @a text names one.
+    static std::optional<TokenKind> getMetaHDLKeywordKind(std::string_view text);
+
     static syntax::SyntaxKind getDirectiveKind(std::string_view directive,
                                                bool enableLegacyProtect);
     static std::string_view getDirectiveText(syntax::SyntaxKind kind);

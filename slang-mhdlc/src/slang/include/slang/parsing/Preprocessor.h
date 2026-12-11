@@ -207,6 +207,7 @@ private:
     enum class MetaHDLCondTerm { EndIf, Else, ElsIf, Missing };
     MetaHDLState& metaHDLState();
     bool isMetaHDLBuffer() const;
+    bool isMetaHDLBufferName(BufferID buffer) const;
     bool isMetaHDLAtLineStart(Token token) const;
     bool isMetaHDLDirectiveName(std::string_view name) const;
     bool isMetaHDLIfDirective(Token token) const;

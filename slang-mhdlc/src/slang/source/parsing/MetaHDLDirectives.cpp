@@ -742,6 +742,16 @@ bool Preprocessor::isMetaHDLBuffer() const {
     if (metaBufferCache == buffer)
         return metaBufferCacheResult;
 
+    bool result = isMetaHDLBufferName(buffer);
+    metaBufferCache = buffer;
+    metaBufferCacheResult = result;
+    return result;
+}
+
+bool Preprocessor::isMetaHDLBufferName(BufferID buffer) const {
+    if (!buffer)
+        return false;
+
     bool result = false;
     auto& path = sourceManager.getFullPath(buffer);
     if (!path.empty())
@@ -757,8 +767,6 @@ bool Preprocessor::isMetaHDLBuffer() const {
         }
     }
 
-    metaBufferCache = buffer;
-    metaBufferCacheResult = result;
     return result;
 }
 

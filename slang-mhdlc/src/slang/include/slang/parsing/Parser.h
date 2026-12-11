@@ -135,6 +135,10 @@ struct SLANG_EXPORT ParserOptions {
 
     /// The version of the SystemVerilog language to use.
     LanguageVersion languageVersion = LanguageVersion::Default;
+
+    /// If true, parse MetaHDL (.mhdl) dialect constructs in addition to
+    /// standard SystemVerilog. Callers enable this for `.mhdl` source files.
+    bool metaHDLMode = false;
 };
 
 /// Implements a full syntax parser for SystemVerilog.
@@ -144,6 +148,10 @@ public:
 
     /// Parse a whole compilation unit.
     syntax::CompilationUnitSyntax& parseCompilationUnit();
+
+    /// Parse a MetaHDL (.mhdl) compilation unit: the file contents are an implicit
+    /// module body, without a module/endmodule header.
+    syntax::CompilationUnitSyntax& parseMetaHDLCompilationUnit();
 
     /// Parse a library map file.
     syntax::LibraryMapSyntax& parseLibraryMap();
@@ -256,6 +264,18 @@ private:
     syntax::ParameterPortListSyntax* parseParameterPortList();
     syntax::MemberSyntax& parseModule(AttrList attributes, syntax::SyntaxKind parentKind, bool& anyLocalModules);
     syntax::AnonymousProgramSyntax& parseAnonymousProgram(AttrList attributes);
+
+    // ---- MetaHDL (.mhdl) dialect parsing routines ----
+    syntax::MetaHDLFFStatementSyntax& parseMetaHDLFFStatement(AttrList attributes);
+    syntax::MetaHDLFFItemSyntax& parseMetaHDLFFItem();
+    syntax::MetaHDLFSMStatementSyntax& parseMetaHDLFSMStatement(AttrList attributes);
+    syntax::MetaHDLFSMStateSyntax& parseMetaHDLFSMState();
+    syntax::MetaHDLGotoStatementSyntax& parseMetaHDLGotoStatement(syntax::NamedLabelSyntax* label, AttrList attributes);
+    syntax::MemberSyntax& parseMetaHDLControlStatement(AttrList attributes);
+    syntax::MetaHDLRawCodeSyntax& parseMetaHDLRawCode(AttrList attributes);
+    syntax::MetaHDLNonPortDeclarationSyntax& parseMetaHDLNonPortDeclaration(AttrList attributes);
+    syntax::MetaHDLInstanceSyntax& parseMetaHDLInstance(AttrList attributes);
+    syntax::MetaHDLInstanceItemSyntax& parseMetaHDLInstanceItem();
     syntax::MemberSyntax& parseModportSubroutinePortList(AttrList attributes);
     syntax::MemberSyntax& parseModportPort();
     syntax::ModportItemSyntax& parseModportItem();
@@ -418,6 +438,7 @@ private:
     bool isVariableDeclaration();
     bool isLocalVariableDeclaration();
     bool isHierarchyInstantiation(bool requireName);
+    bool isMetaHDLInstantiation();
     bool isNonAnsiPort();
     bool isPlainPortName();
     bool isConditionalExpression();
@@ -508,6 +529,9 @@ private:
     // The kind of definition currently being parsed, which could be a module,
     // interface, program, etc.
     syntax::SyntaxKind currentDefinitionKind = syntax::SyntaxKind::Unknown;
+
+    // Nesting depth of MetaHDL fsm bodies; `goto` is only legal while nonzero.
+    uint32_t metaHDLFSMDepth = 0;
 };
 
 template<bool (*IsEnd)(TokenKind)>

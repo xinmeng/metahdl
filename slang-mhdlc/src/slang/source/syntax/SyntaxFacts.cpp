@@ -1294,6 +1294,17 @@ static bool isModuleCommonItem(SyntaxKind kind) {
         case SyntaxKind::IfGenerate:
         case SyntaxKind::GenerateBlock:
         case SyntaxKind::BindDirective:
+        // MetaHDL dialect members
+        case SyntaxKind::MetaHDLInstance:
+        case SyntaxKind::MetaHDLFFStatement:
+        case SyntaxKind::MetaHDLFSMStatement:
+        case SyntaxKind::MetaHDLFSMNCStatement:
+        case SyntaxKind::MetaHDLControlStatement:
+        case SyntaxKind::MetaHDLMessageStatement:
+        case SyntaxKind::MetaHDLExitStatement:
+        case SyntaxKind::MetaHDLParseStatement:
+        case SyntaxKind::MetaHDLRawCode:
+        case SyntaxKind::MetaHDLNonPortDeclaration:
             return true;
         default:
             return isModuleCommonDecl(kind);
@@ -1312,6 +1323,7 @@ bool SyntaxFacts::isAllowedInCompilationUnit(SyntaxKind kind) {
         case SyntaxKind::ExternModuleDecl:
         case SyntaxKind::ExternUdpDecl:
         case SyntaxKind::ConfigDeclaration:
+        case SyntaxKind::MetaHDLModule:
             return true;
         default:
             return isAllowedInPackage(kind);

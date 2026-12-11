@@ -392,6 +392,21 @@ const static flat_hash_map<std::string_view, TokenKind> allKeywords[9] =
     NEWKEYWORDS_1800_2012
 } };
 
+// MetaHDL dialect keywords. These are not part of any SystemVerilog keyword
+// table; they are only recognized when lexing a .mhdl source buffer.
+const static flat_hash_map<std::string_view, TokenKind> metaHDLKeywords = {
+    {"endff", TokenKind::EndFFKeyword},
+    {"endfsm", TokenKind::EndFSMKeyword},
+    {"endrawcode", TokenKind::EndRawCodeKeyword},
+    {"ff", TokenKind::FFKeyword},
+    {"fsm", TokenKind::FSMKeyword},
+    {"fsm_nc", TokenKind::FSMNCKeyword},
+    {"goto", TokenKind::GotoKeyword},
+    {"metahdl", TokenKind::MetaHDLKeyword},
+    {"nonport", TokenKind::NonPortKeyword},
+    {"rawcode", TokenKind::RawCodeKeyword},
+};
+
 // clang-format on
 bool LexerFacts::isKeyword(TokenKind kind) {
     switch (kind) {
@@ -644,6 +659,17 @@ bool LexerFacts::isKeyword(TokenKind kind) {
         case TokenKind::WOrKeyword:
         case TokenKind::XnorKeyword:
         case TokenKind::XorKeyword:
+        // MetaHDL dialect keywords
+        case TokenKind::EndFFKeyword:
+        case TokenKind::EndFSMKeyword:
+        case TokenKind::EndRawCodeKeyword:
+        case TokenKind::FFKeyword:
+        case TokenKind::FSMKeyword:
+        case TokenKind::FSMNCKeyword:
+        case TokenKind::GotoKeyword:
+        case TokenKind::MetaHDLKeyword:
+        case TokenKind::NonPortKeyword:
+        case TokenKind::RawCodeKeyword:
             return true;
         default:
             return false;
@@ -684,6 +710,12 @@ std::optional<KeywordVersion> LexerFacts::getKeywordVersion(std::string_view tex
 const flat_hash_map<std::string_view, TokenKind>* LexerFacts::getKeywordTable(
     KeywordVersion version) {
     return &allKeywords[(uint8_t)version];
+}
+
+std::optional<TokenKind> LexerFacts::getMetaHDLKeywordKind(std::string_view text) {
+    if (auto it = metaHDLKeywords.find(text); it != metaHDLKeywords.end())
+        return it->second;
+    return std::nullopt;
 }
 
 // clang-format off
@@ -855,6 +887,8 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
         case TokenKind::EndClassKeyword: return "endclass";
         case TokenKind::EndClockingKeyword: return "endclocking";
         case TokenKind::EndConfigKeyword: return "endconfig";
+        case TokenKind::EndFFKeyword: return "endff";
+        case TokenKind::EndFSMKeyword: return "endfsm";
         case TokenKind::EndFunctionKeyword: return "endfunction";
         case TokenKind::EndGenerateKeyword: return "endgenerate";
         case TokenKind::EndGroupKeyword: return "endgroup";
@@ -864,6 +898,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
         case TokenKind::EndPrimitiveKeyword: return "endprimitive";
         case TokenKind::EndProgramKeyword: return "endprogram";
         case TokenKind::EndPropertyKeyword: return "endproperty";
+        case TokenKind::EndRawCodeKeyword: return "endrawcode";
         case TokenKind::EndSpecifyKeyword: return "endspecify";
         case TokenKind::EndSequenceKeyword: return "endsequence";
         case TokenKind::EndTableKeyword: return "endtable";
@@ -875,6 +910,9 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
         case TokenKind::ExportKeyword: return "export";
         case TokenKind::ExtendsKeyword: return "extends";
         case TokenKind::ExternKeyword: return "extern";
+        case TokenKind::FFKeyword: return "ff";
+        case TokenKind::FSMKeyword: return "fsm";
+        case TokenKind::FSMNCKeyword: return "fsm_nc";
         case TokenKind::FinalKeyword: return "final";
         case TokenKind::FirstMatchKeyword: return "first_match";
         case TokenKind::ForKeyword: return "for";
@@ -887,6 +925,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
         case TokenKind::GenerateKeyword: return "generate";
         case TokenKind::GenVarKeyword: return "genvar";
         case TokenKind::GlobalKeyword: return "global";
+        case TokenKind::GotoKeyword: return "goto";
         case TokenKind::HighZ0Keyword: return "highz0";
         case TokenKind::HighZ1Keyword: return "highz1";
         case TokenKind::IfKeyword: return "if";
@@ -923,6 +962,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
         case TokenKind::MacromoduleKeyword: return "macromodule";
         case TokenKind::MatchesKeyword: return "matches";
         case TokenKind::MediumKeyword: return "medium";
+        case TokenKind::MetaHDLKeyword: return "metahdl";
         case TokenKind::ModPortKeyword: return "modport";
         case TokenKind::ModuleKeyword: return "module";
         case TokenKind::NandKeyword: return "nand";
@@ -933,6 +973,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
         case TokenKind::NmosKeyword: return "nmos";
         case TokenKind::NorKeyword: return "nor";
         case TokenKind::NoShowCancelledKeyword: return "noshowcancelled";
+        case TokenKind::NonPortKeyword: return "nonport";
         case TokenKind::NotKeyword: return "not";
         case TokenKind::NotIf0Keyword: return "notif0";
         case TokenKind::NotIf1Keyword: return "notif1";
@@ -960,6 +1001,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
         case TokenKind::RandCKeyword: return "randc";
         case TokenKind::RandCaseKeyword: return "randcase";
         case TokenKind::RandSequenceKeyword: return "randsequence";
+        case TokenKind::RawCodeKeyword: return "rawcode";
         case TokenKind::RcmosKeyword: return "rcmos";
         case TokenKind::RealKeyword: return "real";
         case TokenKind::RealTimeKeyword: return "realtime";

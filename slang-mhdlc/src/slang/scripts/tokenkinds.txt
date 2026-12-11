@@ -146,6 +146,8 @@ EndCheckerKeyword
 EndClassKeyword
 EndClockingKeyword
 EndConfigKeyword
+EndFFKeyword
+EndFSMKeyword
 EndFunctionKeyword
 EndGenerateKeyword
 EndGroupKeyword
@@ -155,6 +157,7 @@ EndPackageKeyword
 EndPrimitiveKeyword
 EndProgramKeyword
 EndPropertyKeyword
+EndRawCodeKeyword
 EndSpecifyKeyword
 EndSequenceKeyword
 EndTableKeyword
@@ -166,6 +169,9 @@ ExpectKeyword
 ExportKeyword
 ExtendsKeyword
 ExternKeyword
+FFKeyword
+FSMKeyword
+FSMNCKeyword
 FinalKeyword
 FirstMatchKeyword
 ForKeyword
@@ -178,6 +184,7 @@ FunctionKeyword
 GenerateKeyword
 GenVarKeyword
 GlobalKeyword
+GotoKeyword
 HighZ0Keyword
 HighZ1Keyword
 IfKeyword
@@ -214,6 +221,7 @@ LongIntKeyword
 MacromoduleKeyword
 MatchesKeyword
 MediumKeyword
+MetaHDLKeyword
 ModPortKeyword
 ModuleKeyword
 NandKeyword
@@ -224,6 +232,7 @@ NextTimeKeyword
 NmosKeyword
 NorKeyword
 NoShowCancelledKeyword
+NonPortKeyword
 NotKeyword
 NotIf0Keyword
 NotIf1Keyword
@@ -251,6 +260,7 @@ RandKeyword
 RandCKeyword
 RandCaseKeyword
 RandSequenceKeyword
+RawCodeKeyword
 RcmosKeyword
 RealKeyword
 RealTimeKeyword

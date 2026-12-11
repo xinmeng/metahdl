@@ -2166,6 +2166,113 @@ CheckerDataDeclaration base=Member
 token rand
 DataDeclaration data
 
+// ----- METAHDL (.mhdl) DIALECT -----
+
+MetaHDLModule base=Member
+list<Member> members
+
+MetaHDLFFItem
+Expression target
+token comma
+Expression expr
+token resetComma
+Expression? resetValue
+token semi
+
+MetaHDLFFStatement base=Member
+token keyword
+token clock
+token clockComma
+token reset
+token semi
+list<MetaHDLFFItem> items
+token endKeyword
+
+MetaHDLFSMState
+token label
+token colon
+Statement body
+
+MetaHDLFSMStatement base=Member multiKind=true
+token keyword
+token name
+token nameComma
+token clock
+token clockComma
+token reset
+token semi
+list<Statement> statements
+list<MetaHDLFSMState> states
+token endKeyword
+
+kindmap<MetaHDLFSMStatement>
+MetaHDLFSMStatement MetaHDLFSMNCStatement
+
+MetaHDLGotoStatement base=Statement
+token keyword
+token target
+token semi
+
+MetaHDLControlStatement base=Member
+token keyword
+token op
+token name
+token equals
+Expression? value
+token semi
+
+MetaHDLMessageStatement base=Member
+token keyword
+token message
+token text
+token semi
+
+MetaHDLExitStatement base=Member
+token keyword
+token exitKeyword
+token semi
+
+MetaHDLParseStatement base=Member
+token keyword
+token parseKeyword
+token command
+token semi
+
+MetaHDLRawCode base=Member
+token keyword
+tokenlist content
+token endKeyword
+
+MetaHDLNonPortDeclaration base=Member
+token keyword
+token name
+token semi
+
+MetaHDLInstanceItem final=false
+empty
+
+MetaHDLInstanceConnection base=MetaHDLInstanceItem
+token dot
+token portName
+token openParen
+Expression? expr
+token closeParen
+
+MetaHDLConnectionRule base=MetaHDLInstanceItem
+token prefix
+token plus
+token suffix
+token regex
+
+MetaHDLInstance base=Member
+token moduleName
+ParameterValueAssignment? parameters
+token instanceName
+token openParen
+separated_list<MetaHDLInstanceItem> items
+token closeParen
+token semi
+
 // ----- TOP LEVEL -----
 
 CompilationUnit

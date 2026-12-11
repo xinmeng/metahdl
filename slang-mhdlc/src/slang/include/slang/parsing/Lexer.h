@@ -81,6 +81,10 @@ struct SLANG_EXPORT LexerOptions {
     /// If true, the preprocessor will allow trailing spaces after the continuation character
     /// in macro definitions.
     bool allowMacroTrailingSpace = false;
+
+    /// If true, lex the buffer in the MetaHDL dialect, where additional keywords
+    /// (ff, fsm, goto, ...) are recognized. This is set for `.mhdl` source buffers.
+    bool metaHDLDialect = false;
 };
 
 /// Possible encodings for encrypted text used in a pragma protect region.

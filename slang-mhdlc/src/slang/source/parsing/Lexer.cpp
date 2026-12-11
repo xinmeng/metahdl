@@ -612,6 +612,12 @@ Token Lexer::lexToken(KeywordVersion keywordVersion) {
             if (auto it = table->find(lexeme()); it != table->end())
                 return create(it->second);
 
+            // In the MetaHDL dialect additional contextual keywords are recognized.
+            if (options.metaHDLDialect) {
+                if (auto kind = LF::getMetaHDLKeywordKind(lexeme()))
+                    return create(*kind);
+            }
+
             return create(TokenKind::Identifier);
         }
         case '[':
