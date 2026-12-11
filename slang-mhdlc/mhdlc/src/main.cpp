@@ -2,6 +2,7 @@
 #include <cstdlib>
 
 #include "mhdlc/analysis_dispatch.hh"
+#include "mhdlc/driver.hh"
 #include "mhdlc/options.hh"
 
 namespace {
@@ -45,7 +46,13 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  // Compiler driver is wired up in a later M0 task.
-  std::puts("slang-mhdlc: compiler mode not implemented yet");
-  return 2;
+  try {
+    return mhdlc::runCompiler(opt);
+  } catch (const mhdlc::UsageError& e) {
+    std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
+    return 2;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
+    return 1;
+  }
 }

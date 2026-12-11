@@ -10,3 +10,8 @@ add_test(
   NAME analysis-dispatch
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/analysis_dispatch_test.sh
           $<TARGET_FILE:slang-mhdlc>)
+
+add_test(
+  NAME driver
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/driver_test.sh
+          $<TARGET_FILE:slang-mhdlc>)

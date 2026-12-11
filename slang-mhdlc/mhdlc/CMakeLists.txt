@@ -15,7 +15,8 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/slang" slang-build)
 option(MHDLC_BUILD_TESTS "Build mhdlc tests" ON)
 
 add_library(mhdlc_core STATIC src/options.cpp src/analysis_dispatch.cpp
-                               src/input_resolver.cpp src/ib_parser.cpp src/module_db.cpp)
+                               src/input_resolver.cpp src/ib_parser.cpp src/module_db.cpp
+                               src/driver.cpp)
 target_include_directories(mhdlc_core PUBLIC include)
 target_link_libraries(mhdlc_core PUBLIC slang::slang)
 
