@@ -31,6 +31,17 @@ using slang::parsing::Token;
 using slang::parsing::TokenKind;
 using namespace slang::syntax;
 
+std::string diagSummary(const Diagnostics& diagnostics) {
+    std::string result;
+    for (const auto& diag : diagnostics) {
+        result += std::string(slang::toString(diag.code));
+        result += "@";
+        result += std::to_string(diag.location.offset());
+        result += " ";
+    }
+    return result;
+}
+
 /// Owns the slang objects needed to parse one in-memory buffer.
 class ParseFixture {
 public:
@@ -69,16 +80,7 @@ public:
     }
 
     Diagnostics& diagnostics() { return diagnostics_; }
-    std::string diagSummary() const {
-        std::string result;
-        for (const auto& diag : diagnostics_) {
-            result += std::string(slang::toString(diag.code));
-            result += "@";
-            result += std::to_string(diag.location.offset());
-            result += " ";
-        }
-        return result;
-    }
+    std::string diagSummary() const { return ::diagSummary(diagnostics_); }
     bool hasDiag(slang::DiagCode code) const {
         for (const auto& diag : diagnostics_) {
             if (diag.code == code)
@@ -115,6 +117,28 @@ TEST_CASE("MetaHDL keywords are gated by the .mhdl file suffix", "[mhdl-parser][
                     /* metaHDLMode */ false);
     CHECK(sv.tokenKinds() == std::vector<TokenKind>(8, TokenKind::Identifier));
     CHECK(sv.diagnostics().empty());
+}
+
+TEST_CASE("MetaHDL dialect is selected by the display name", "[mhdl-parser][keywords]") {
+    SourceManager sourceManager;
+    BumpAllocator alloc;
+    Diagnostics diagnostics;
+    Preprocessor preprocessor(sourceManager, alloc, diagnostics, Bag{});
+    preprocessor.pushSource(std::string_view("ff clk;\n  q, d;\nendff\n"),
+                            std::string_view("display.mhdl"));
+
+    Bag parserOptions;
+    parserOptions.set(ParserOptions{.metaHDLMode = true});
+    Parser parser(preprocessor, parserOptions);
+    auto& cu = parser.parseMetaHDLCompilationUnit();
+    INFO(::diagSummary(diagnostics));
+
+    REQUIRE(diagnostics.empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFFStatement);
+    auto& ff = module.members[0]->as<MetaHDLFFStatementSyntax>();
+    CHECK(ff.clock.valueText() == "clk");
 }
 
 TEST_CASE("MetaHDL file body is parsed as a single implicit module", "[mhdl-parser][module]") {

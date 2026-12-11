@@ -95,10 +95,13 @@ void Preprocessor::setFilePathMode(bool enable) {
 
 void Preprocessor::pushSource(std::string_view source, std::string_view name) {
     auto buffer = sourceManager.assignText(source);
-    pushSource(buffer);
 
+    // Register the display name before pushing the buffer so that dialect
+    // detection (which uses the file name) sees it when the lexer is created.
     if (!name.empty())
         sourceManager.addLineDirective(SourceLocation(buffer.id, 0), 2, name, 0);
+
+    pushSource(buffer);
 }
 
 void Preprocessor::pushSource(SourceBuffer buffer) {
