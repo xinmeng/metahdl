@@ -150,25 +150,14 @@ set(SLANG_USE_MIMALLOC OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/slang" slang-build)
 
 option(MHDLC_BUILD_TESTS "Build mhdlc tests" ON)
-if(MHDLC_BUILD_TESTS)
-  set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
-  set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
-  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/catch2" catch2-build)
-  enable_testing()
-endif()
 
-add_library(mhdlc_core STATIC
-  src/options.cpp
-)
-target_include_directories(mhdlc_core PUBLIC include)
-target_link_libraries(mhdlc_core PUBLIC slang::slang)
+# Task 2 起 mhdlc_core 转为 STATIC 并加入 src/options.cpp。
+add_library(mhdlc_core INTERFACE)
+target_include_directories(mhdlc_core INTERFACE include)
+target_link_libraries(mhdlc_core INTERFACE slang::slang)
 
 add_executable(slang-mhdlc src/main.cpp)
 target_link_libraries(slang-mhdlc PRIVATE mhdlc_core)
-
-if(MHDLC_BUILD_TESTS)
-  add_subdirectory(tests)
-endif()
 ```
 
 - [ ] **Step 2: 写最小 main.cpp**
@@ -205,6 +194,7 @@ git commit -m "feat(mhdlc): add CMake scaffold for slang-mhdlc"
 - Create: `slang-mhdlc/mhdlc/include/mhdlc/options.hh`（共享接口定义）
 - Create: `slang-mhdlc/mhdlc/src/options.cpp`
 - Modify: `slang-mhdlc/mhdlc/src/main.cpp`
+- Modify: `slang-mhdlc/mhdlc/CMakeLists.txt`（mhdlc_core 转 STATIC、接入 Catch2 与 tests 子目录）
 - Create: `slang-mhdlc/mhdlc/tests/CMakeLists.txt`
 - Create: `slang-mhdlc/mhdlc/tests/options_test.cpp`
 
@@ -254,7 +244,31 @@ TEST_CASE("unknown option throws UsageError") {
 Run: 配置后 `cmake --build mhdlc/build -j 8`。
 Expected: 编译失败（parseCommandLine 未定义）。
 
-- [ ] **Step 3: 实现 options.cpp**
+- [ ] **Step 3: 实现 options.cpp，并改造 CMakeLists.txt**
+
+```cmake
+# 将 Task 1 的 INTERFACE 库替换为：
+add_library(mhdlc_core STATIC src/options.cpp)
+target_include_directories(mhdlc_core PUBLIC include)
+target_link_libraries(mhdlc_core PUBLIC slang::slang)
+
+# 追加测试支持：
+if(MHDLC_BUILD_TESTS)
+  set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+  set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/catch2" catch2-build)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
+```
+
+`tests/CMakeLists.txt`：
+
+```cmake
+add_executable(mhdlc_tests options_test.cpp)
+target_link_libraries(mhdlc_tests PRIVATE mhdlc_core Catch2::Catch2WithMain)
+add_test(NAME options COMMAND mhdlc_tests)
+```
 
 按共享接口实现全部参数：`-I -C -o -l -f -D -E -CL -L -F --propagate-case-modifier --macro-case-modifier --eliminate-case-modifier --preserve-postpp-file -mb -ib --no-sanity-check -h --version -env -d +dump2D+ --force-width-output -verilog`。
 `-mb` 值为空报 UsageError；`-d` 仅接受 `pp|parse|infer|emit`。
