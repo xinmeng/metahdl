@@ -270,7 +270,8 @@ private:
     syntax::MetaHDLFFItemSyntax& parseMetaHDLFFItem();
     syntax::MetaHDLFSMStatementSyntax& parseMetaHDLFSMStatement(AttrList attributes);
     syntax::MetaHDLFSMStateSyntax& parseMetaHDLFSMState();
-    syntax::MetaHDLGotoStatementSyntax& parseMetaHDLGotoStatement(syntax::NamedLabelSyntax* label, AttrList attributes);
+    syntax::MetaHDLGotoStatementSyntax& parseMetaHDLGotoStatement(
+        syntax::NamedLabelSyntax* label, AttrList attributes);
     syntax::MemberSyntax& parseMetaHDLControlStatement(AttrList attributes);
     syntax::MetaHDLRawCodeSyntax& parseMetaHDLRawCode(AttrList attributes);
     syntax::MetaHDLNonPortDeclarationSyntax& parseMetaHDLNonPortDeclaration(AttrList attributes);

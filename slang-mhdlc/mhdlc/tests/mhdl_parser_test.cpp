@@ -111,7 +111,8 @@ TEST_CASE("MetaHDL keywords are gated by the .mhdl file suffix", "[mhdl-parser][
     CHECK(mhdl.diagnostics().empty());
 
     // The same text in a .sv buffer must lex every word as an identifier.
-    ParseFixture sv("ff endff fsm fsm_nc endfsm goto metahdl nonport\n", "keywords.sv");
+    ParseFixture sv("ff endff fsm fsm_nc endfsm goto metahdl nonport\n", "keywords.sv",
+                    /* metaHDLMode */ false);
     CHECK(sv.tokenKinds() == std::vector<TokenKind>(8, TokenKind::Identifier));
     CHECK(sv.diagnostics().empty());
 }
