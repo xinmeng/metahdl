@@ -103,6 +103,27 @@ TEST_CASE("MetaHDL keywords are gated by the .mhdl file suffix", "[mhdl-parser][
     CHECK(sv.diagnostics().empty());
 }
 
+TEST_CASE("MetaHDL file body is parsed as a single implicit module", "[mhdl-parser][module]") {
+    std::string text = "input i;\noutput o;\nassign o = i;\n";
+    ParseFixture f(text, "body.mhdl");
+    auto& cu = f.parseMetaHDL();
+
+    REQUIRE(f.diagnostics().empty());
+    REQUIRE(cu.kind == SyntaxKind::CompilationUnit);
+    REQUIRE(cu.members.size() == 1);
+    REQUIRE(cu.members[0]->kind == SyntaxKind::MetaHDLModule);
+
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 3);
+    CHECK(module.members[0]->kind == SyntaxKind::PortDeclaration);
+    CHECK(module.members[1]->kind == SyntaxKind::PortDeclaration);
+    CHECK(module.members[2]->kind == SyntaxKind::ContinuousAssign);
+
+    // The implicit module has no name in the syntax tree; printing round-trips
+    // the original file contents.
+    CHECK(f.print(cu) == text);
+}
+
 TEST_CASE("MetaHDL keywords remain identifiers in .sv files", "[mhdl-parser][keywords]") {
     // `ff` and `goto` are ordinary identifiers in standard SV, both as
     // declarations and as expressions.

@@ -30,6 +30,29 @@ CompilationUnitSyntax& Parser::parseCompilationUnit() {
     return factory.compilationUnit(nullptr, meta.eofToken);
 }
 
+CompilationUnitSyntax& Parser::parseMetaHDLCompilationUnit() {
+    SLANG_TRY {
+        // Everything in the file is an implicit module body: there is no
+        // module / endmodule header. The module name is supplied later by
+        // the compiler from the file basename.
+        auto members = parseMemberList<MemberSyntax>(
+            TokenKind::EndOfFile, meta.eofToken, SyntaxKind::MetaHDLModule,
+            [this](SyntaxKind parentKind, bool& anyLocalModules) {
+                return parseMember(parentKind, anyLocalModules);
+            });
+
+        auto& module = factory.metaHDLModule(SyntaxList<AttributeInstanceSyntax>(), members);
+        SmallVector<MemberSyntax*, 2> unitMembers;
+        unitMembers.push_back(&module);
+        return factory.compilationUnit(SyntaxList<MemberSyntax>(alloc, unitMembers),
+                                       meta.eofToken);
+    }
+    SLANG_CATCH(const RecursionException&) {
+    }
+
+    return factory.compilationUnit(nullptr, meta.eofToken);
+}
+
 LibraryMapSyntax& Parser::parseLibraryMap() {
     SLANG_TRY {
         auto members = parseMemberList<MemberSyntax>(
@@ -4062,6 +4085,10 @@ void Parser::checkMemberAllowed(const SyntaxNode& member, SyntaxKind parentKind)
         case SyntaxKind::ModuleDeclaration:
             if (!isAllowedInModule(member.kind))
                 error(diag::NotAllowedInModule);
+            return;
+        case SyntaxKind::MetaHDLModule:
+            // The implicit MetaHDL module body accepts both dialect members and
+            // any standard SV member; validation is the job of later phases.
             return;
         case SyntaxKind::InterfaceDeclaration:
             if (!isAllowedInInterface(member.kind))
