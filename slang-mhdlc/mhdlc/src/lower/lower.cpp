@@ -253,9 +253,19 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   std::string out;
   appendModuleHeader(out, inferred);
 
-  // Tasks 28/29 add ff and fsm lowering (and FSM declarations); in Task 27 the
-  // body is still emitted verbatim member by member.
-  const std::vector<DeclEntry> extraDecls;
+  // Tasks 28/29 replace ff/fsm members; top-level FSM blocks additionally
+  // contribute state constants, indices and cs/ns registers to the
+  // declarations. Nested generate members are still printed verbatim (Task 30+
+  // / W4b own generate lowering), so only top-level members are collected here.
+  std::vector<DeclEntry> extraDecls;
+  for (const auto* member : unit.members) {
+    if (!member ||
+        (member->kind != slang::syntax::SyntaxKind::MetaHDLFSMStatement &&
+         member->kind != slang::syntax::SyntaxKind::MetaHDLFSMNCStatement))
+      continue;
+    collectFsmDeclarations(member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
+                           extraDecls);
+  }
   appendDeclarations(out, inferred, unit, opt, extraDecls);
 
   size_t fallbackOrder = 0;
@@ -269,6 +279,16 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
       appendFfBlock(out,
                     member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
                     inferred.ir, block ? block->order : memberOrder);
+      appendBlankLine(out);
+      continue;
+    }
+
+    if (member->kind == slang::syntax::SyntaxKind::MetaHDLFSMStatement ||
+        member->kind == slang::syntax::SyntaxKind::MetaHDLFSMNCStatement) {
+      const infer::BlockIR* block = inferred.ir.findBlock(*member);
+      appendFsmBlock(out,
+                     member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
+                     inferred.ir, block ? block->order : memberOrder);
       appendBlankLine(out);
       continue;
     }

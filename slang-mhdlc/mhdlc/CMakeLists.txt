@@ -22,7 +22,7 @@ add_library(mhdlc_core STATIC src/options.cpp src/analysis_dispatch.cpp
                                src/infer/width.cpp src/infer/type_oracle.cpp
                                src/infer/params.cpp src/infer/fsm_check.cpp
                                src/lower/lower.cpp src/lower/decl_emit.cpp
-                               src/lower/lower_ff.cpp)
+                               src/lower/lower_ff.cpp src/lower/lower_fsm.cpp)
 target_include_directories(mhdlc_core PUBLIC include)
 target_link_libraries(mhdlc_core PUBLIC slang::slang)
 
