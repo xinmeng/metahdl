@@ -439,6 +439,9 @@ std::vector<WidthConstraint> instanceWidthConstraints(
     const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
     const ParamEnv& moduleParams, std::vector<Diagnostic>& diagnostics) {
   std::vector<WidthConstraint> result;
+  // One warning per (module, port), not per connection: the same unknown port
+  // width typically appears on every instance and every net it touches.
+  std::set<std::pair<std::string, std::string>> reportedUnknownPorts;
   for (const auto& resolved : instances) {
     if (!resolved.interface || !resolved.instance)
       continue;
@@ -465,21 +468,26 @@ std::vector<WidthConstraint> instanceWidthConstraints(
         }
         if (!port)
           continue;
-        // A port whose declared type M1 cannot resolve (MDA whose dimensions
-        // are not all simple ranges, struct/named/enum/...) has no known
-        // width. Never constrain the connected net to the 1-bit fallback;
-        // report the missing constraint instead of silently narrowing it.
-        if (port->widthUnknown) {
-          diagnostics.push_back(Diagnostic::warning(
-              "mhdl::infer.unknown-port-width",
-              "module '" + resolved.interface->name + "' port '" +
-                  connection.portName +
-                  "': M1 cannot determine this port's width; its connections do "
-                  "not constrain net widths",
-              connection.location));
+        width = instancePortWidth(*port, instanceParams);
+        // A port whose width M1 cannot resolve (MDA/struct/named type, an
+        // unbound declared-range symbol such as a package localparam, or a
+        // parameter default that does not fold) has no known width. Never
+        // constrain the connected net to the 1-bit fallback and never copy
+        // undeclared text into the parent; report the missing constraint.
+        if (width.isUnknown()) {
+          const auto key =
+              std::make_pair(resolved.interface->name, connection.portName);
+          if (reportedUnknownPorts.insert(key).second) {
+            diagnostics.push_back(Diagnostic::warning(
+                "mhdl::infer.unknown-port-width",
+                "module '" + resolved.interface->name + "' port '" +
+                    connection.portName +
+                    "': M1 cannot determine this port's width; its connections do "
+                    "not constrain net widths",
+                connection.location));
+          }
           continue;
         }
-        width = instancePortWidth(*port, instanceParams);
       }
       else {
         continue;

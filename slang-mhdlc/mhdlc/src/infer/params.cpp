@@ -253,8 +253,20 @@ ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
                           const InstanceIR& instance, const ParamEnv& parent,
                           std::vector<Diagnostic>& diagnostics) {
   ParamEnv result;
-  if (interface.params.empty())
+  // Port width text is emitted in the parent module's context, where the
+  // parent's parameters are visible. Keep their symbolic bindings so wrapper
+  // parameterization still folds (`[SETA-1:0]` -> `SETA`) and is not mistaken
+  // for an undeclared name by instancePortWidth.
+  auto inheritParentParams = [&]() {
+    for (const auto& [name, value] : parent.values()) {
+      if (!result.find(name))
+        result.bind(name, value);
+    }
+  };
+  if (interface.params.empty()) {
+    inheritParentParams();
     return result;
+  }
 
   std::vector<bool> overridden(interface.params.size(), false);
   size_t positional = 0;
@@ -325,8 +337,29 @@ ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
     if (!changed)
       break;
   }
+  inheritParentParams();
   return result;
 }
+
+namespace {
+
+/// True when @a value contains a symbol that @a params does not bind.
+///
+/// A port width that still refers to an unbound name (e.g. a package
+/// localparam used by the child's declared range) cannot be spelled in the
+/// parent's generated context. Callers must treat it as unknown instead of
+/// copying the undeclared text into the connected net.
+bool containsUnboundSymbol(const WidthExpr& value, const ParamEnv& params) {
+  if (value.kind == WidthExpr::Kind::Symbol)
+    return params.find(value.name) == nullptr;
+  for (const auto& arg : value.args) {
+    if (containsUnboundSymbol(arg, params))
+      return true;
+  }
+  return false;
+}
+
+} // namespace
 
 WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params) {
   // A named/struct/enum/MDA type or a non-simple packed dimension has no width
@@ -341,7 +374,10 @@ WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params)
   WidthExpr width = evalRangeText(port.widthExpr, params);
   if (width.isUnknown())
     return width;
-  return params.substitute(width);
+  width = params.substitute(width);
+  if (containsUnboundSymbol(width, params))
+    return WidthExpr::unknown();
+  return width;
 }
 
 } // namespace mhdlc::infer

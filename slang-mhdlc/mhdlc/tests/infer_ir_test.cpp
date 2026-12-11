@@ -232,4 +232,102 @@ TEST_CASE("generate regions reject nested MetaHDL constructs",
     InferFixture fixture;
     CHECK(collectGenerateDiagnostics(module, fixture.db()).empty());
   }
+
+  {
+    // A bare conditional generate construct (no generate/endgenerate) is a
+    // module member of a different kind; it must be walked the same way.
+    MetaHDLParser parser(
+        "input clk;\n"
+        "input rst_n;\n"
+        "output q;\n"
+        "if (1) begin : g\n"
+        "  ff clk, rst_n;\n"
+        "    q, 1'b1, 1'b0;\n"
+        "  endff\n"
+        "end\n",
+        "bare_if_ff.mhdl");
+    auto& module = parser.module();
+    INFO(parser.diagnosticSummary());
+    REQUIRE_FALSE(parser.hasErrors());
+
+    InferFixture fixture;
+    const std::vector<Diagnostic> diagnostics =
+        collectGenerateDiagnostics(module, fixture.db());
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].code == "mhdl::infer.generate-unsupported");
+    CHECK(diagnostics[0].severity == Severity::Error);
+    CHECK(diagnostics[0].message.find("ff") != std::string::npos);
+  }
+
+  {
+    // Bare loop generate containing the `moda u;` instance spelling.
+    MetaHDLParser parser(
+        "input i;\n"
+        "output o;\n"
+        "for (genvar k = 0; k < 2; k++) begin : g\n"
+        "  moda u;\n"
+        "end\n",
+        "bare_for_inst.mhdl");
+    auto& module = parser.module();
+    INFO(parser.diagnosticSummary());
+    REQUIRE_FALSE(parser.hasErrors());
+
+    InferFixture fixture;
+    REQUIRE(fixture.db().find("moda") != nullptr);
+    const std::vector<Diagnostic> diagnostics =
+        collectGenerateDiagnostics(module, fixture.db());
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].code == "mhdl::infer.generate-unsupported");
+  }
+
+  {
+    // Bare case generate is walked too.
+    MetaHDLParser parser(
+        "input clk;\n"
+        "input rst_n;\n"
+        "output q;\n"
+        "case (1)\n"
+        "  1: begin : g\n"
+        "    ff clk, rst_n;\n"
+        "      q, 1'b1, 1'b0;\n"
+        "    endff\n"
+        "  end\n"
+        "endcase\n",
+        "bare_case_ff.mhdl");
+    auto& module = parser.module();
+    INFO(parser.diagnosticSummary());
+    REQUIRE_FALSE(parser.hasErrors());
+
+    InferFixture fixture;
+    const std::vector<Diagnostic> diagnostics =
+        collectGenerateDiagnostics(module, fixture.db());
+    REQUIRE(diagnostics.size() == 1);
+    CHECK(diagnostics[0].code == "mhdl::infer.generate-unsupported");
+  }
+
+  {
+    // Pure SystemVerilog bare generate constructs stay pass-through: the
+    // procedural if/for statements inside them are not module-level generate
+    // roots and are not diagnosed.
+    MetaHDLParser parser(
+        "input i;\n"
+        "output o;\n"
+        "if (1) begin : g\n"
+        "  assign o = i;\n"
+        "  always_comb begin\n"
+        "    if (i) o = 1'b1;\n"
+        "    else o = 1'b0;\n"
+        "  end\n"
+        "end\n"
+        "for (genvar k = 0; k < 2; k++) begin : h\n"
+        "  assign o = i;\n"
+        "end\n",
+        "bare_ok.mhdl");
+    auto& module = parser.module();
+    INFO(parser.diagnosticSummary());
+    REQUIRE_FALSE(parser.hasErrors());
+
+    InferFixture fixture;
+    CHECK(collectGenerateDiagnostics(module, fixture.db()).empty());
+  }
 }

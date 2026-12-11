@@ -279,13 +279,14 @@ ModuleIR buildModuleIR(const slang::syntax::MetaHDLModuleSyntax& unit,
 /// Collects fail-closed diagnostics for MetaHDL constructs nested inside a
 /// generate region (I2).
 ///
-/// M1 prints generate regions verbatim, so `ff`/`fsm`/`metahdl`/`rawcode`/
+/// M1 prints generate constructs verbatim, so `ff`/`fsm`/`metahdl`/`rawcode`/
 /// `nonport`/instance declarations inside them would reach the output as
 /// broken syntax. Every such node is reported as an error
 /// `mhdl::infer.generate-unsupported` at its own location; pure SystemVerilog
 /// members (assign/always/plain hierarchy instantiations) stay pass-through.
-/// The whole generate subtree is walked, so nested generate regions are
-/// covered too.
+/// Both `generate ... endgenerate` regions and bare conditional/loop generate
+/// constructs (if/case/for at module level) are walked, including nested
+/// subtrees.
 std::vector<Diagnostic> collectGenerateDiagnostics(
     const slang::syntax::MetaHDLModuleSyntax& unit, const mhdlc::ModuleDB& db);
 

@@ -191,7 +191,8 @@ TEST_CASE("inferWidth reports M2 diagnostics for casts and aggregates",
   }
 }
 
-TEST_CASE("module inference fills Phase A widths and ranges", "[infer][width][module]") {  MetaHDLParser parser(
+TEST_CASE("module inference fills Phase A widths and ranges", "[infer][width][module]") {
+  MetaHDLParser parser(
       "parameter W = 8;\n"
       "parameter P = N;\n"
       "input [7:0] i;\n"

@@ -267,11 +267,12 @@ void scanVerilogSyntax(const SyntaxNode& node) {
                     "Verilog-2001; name the block",
                     node.getFirstToken().location());
       }
-      // Variable initialization is SV-only at every scope (module, generate,
-      // procedural block). Initialized module-level declarations are printed
-      // verbatim by the SV path, so this is the fail-closed Verilog check.
+      // Initialized declarations are an M1 limitation, not a Verilog-2001
+      // restriction: Verilog-2001 allows reg declaration assignments, but M1's
+      // Verilog output does not implement them at any scope.
       if (hasDeclaratorInitializer(node.as<DataDeclarationSyntax>())) {
-        unsupported("a declaration initializer has no Verilog-2001 spelling",
+        unsupported("initialized declarations are not supported in M1's "
+                    "Verilog-2001 output (declaration initializer)",
                     node.getFirstToken().location());
       }
       break;
@@ -307,8 +308,8 @@ void validateVerilogDeclarations(const infer::InferredModule& inferred) {
       }
       if (decl->declarator->initializer) {
         unsupported("signal '" + signal.name +
-                        "' has a declaration initializer; Verilog-2001 has no variable "
-                        "initialization",
+                        "' has a declaration initializer; initialized declarations are "
+                        "not supported in M1's Verilog-2001 output",
                     decl->location);
       }
     }

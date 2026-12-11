@@ -128,6 +128,32 @@ test "$rc" -eq 1
 grep -q 'verilog-unsupported' "$TMP/pkgv.err"
 test ! -f "$TMP/outfix/pkg_ok.v"
 
+# A package-scoped child port width is not resolvable in the parent context:
+# the parent net must not inherit the undeclared symbol text, and the dropped
+# constraint is reported.
+cat > "$TMP/mb/pkg_child.mhdl" <<'PKGCEOF'
+package cp;
+  localparam CW = 8;
+endpackage
+import cp::*;
+input [CW-1:0] a;
+output [CW-1:0] y;
+PKGCEOF
+cat > "$TMP/mb/pkg_parent.mhdl" <<'PKGPEOP'
+pkg_child u ( .a(bus), .y(out) );
+assign bus = 8'd0;
+assign out = 8'd0;
+PKGPEOP
+"$BIN" -mb "$TMP/mb" -o "$TMP/outfix" -L pkg_parent.mhdl 2>"$TMP/pkgparent.err"
+grep -q 'unknown-port-width' "$TMP/pkgparent.err"
+test -f "$TMP/outfix/pkg_parent.sv"
+if grep -q 'CW' "$TMP/outfix/pkg_parent.sv"; then
+  echo "package localparam leaked into parent output" >&2
+  exit 1
+fi
+# The dropped constraint leaves the assignment as the only width evidence.
+grep -q 'logic \[7:0\] bus;' "$TMP/outfix/pkg_parent.sv"
+
 # MetaHDL constructs inside generate regions fail closed; pure SV generates
 # still pass through.
 cat > "$TMP/mb/gen_ff.mhdl" <<'GENFFEOF'
@@ -172,6 +198,49 @@ done
 "$BIN" -mb "$TMP/mb" -ib "$TMP/ip" -o "$TMP/outfix" -L gen_ok.mhdl 2>/dev/null
 test -f "$TMP/outfix/gen_ok.sv"
 grep -q 'assign o = i;' "$TMP/outfix/gen_ok.sv"
+
+# Bare conditional/loop generate constructs (no generate/endgenerate) are
+# walked too; pure SV bare generates still compile.
+cat > "$TMP/mb/gen_bare_ff.mhdl" <<'GENBAREFFEOF'
+input clk;
+input rst_n;
+output q;
+if (1) begin : g
+  ff clk, rst_n;
+    q, 1'b1, 1'b0;
+  endff
+end
+GENBAREFFEOF
+cat > "$TMP/mb/gen_bare_inst.mhdl" <<'GENBAREINSTEOF'
+input i;
+output o;
+for (genvar k = 0; k < 2; k++) begin : g
+  moda u;
+end
+GENBAREINSTEOF
+cat > "$TMP/mb/gen_bare_ok.mhdl" <<'GENBAREOKEOF'
+input i;
+output o;
+if (1) begin : g
+  assign o = i;
+  always_comb begin
+    if (i) o = 1'b1;
+    else o = 1'b0;
+  end
+end
+GENBAREOKEOF
+for bad in gen_bare_ff gen_bare_inst; do
+  set +e
+  "$BIN" -mb "$TMP/mb" -ib "$TMP/ip" -o "$TMP/outfix" "$bad.mhdl" 2>"$TMP/$bad.err"
+  rc=$?
+  set -e
+  test "$rc" -eq 1
+  grep -q 'generate-unsupported' "$TMP/$bad.err"
+  test ! -f "$TMP/outfix/$bad.sv"
+done
+"$BIN" -mb "$TMP/mb" -ib "$TMP/ip" -o "$TMP/outfix" -L gen_bare_ok.mhdl 2>/dev/null
+test -f "$TMP/outfix/gen_bare_ok.sv"
+grep -q 'assign o = i;' "$TMP/outfix/gen_bare_ok.sv"
 
 # Initialized declarations stay internal and are emitted verbatim; Verilog
 # rejects them.

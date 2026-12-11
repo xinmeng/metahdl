@@ -141,6 +141,27 @@ PackedWidthInfo packedDimensions(const SourceManager& sourceManager,
   return result;
 }
 
+/// Packed range text of a predefined integer keyword without packed
+/// dimensions. `logic`/`bit`/`reg` stay scalar (empty text); the sized
+/// keywords carry their real width so instance connections are not silently
+/// narrowed to 1 bit.
+std::string predefinedIntegerRange(parsing::TokenKind keyword) {
+  switch (keyword) {
+    case parsing::TokenKind::ByteKeyword:
+      return "7:0";
+    case parsing::TokenKind::ShortIntKeyword:
+      return "15:0";
+    case parsing::TokenKind::IntKeyword:
+    case parsing::TokenKind::IntegerKeyword:
+      return "31:0";
+    case parsing::TokenKind::LongIntKeyword:
+    case parsing::TokenKind::TimeKeyword:
+      return "63:0";
+    default:
+      return {};
+  }
+}
+
 /// Width of an IB port declaration.
 ///
 /// Every simple packed dimension is kept (multi-dimensional packed arrays are
@@ -148,8 +169,13 @@ PackedWidthInfo packedDimensions(const SourceManager& sourceManager,
 /// marks the width unknown instead of silently keeping only the first
 /// dimension.
 PackedWidthInfo packedWidth(const SourceManager& sourceManager, const DataTypeSyntax& type) {
-  if (IntegerTypeSyntax::isKind(type.kind))
-    return packedDimensions(sourceManager, type.as<IntegerTypeSyntax>().dimensions);
+  if (IntegerTypeSyntax::isKind(type.kind)) {
+    const auto& integer = type.as<IntegerTypeSyntax>();
+    PackedWidthInfo result = packedDimensions(sourceManager, integer.dimensions);
+    if (integer.dimensions.empty())
+      result.text = predefinedIntegerRange(integer.keyword.kind);
+    return result;
+  }
 
   switch (type.kind) {
     case SyntaxKind::ImplicitType:

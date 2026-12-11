@@ -170,3 +170,51 @@ TEST_CASE("keeps every simple packed dimension and flags unresolved types",
     CHECK(port.widthUnknown);
   }
 }
+
+TEST_CASE("predefined integer ports keep their keyword width",
+          "[ib-parser][width]") {
+  mhdlctest::TempTree tree({
+      {"ip/predef_ip.sv",
+       "module predef_ip (\n"
+       "  input  int      d,\n"
+       "  input  byte     b,\n"
+       "  input  shortint s,\n"
+       "  input  longint  l,\n"
+       "  input  time     t,\n"
+       "  input  integer  i,\n"
+       "  input  logic    lg,\n"
+       "  input  bit      bt,\n"
+       "  output logic    o\n"
+       ");\n"
+       "endmodule\n"
+       "module predef_nonansi (d, b, i, lg);\n"
+       "  input integer d;\n"
+       "  input byte    b;\n"
+       "  input int     i;\n"
+       "  input logic   lg;\n"
+       "endmodule\n"},
+  });
+  auto iface = mhdlc::parseIbInterface((tree.root() / "ip/predef_ip.sv").string(),
+                                       "predef_ip");
+  REQUIRE(iface.ports.size() == 9);
+  CHECK(iface.ports[0].widthExpr == "31:0");
+  CHECK(iface.ports[1].widthExpr == "7:0");
+  CHECK(iface.ports[2].widthExpr == "15:0");
+  CHECK(iface.ports[3].widthExpr == "63:0");
+  CHECK(iface.ports[4].widthExpr == "63:0");
+  CHECK(iface.ports[5].widthExpr == "31:0");
+  // 1-bit types without dimensions keep the empty (scalar) width text.
+  CHECK(iface.ports[6].widthExpr.empty());
+  CHECK(iface.ports[7].widthExpr.empty());
+  CHECK(iface.ports[8].widthExpr.empty());
+  for (const auto& port : iface.ports)
+    CHECK_FALSE(port.widthUnknown);
+
+  auto legacy = mhdlc::parseIbInterface((tree.root() / "ip/predef_ip.sv").string(),
+                                        "predef_nonansi");
+  REQUIRE(legacy.ports.size() == 4);
+  CHECK(legacy.ports[0].widthExpr == "31:0");
+  CHECK(legacy.ports[1].widthExpr == "7:0");
+  CHECK(legacy.ports[2].widthExpr == "31:0");
+  CHECK(legacy.ports[3].widthExpr.empty());
+}

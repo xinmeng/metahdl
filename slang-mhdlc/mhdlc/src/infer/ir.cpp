@@ -763,8 +763,22 @@ std::vector<Diagnostic> collectGenerateDiagnostics(const MetaHDLModuleSyntax& un
                                                    const ModuleDB& db) {
   std::vector<Diagnostic> result;
   for (const auto* member : unit.members) {
-    if (member && member->kind == SyntaxKind::GenerateRegion)
-      walkGenerateNode(*member, db, result);
+    if (!member)
+      continue;
+    // Both `generate ... endgenerate` and the bare conditional/loop generate
+    // forms are module members whose bodies mhdlc prints verbatim. Bare
+    // procedural if/for statements live inside always/initial blocks, which
+    // are not module members, so they are not roots here.
+    switch (member->kind) {
+      case SyntaxKind::GenerateRegion:
+      case SyntaxKind::IfGenerate:
+      case SyntaxKind::CaseGenerate:
+      case SyntaxKind::LoopGenerate:
+        walkGenerateNode(*member, db, result);
+        break;
+      default:
+        break;
+    }
   }
   return result;
 }
