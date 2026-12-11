@@ -221,8 +221,6 @@ private:
                                              bool allowElse);
     bool collectMetaHDLLoopBody(SmallVector<Token>& tokens, std::string_view keyword,
                                 std::string_view endKeyword, Token directive);
-    bool readMetaHDLParenthesized(SmallVector<Token>& inner, std::string_view directiveName,
-                                  Token directive);
     bool advanceMetaHDLLoop(size_t frameIndex);
     void setMetaHDLVariable(std::string_view name, double value, SourceLocation definitionLoc);
     void pushMetaHDLBlockFrame(SmallVector<Token>&& body, Token directive);
@@ -537,6 +535,11 @@ private:
     // State for the MetaHDL (.mhdl) preprocessor dialect; null until a .mhdl
     // buffer is encountered.
     std::shared_ptr<MetaHDLState> metaState;
+
+    // Cache of the most recent dialect query; avoids re-checking the buffer
+    // name for every token in large .sv files.
+    mutable BufferID metaBufferCache;
+    mutable bool metaBufferCacheResult = false;
 
     // list of expanded macro tokens to drain before continuing with active lexer
     SmallVector<Token> expandedTokens;

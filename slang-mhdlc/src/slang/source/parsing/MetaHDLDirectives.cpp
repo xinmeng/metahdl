@@ -734,12 +734,27 @@ bool Preprocessor::isMetaHDLBuffer() const {
     if (!buffer)
         return false;
 
-    auto& path = sourceManager.getFullPath(buffer);
-    if (!path.empty() && path.string().ends_with(".mhdl"))
-        return true;
+    if (metaBufferCache == buffer)
+        return metaBufferCacheResult;
 
-    std::string_view name = sourceManager.getFileName(SourceLocation(buffer, 0));
-    return name.ends_with(".mhdl");
+    bool result = false;
+    auto& path = sourceManager.getFullPath(buffer);
+    if (!path.empty())
+        result = path.string().ends_with(".mhdl");
+
+    if (!result) {
+        // In-memory buffers only carry a synthesized path; allow the dialect
+        // to be selected by the display name supplied via pushSource().
+        std::string_view rawName = sourceManager.getRawFileName(buffer);
+        if (rawName.empty() || rawName.front() == '<') {
+            std::string_view name = sourceManager.getFileName(SourceLocation(buffer, 0));
+            result = name.ends_with(".mhdl");
+        }
+    }
+
+    metaBufferCache = buffer;
+    metaBufferCacheResult = result;
+    return result;
 }
 
 bool Preprocessor::isMetaHDLAtLineStart(Token token) const {
@@ -1544,8 +1559,6 @@ bool Preprocessor::handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& triv
 }
 
 bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& trivia) {
-    auto& state = metaHDLState();
-
     SmallVector<Token> line;
     readMetaHDLLine(line);
 
