@@ -39,6 +39,11 @@ std::string lowerText(std::string_view text, std::string_view name,
   auto& module = parser.module();
   REQUIRE_FALSE(parser.hasErrors());
   auto inferred = infer::inferModule(module, std::string(name), fixture.db());
+  // Lowering assumes inference reported no errors; a fatal diagnostic would
+  // otherwise flow into the generated text silently. Only W3's expected
+  // unused-output lint warnings (unloaded top-level outputs) are tolerated.
+  INFO(test::diagnosticSummary(inferred.diagnostics));
+  REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
   return lower::lowerToSystemVerilog(module, inferred, options);
 }
 
@@ -63,12 +68,12 @@ TEST_CASE("ff-endff lowers like the manual example", "[lower][ff]") {
   const std::string expected = R"(
 module ffsample (
    a,
-   b,
-   clk_a,
-   clk_a_rst_n,
    a_ff,
+   b,
    b_ff,
-   c_ff
+   c_ff,
+   clk_a,
+   clk_a_rst_n
 );
 
    input logic a;

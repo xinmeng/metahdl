@@ -78,8 +78,25 @@ bool isSynthesizedMember(const slang::syntax::MemberSyntax& member,
   }
 }
 
+/// The module header carries one global alphabetical port list, matching the
+/// legacy mhdlc output (its ports live in a std::map). Direction grouping is
+/// applied only to the declaration section by orderedPorts().
+std::vector<const infer::InferredPort*> headerPorts(const infer::InferredModule& inferred) {
+  std::vector<const infer::InferredPort*> ports;
+  ports.reserve(inferred.ports.size());
+  for (const auto& port : inferred.ports) {
+    if (port.info.dir != mhdlc::PortDir::NonPort)
+      ports.push_back(&port);
+  }
+  std::sort(ports.begin(), ports.end(),
+            [](const infer::InferredPort* a, const infer::InferredPort* b) {
+              return a->name < b->name;
+            });
+  return ports;
+}
+
 void appendModuleHeader(std::string& out, const infer::InferredModule& inferred) {
-  auto ports = orderedPorts(inferred);
+  auto ports = headerPorts(inferred);
   out += "module " + inferred.iface.name;
   if (ports.empty()) {
     out += " ();\n\n";
@@ -114,8 +131,9 @@ std::vector<const infer::InferredPort*> orderedPorts(const infer::InferredModule
       continue;
     ports.push_back(&port);
   }
-  // inferred.ports is already sorted by name, so a stable sort only moves the
-  // direction groups around and keeps alphabetical order inside each group.
+  // Declaration section only: inferred.ports is already sorted by name, so a
+  // stable sort moves the direction groups around while keeping alphabetical
+  // order inside each group. The header list is global (see headerPorts).
   std::stable_sort(ports.begin(), ports.end(),
                    [](const infer::InferredPort* a, const infer::InferredPort* b) {
                      return portGroupRank(a->info.dir) < portGroupRank(b->info.dir);

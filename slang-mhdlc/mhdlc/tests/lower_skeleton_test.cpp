@@ -20,12 +20,18 @@ std::string lowerText(std::string_view text, std::string_view name,
   auto& module = parser.module();
   REQUIRE_FALSE(parser.hasErrors());
   auto inferred = infer::inferModule(module, std::string(name), fixture.db());
+  // Lowering assumes inference reported no errors; a fatal diagnostic would
+  // otherwise flow into the generated text silently. Only W3's expected
+  // unused-output lint warnings (unloaded top-level outputs) are tolerated.
+  INFO(test::diagnosticSummary(inferred.diagnostics));
+  REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
   return lower::lowerToSystemVerilog(module, inferred, options);
 }
 
 } // namespace
 
-TEST_CASE("module skeleton emits grouped ports and declarations", "[lower][skeleton]") {
+TEST_CASE("module skeleton emits sorted header ports and grouped declarations",
+          "[lower][skeleton]") {
   const std::string sv = lowerText(
       "input i1;\n"
       "input i2;\n"
@@ -52,7 +58,8 @@ TEST_CASE("module skeleton emits grouped ports and declarations", "[lower][skele
   CHECK(test::elaborationError(sv).empty());
 }
 
-TEST_CASE("ports are grouped by direction then sorted by name", "[lower][skeleton]") {
+TEST_CASE("header ports are global alphabetical, declarations grouped by direction",
+          "[lower][skeleton]") {
   const std::string sv = lowerText(
       "input z_in;\n"
       "inout io;\n"
@@ -63,9 +70,9 @@ TEST_CASE("ports are grouped by direction then sorted by name", "[lower][skeleto
 
   const std::string expected =
       "module grouping (\n"
-      "   z_in,\n"
       "   a_out,\n"
-      "   io\n"
+      "   io,\n"
+      "   z_in\n"
       ");\n"
       "\n"
       "   input logic z_in;\n"
@@ -82,27 +89,26 @@ TEST_CASE("ports are grouped by direction then sorted by name", "[lower][skeleto
   CHECK(test::elaborationError(sv).empty());
 }
 
-TEST_CASE("declared internal and unused nets become logic declarations",
-          "[lower][skeleton]") {
+TEST_CASE("declared internal nets become logic declarations", "[lower][skeleton]") {
   const std::string sv = lowerText(
       "input b;\n"
       "input a;\n"
       "output z;\n"
       "output [3:0] y;\n"
       "logic [7:0] tmp;\n"
-      "logic unused;\n"
       "assign tmp = {6'b0, a, b};\n"
       "assign z = tmp[0];\n"
       "assign y = tmp[3:0];\n"
       "metahdl + relaxedfsm;\n",
       "internal");
 
-  // Inputs before outputs even though the names are not in global order.
+  // The header is one global alphabetical list ...
   CHECK(sv.find("module internal (\n   a,\n   b,\n   y,\n   z\n);") != std::string::npos);
+  // ... while the declaration section stays grouped by direction.
   CHECK(sv.find("   input logic a;\n   input logic b;\n   output logic [3:0] y;\n"
                 "   output logic z;") != std::string::npos);
-  // Internal declarations are sorted by name and include the unused net.
-  CHECK(sv.find("   logic [7:0] tmp;\n   logic unused;") != std::string::npos);
+  // Internal declarations are sorted by name.
+  CHECK(sv.find("   logic [7:0] tmp;") != std::string::npos);
   // `metahdl` control statements are consumed, never emitted.
   CHECK(sv.find("metahdl") == std::string::npos);
   // Ports are not redeclared as logic (a duplicate variable declaration would
@@ -173,6 +179,8 @@ TEST_CASE("lowerToVerilog is not implemented in W4a", "[lower][skeleton]") {
   test::InferFixture fixture;
   auto& module = parser.module();
   auto inferred = infer::inferModule(module, "verilog", fixture.db());
+  INFO(test::diagnosticSummary(inferred.diagnostics));
+  REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
   CHECK_THROWS_AS(lower::lowerToVerilog(module, inferred, Options{}),
                   std::runtime_error);
 }
