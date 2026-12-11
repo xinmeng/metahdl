@@ -1,0 +1,257 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "mhdlc/module_db.hh"
+#include "slang/parsing/Token.h"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/text/SourceLocation.h"
+
+namespace mhdlc {
+class ModuleDB;
+} // namespace mhdlc
+
+namespace mhdlc::infer {
+
+struct WidthExpr;
+
+/// Result of resolving a name at a particular point in a module body.
+enum class NameClass {
+  /// Declared in an always/initial/final/function/task/for scope: never a
+  /// module-level signal.
+  Local,
+  /// A declared module-level signal (port, net or data declaration).
+  ModuleSignal,
+  /// A module parameter or localparam.
+  Param,
+  /// Not declared anywhere; may be an implicit mhdlc net or a function/type
+  /// name. Callers decide how to treat it.
+  Unknown,
+};
+
+/// Lexical scope used for name resolution and width lookup.
+///
+/// A module owns one Scope of kind Module holding all module-level names.
+/// Procedural blocks (always/initial/final, function/task bodies, for loops and
+/// nested begin/end blocks) own Procedure scopes whose locals shadow module
+/// names. The module scope address stays stable while a ModuleIR is moved
+/// because it is heap allocated.
+class Scope {
+public:
+  enum class Kind { Module, Procedure };
+
+  Scope() = default;
+  explicit Scope(const Scope* parent) : kind_(Kind::Procedure), parent_(parent) {}
+
+  Kind kind() const { return kind_; }
+  bool isModuleScope() const { return kind_ == Kind::Module; }
+  const Scope* parent() const { return parent_; }
+
+  /// Adds a procedure-local name (declaration or loop iteration variable).
+  void addLocal(std::string_view name,
+                const slang::syntax::DataTypeSyntax* type = nullptr);
+
+  /// Adds a module-level signal.
+  void addSignal(std::string_view name,
+                 const slang::syntax::DataTypeSyntax* type = nullptr);
+
+  /// Adds a module-level parameter.
+  void addParam(std::string_view name,
+                const slang::syntax::ExpressionSyntax* defaultValue = nullptr,
+                const slang::syntax::DataTypeSyntax* type = nullptr);
+
+  /// Adds a function or task name. Names of subroutines are never signals.
+  void addSubroutine(std::string_view name,
+                     const slang::syntax::DataTypeSyntax* returnType = nullptr);
+
+  bool hasLocal(std::string_view name) const;
+  bool hasSignal(std::string_view name) const;
+  bool hasParam(std::string_view name) const;
+  bool hasSubroutine(std::string_view name) const;
+
+  const slang::syntax::DataTypeSyntax* localType(std::string_view name) const;
+  const slang::syntax::DataTypeSyntax* signalType(std::string_view name) const;
+  const slang::syntax::ExpressionSyntax* paramDefault(std::string_view name) const;
+  const slang::syntax::DataTypeSyntax* paramType(std::string_view name) const;
+  const slang::syntax::DataTypeSyntax* subroutineReturnType(std::string_view name) const;
+
+  /// Resolves @a name starting from this scope and walking outwards.
+  NameClass resolve(std::string_view name) const;
+
+  /// Returns the outermost module scope, or nullptr for a detached scope.
+  const Scope* moduleScope() const;
+
+  /// Returns the local names declared directly in this scope (sorted).
+  std::vector<std::string> localNames() const;
+
+  /// Returns all module-level signal names (sorted).
+  std::vector<std::string> signalNames() const;
+
+  /// Width environment used by width inference. Defined in width.hh; stored
+  /// here as an abstract interface so ir.hh does not depend on width.hh.
+  struct WidthLookup;
+
+  void setWidthLookup(const WidthLookup* lookup) { widthLookup_ = lookup; }
+  const WidthLookup* widthLookup() const;
+
+private:
+  Kind kind_ = Kind::Module;
+  const Scope* parent_ = nullptr;
+  std::unordered_set<std::string> locals_;
+  std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> localTypes_;
+  std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> signals_;
+  std::unordered_map<std::string, const slang::syntax::ExpressionSyntax*> params_;
+  std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> paramTypes_;
+  std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> subroutines_;
+  const WidthLookup* widthLookup_ = nullptr;
+};
+
+/// Width environment attached to a module scope by the width engine.
+/// Implementations live in width.cpp / infer.cpp.
+struct Scope::WidthLookup {
+  virtual ~WidthLookup() = default;
+  /// Width in bits of module-level signal @a name, or nullptr when unknown.
+  virtual const WidthExpr* findSignalWidth(std::string_view name) const = 0;
+  /// Symbolic value of parameter @a name, or nullptr when not bound.
+  virtual const WidthExpr* findParamValue(std::string_view name) const = 0;
+};
+
+/// A module-level signal declaration.
+struct DeclIR {
+  enum class Kind { Port, Data, Net, NonPort };
+
+  Kind kind = Kind::Data;
+  std::string name;
+  bool isPort = false;
+  bool hasExplicitDirection = false;
+  mhdlc::PortDir direction = mhdlc::PortDir::Input;
+  bool isInterface = false;
+  std::string modport;
+  const slang::syntax::DataTypeSyntax* type = nullptr;
+  const slang::syntax::DeclaratorSyntax* declarator = nullptr;
+  const slang::syntax::MemberSyntax* member = nullptr;
+  slang::SourceLocation location;
+};
+
+/// A module parameter or localparam.
+struct ParamIR {
+  std::string name;
+  const slang::syntax::ExpressionSyntax* defaultValue = nullptr;
+  const slang::syntax::DataTypeSyntax* type = nullptr;
+  bool local = false;
+  slang::SourceLocation location;
+};
+
+/// A module-level block of code.
+struct BlockIR {
+  enum class Kind {
+    ContinuousAssign,
+    Always,
+    Initial,
+    Final,
+    FF,
+    FSM,
+    RawCode,
+    Control,
+  };
+
+  Kind kind = Kind::ContinuousAssign;
+  const slang::syntax::MemberSyntax* syntax = nullptr;
+  /// Scope for the body of a procedural block (Always/Initial/Final).
+  std::unique_ptr<Scope> scope;
+};
+
+/// A MetaHDL instance, either parsed as a dialect instance or as a
+/// single-declarator data declaration whose type names a known module.
+struct InstanceIR {
+  std::string moduleName;
+  std::string instanceName;
+  const slang::syntax::MetaHDLInstanceSyntax* syntax = nullptr;
+  const slang::syntax::DataDeclarationSyntax* declaration = nullptr;
+  const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
+  slang::SourceLocation location;
+};
+
+/// A generate region. M1 records the region and flattens its members into the
+/// module IR; genvar substitution is not performed yet (see spec 5.5).
+struct GenerateIR {
+  const slang::syntax::GenerateRegionSyntax* syntax = nullptr;
+};
+
+/// A function or task declaration.
+struct SubroutineIR {
+  enum class Kind { Function, Task };
+  Kind kind = Kind::Function;
+  std::string name;
+  const slang::syntax::DataTypeSyntax* returnType = nullptr;
+  std::unique_ptr<Scope> scope;
+};
+
+/// A `metahdl` control statement (`metahdl portchk;`,
+/// `metahdl + relaxedfsm;`, `metahdl width = 32;`, ...).
+struct ControlIR {
+  enum class Op { None, Plus, Minus, Assign };
+  Op op = Op::None;
+  std::string name;
+  const slang::syntax::ExpressionSyntax* value = nullptr;
+  std::optional<int64_t> number;
+  std::string text;
+  slang::SourceLocation location;
+};
+
+/// Per-module intermediate representation built from the MetaHDL CST.
+struct ModuleIR {
+  std::string name;
+  const slang::syntax::MetaHDLModuleSyntax* syntax = nullptr;
+  std::vector<DeclIR> decls;
+  std::vector<ParamIR> params;
+  std::vector<BlockIR> blocks;
+  std::vector<InstanceIR> instances;
+  std::vector<GenerateIR> generates;
+  std::vector<SubroutineIR> subroutines;
+  std::vector<ControlIR> controls;
+
+  /// Lexical scope holding all module-level names.
+  std::unique_ptr<Scope> moduleScope;
+
+  /// Resolves @a name starting at @a at and walking outwards. A module-level
+  /// lookup is performed when the scope chain reaches the module scope.
+  NameClass resolveName(std::string_view name, const Scope& at) const;
+
+  const DeclIR* findDecl(std::string_view name) const;
+  const ParamIR* findParam(std::string_view name) const;
+  const BlockIR* findBlock(const slang::syntax::MemberSyntax& member) const;
+
+  /// Returns the control with the given name, using the last assignment in
+  /// source order. Returns nullptr when the control was never mentioned.
+  const ControlIR* findControl(std::string_view name) const;
+};
+
+/// Maps an input/output/inout/ref token to a PortDir. Unknown tokens map to
+/// Input (matching M0's ib_parser behavior).
+PortDir portDirOf(const slang::parsing::Token& token);
+
+/// Builds the module IR for an implicit MetaHDL module body.
+/// ModuleDB is consulted (through a const_cast; the lookup is a lazily filled
+/// cache) to recognise `moda u;` declarations as instances, per the W3 ruling.
+ModuleIR buildModuleIR(const slang::syntax::MetaHDLModuleSyntax& unit,
+                       std::string_view moduleName, const mhdlc::ModuleDB& db);
+
+/// Creates a procedure scope for a statement that introduces one
+/// (begin/end block, for loop body), collecting its direct local declarations.
+/// Returns nullptr when @a stmt does not introduce a new scope.
+std::unique_ptr<Scope> createStatementScope(const slang::syntax::StatementSyntax& stmt,
+                                            const Scope& parent);
+
+/// Creates the procedure scope for a function/task body.
+std::unique_ptr<Scope> createSubroutineScope(
+    const slang::syntax::FunctionDeclarationSyntax& subroutine, const Scope& parent);
+
+} // namespace mhdlc::infer

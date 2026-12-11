@@ -1,0 +1,611 @@
+#include "mhdlc/infer/ir.hh"
+
+#include <algorithm>
+#include <utility>
+
+#include "mhdlc/module_db.hh"
+
+namespace mhdlc::infer {
+namespace {
+
+using namespace slang;
+using namespace slang::syntax;
+
+/// ModuleDB::find lazily fills a cache, so a const reference is still logically
+/// mutable from the inference engine's point of view.
+const ModuleInterface* lookupModule(const ModuleDB& db, std::string_view name) {
+  return const_cast<ModuleDB&>(db).find(name);
+}
+
+const DataTypeSyntax* headerDataType(const PortHeaderSyntax& header) {
+  switch (header.kind) {
+    case SyntaxKind::NetPortHeader:
+      return header.as<NetPortHeaderSyntax>().dataType;
+    case SyntaxKind::VariablePortHeader:
+      return header.as<VariablePortHeaderSyntax>().dataType;
+    default:
+      return nullptr;
+  }
+}
+
+PortDir headerDirection(const PortHeaderSyntax& header, bool& hasDirection) {
+  hasDirection = false;
+  switch (header.kind) {
+    case SyntaxKind::NetPortHeader: {
+      auto& net = header.as<NetPortHeaderSyntax>();
+      hasDirection = static_cast<bool>(net.direction);
+      return hasDirection ? portDirOf(net.direction) : PortDir::Input;
+    }
+    case SyntaxKind::VariablePortHeader: {
+      auto& var = header.as<VariablePortHeaderSyntax>();
+      hasDirection = static_cast<bool>(var.direction);
+      return hasDirection ? portDirOf(var.direction) : PortDir::Input;
+    }
+    case SyntaxKind::InterfacePortHeader:
+      hasDirection = true;
+      return PortDir::Interface;
+    default:
+      return PortDir::Input;
+  }
+}
+
+bool isInstanceDeclaration(const DataDeclarationSyntax& decl, const ModuleDB& db) {
+  if (!decl.modifiers.empty() || decl.declarators.size() != 1)
+    return false;
+  if (decl.type->kind != SyntaxKind::NamedType)
+    return false;
+  auto& named = decl.type->as<NamedTypeSyntax>();
+  if (named.name->kind != SyntaxKind::IdentifierName)
+    return false;
+  if (decl.declarators[0]->initializer)
+    return false;
+  auto name = named.name->as<IdentifierNameSyntax>().identifier.valueText();
+  return lookupModule(db, name) != nullptr;
+}
+
+void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
+                    const DataTypeSyntax* type,
+                    const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
+                    bool isPort, bool hasDirection, PortDir direction) {
+  for (auto* declarator : declarators) {
+    if (!declarator || declarator->name.isMissing())
+      continue;
+    DeclIR decl;
+    decl.kind = kind;
+    decl.name = std::string(declarator->name.valueText());
+    decl.isPort = isPort;
+    decl.hasExplicitDirection = hasDirection;
+    decl.direction = direction;
+    decl.type = type;
+    decl.declarator = declarator;
+    decl.member = &member;
+    decl.location = declarator->name.location();
+    const std::string name = decl.name;
+    ir.decls.push_back(std::move(decl));
+    ir.moduleScope->addSignal(name, type);
+  }
+}
+
+void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl) {
+  bool hasDirection = false;
+  const PortDir direction = headerDirection(*decl.header, hasDirection);
+  const bool isInterface = decl.header->kind == SyntaxKind::InterfacePortHeader;
+  if (isInterface) {
+    auto& header = decl.header->as<InterfacePortHeaderSyntax>();
+    std::string modport;
+    if (header.modport)
+      modport = std::string(header.modport->member.valueText());
+    for (auto* declarator : decl.declarators) {
+      if (!declarator || declarator->name.isMissing())
+        continue;
+      DeclIR info;
+      info.kind = DeclIR::Kind::Port;
+      info.name = std::string(declarator->name.valueText());
+      info.isPort = true;
+      info.hasExplicitDirection = true;
+      info.isInterface = true;
+      info.direction = PortDir::Interface;
+      info.modport = modport;
+      info.declarator = declarator;
+      info.member = &decl;
+      info.location = declarator->name.location();
+      ir.decls.push_back(std::move(info));
+      ir.moduleScope->addSignal(std::string(declarator->name.valueText()), nullptr);
+    }
+    return;
+  }
+
+  const DataTypeSyntax* type = headerDataType(*decl.header);
+  addDeclarators(ir, DeclIR::Kind::Port, decl, type, decl.declarators, /* isPort */ true,
+                 hasDirection || direction != PortDir::Input, direction);
+}
+
+void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt) {
+  const ParameterDeclarationBaseSyntax& parameter = *stmt.parameter;
+  const bool local = parameter.keyword.kind == parsing::TokenKind::LocalParamKeyword;
+  if (parameter.kind == SyntaxKind::ParameterDeclaration) {
+    auto& decl = parameter.as<ParameterDeclarationSyntax>();
+    for (auto* declarator : decl.declarators) {
+      if (!declarator || declarator->name.isMissing())
+        continue;
+      ParamIR info;
+      info.name = std::string(declarator->name.valueText());
+      info.type = decl.type;
+      info.local = local;
+      info.location = declarator->name.location();
+      if (declarator->initializer)
+        info.defaultValue = declarator->initializer->expr;
+      ir.moduleScope->addParam(info.name, info.defaultValue, info.type);
+      ir.params.push_back(std::move(info));
+    }
+  }
+  else if (parameter.kind == SyntaxKind::TypeParameterDeclaration) {
+    // Type parameters have no width value; record the name so it is never
+    // mistaken for an implicit net.
+    auto& decl = parameter.as<TypeParameterDeclarationSyntax>();
+    for (auto* assignment : decl.declarators) {
+      if (!assignment || assignment->name.isMissing())
+        continue;
+      ParamIR info;
+      info.name = std::string(assignment->name.valueText());
+      info.local = local;
+      info.location = assignment->name.location();
+      ir.moduleScope->addParam(info.name, nullptr, nullptr);
+      ir.params.push_back(std::move(info));
+    }
+  }
+}
+
+void addSubroutine(ModuleIR& ir, const FunctionDeclarationSyntax& fn) {
+  SubroutineIR info;
+  info.kind = fn.kind == SyntaxKind::TaskDeclaration ? SubroutineIR::Kind::Task
+                                                     : SubroutineIR::Kind::Function;
+  info.name = std::string(fn.prototype->name->getFirstToken().valueText());
+  info.returnType = fn.prototype->returnType;
+  info.scope = createSubroutineScope(fn, *ir.moduleScope);
+  ir.moduleScope->addSubroutine(info.name, info.returnType);
+  ir.subroutines.push_back(std::move(info));
+}
+
+void addControl(ModuleIR& ir, const MetaHDLControlStatementSyntax& stmt) {
+  ControlIR control;
+  control.name = std::string(stmt.name.valueText());
+  control.location = stmt.name.location();
+  if (stmt.op) {
+    control.op = stmt.op.kind == parsing::TokenKind::Plus ? ControlIR::Op::Plus : ControlIR::Op::Minus;
+  }
+  else if (stmt.equals) {
+    control.op = ControlIR::Op::Assign;
+    control.value = stmt.value;
+  }
+  if (stmt.value) {
+    if (stmt.value->kind == SyntaxKind::IntegerLiteralExpression) {
+      const std::string text(stmt.value->as<LiteralExpressionSyntax>().literal.rawText());
+      std::string digits;
+      for (char c : text) {
+        if (c != '_')
+          digits.push_back(c);
+      }
+      try {
+        control.number = std::stoll(digits);
+      }
+      catch (...) {
+        control.number.reset();
+      }
+      control.text = digits;
+    }
+    else if (stmt.value->kind == SyntaxKind::IdentifierName) {
+      control.text = std::string(
+          stmt.value->as<IdentifierNameSyntax>().identifier.valueText());
+    }
+  }
+  ir.controls.push_back(std::move(control));
+}
+
+template<typename TList>
+void collectDirectLocals(const TList& items, Scope& scope) {
+  for (auto* item : items) {
+    if (!item)
+      continue;
+    switch (item->kind) {
+      case SyntaxKind::DataDeclaration: {
+        auto& decl = item->template as<DataDeclarationSyntax>();
+        for (auto* declarator : decl.declarators) {
+          if (declarator && !declarator->name.isMissing())
+            scope.addLocal(std::string(declarator->name.valueText()), decl.type);
+        }
+        break;
+      }
+      case SyntaxKind::NetDeclaration: {
+        auto& decl = item->template as<NetDeclarationSyntax>();
+        for (auto* declarator : decl.declarators) {
+          if (declarator && !declarator->name.isMissing())
+            scope.addLocal(std::string(declarator->name.valueText()), decl.type);
+        }
+        break;
+      }
+      case SyntaxKind::ForVariableDeclaration: {
+        auto& decl = item->template as<ForVariableDeclarationSyntax>();
+        if (decl.declarator && !decl.declarator->name.isMissing())
+          scope.addLocal(std::string(decl.declarator->name.valueText()), decl.type);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+std::unique_ptr<Scope> makeEmptyScope(const Scope& parent) {
+  return std::make_unique<Scope>(&parent);
+}
+
+} // namespace
+
+PortDir portDirOf(const slang::parsing::Token& token) {
+  switch (token.kind) {
+    case parsing::TokenKind::InputKeyword:
+      return PortDir::Input;
+    case parsing::TokenKind::OutputKeyword:
+      return PortDir::Output;
+    case parsing::TokenKind::InOutKeyword:
+    case parsing::TokenKind::RefKeyword:
+      return PortDir::Inout;
+    default:
+      return PortDir::Input;
+  }
+}
+
+void Scope::addLocal(std::string_view name, const DataTypeSyntax* type) {
+  locals_.insert(std::string(name));
+  if (type)
+    localTypes_.insert_or_assign(std::string(name), type);
+}
+
+void Scope::addSignal(std::string_view name, const DataTypeSyntax* type) {
+  const std::string key(name);
+  signals_.emplace(key, type);
+  if (type && signals_[key] == nullptr)
+    signals_[key] = type;
+}
+
+void Scope::addParam(std::string_view name, const ExpressionSyntax* defaultValue,
+                     const DataTypeSyntax* type) {
+  const std::string key(name);
+  params_.emplace(key, defaultValue);
+  if (defaultValue && params_[key] == nullptr)
+    params_[key] = defaultValue;
+  if (type)
+    paramTypes_.insert_or_assign(key, type);
+}
+
+void Scope::addSubroutine(std::string_view name, const DataTypeSyntax* returnType) {
+  subroutines_.emplace(std::string(name), returnType);
+}
+
+bool Scope::hasLocal(std::string_view name) const { return locals_.contains(std::string(name)); }
+bool Scope::hasSignal(std::string_view name) const {
+  return signals_.contains(std::string(name));
+}
+bool Scope::hasParam(std::string_view name) const { return params_.contains(std::string(name)); }
+bool Scope::hasSubroutine(std::string_view name) const {
+  return subroutines_.contains(std::string(name));
+}
+
+const DataTypeSyntax* Scope::localType(std::string_view name) const {
+  auto it = localTypes_.find(std::string(name));
+  return it == localTypes_.end() ? nullptr : it->second;
+}
+
+const DataTypeSyntax* Scope::signalType(std::string_view name) const {
+  auto it = signals_.find(std::string(name));
+  return it == signals_.end() ? nullptr : it->second;
+}
+
+const ExpressionSyntax* Scope::paramDefault(std::string_view name) const {
+  auto it = params_.find(std::string(name));
+  return it == params_.end() ? nullptr : it->second;
+}
+
+const DataTypeSyntax* Scope::paramType(std::string_view name) const {
+  auto it = paramTypes_.find(std::string(name));
+  return it == paramTypes_.end() ? nullptr : it->second;
+}
+
+const DataTypeSyntax* Scope::subroutineReturnType(std::string_view name) const {
+  auto it = subroutines_.find(std::string(name));
+  return it == subroutines_.end() ? nullptr : it->second;
+}
+
+NameClass Scope::resolve(std::string_view name) const {
+  const std::string key(name);
+  for (const Scope* scope = this; scope; scope = scope->parent_) {
+    if (scope->kind_ == Kind::Procedure && scope->locals_.contains(key))
+      return NameClass::Local;
+    if (scope->kind_ == Kind::Module) {
+      if (scope->signals_.contains(key))
+        return NameClass::ModuleSignal;
+      if (scope->params_.contains(key))
+        return NameClass::Param;
+    }
+  }
+  return NameClass::Unknown;
+}
+
+const Scope* Scope::moduleScope() const {
+  const Scope* scope = this;
+  while (scope->parent_)
+    scope = scope->parent_;
+  return scope->kind_ == Kind::Module ? scope : nullptr;
+}
+
+const Scope::WidthLookup* Scope::widthLookup() const {
+  const Scope* scope = this;
+  while (scope) {
+    if (scope->widthLookup_)
+      return scope->widthLookup_;
+    scope = scope->parent_;
+  }
+  return nullptr;
+}
+
+std::vector<std::string> Scope::localNames() const {
+  std::vector<std::string> result(locals_.begin(), locals_.end());
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
+std::vector<std::string> Scope::signalNames() const {
+  std::vector<std::string> result;
+  result.reserve(signals_.size());
+  for (const auto& [name, type] : signals_) {
+    (void)type;
+    result.push_back(name);
+  }
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
+NameClass ModuleIR::resolveName(std::string_view name, const Scope& at) const {
+  return at.resolve(name);
+}
+
+const DeclIR* ModuleIR::findDecl(std::string_view name) const {
+  for (const auto& decl : decls) {
+    if (decl.name == name)
+      return &decl;
+  }
+  return nullptr;
+}
+
+const ParamIR* ModuleIR::findParam(std::string_view name) const {
+  for (const auto& param : params) {
+    if (param.name == name)
+      return &param;
+  }
+  return nullptr;
+}
+
+const BlockIR* ModuleIR::findBlock(const MemberSyntax& member) const {
+  for (const auto& block : blocks) {
+    if (block.syntax == &member)
+      return &block;
+  }
+  return nullptr;
+}
+
+const ControlIR* ModuleIR::findControl(std::string_view name) const {
+  const ControlIR* result = nullptr;
+  for (const auto& control : controls) {
+    if (control.name == name)
+      result = &control;
+  }
+  return result;
+}
+
+ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleName,
+                       const ModuleDB& db) {
+  ModuleIR ir;
+  ir.name = std::string(moduleName);
+  ir.syntax = &unit;
+  ir.moduleScope = std::make_unique<Scope>();
+
+  // First pass: declarations, parameters and named blocks. Procedure scopes
+  // are built after the module scope knows every module-level name.
+  struct PendingProcedure {
+    const MemberSyntax* member;
+    const StatementSyntax* body;
+    BlockIR::Kind kind;
+  };
+  std::vector<PendingProcedure> pendingProcedures;
+
+  auto processMember = [&](auto&& self, const MemberSyntax& member) -> void {
+    switch (member.kind) {
+      case SyntaxKind::PortDeclaration:
+        addPortDeclaration(ir, member.as<PortDeclarationSyntax>());
+        return;
+      case SyntaxKind::DataDeclaration: {
+        auto& decl = member.as<DataDeclarationSyntax>();
+        if (isInstanceDeclaration(decl, db)) {
+          InstanceIR instance;
+          instance.moduleName = std::string(
+              decl.type->as<NamedTypeSyntax>().name->as<IdentifierNameSyntax>()
+                  .identifier.valueText());
+          instance.instanceName = std::string(decl.declarators[0]->name.valueText());
+          instance.declaration = &decl;
+          instance.location = decl.declarators[0]->name.location();
+          ir.instances.push_back(std::move(instance));
+          return;
+        }
+        addDeclarators(ir, DeclIR::Kind::Data, member, decl.type, decl.declarators,
+                       /* isPort */ false, /* hasDirection */ false, PortDir::NonPort);
+        return;
+      }
+      case SyntaxKind::NetDeclaration: {
+        auto& decl = member.as<NetDeclarationSyntax>();
+        addDeclarators(ir, DeclIR::Kind::Net, member, decl.type, decl.declarators,
+                       /* isPort */ false, /* hasDirection */ false, PortDir::NonPort);
+        return;
+      }
+      case SyntaxKind::MetaHDLNonPortDeclaration: {
+        auto& decl = member.as<MetaHDLNonPortDeclarationSyntax>();
+        if (decl.name.isMissing())
+          return;
+        DeclIR info;
+        info.kind = DeclIR::Kind::NonPort;
+        info.name = std::string(decl.name.valueText());
+        info.hasExplicitDirection = true;
+        info.direction = PortDir::NonPort;
+        info.member = &member;
+        info.location = decl.name.location();
+        ir.decls.push_back(std::move(info));
+        ir.moduleScope->addSignal(std::string(decl.name.valueText()), nullptr);
+        return;
+      }
+      case SyntaxKind::MetaHDLInstance: {
+        auto& inst = member.as<MetaHDLInstanceSyntax>();
+        InstanceIR info;
+        info.moduleName = std::string(inst.moduleName.valueText());
+        if (inst.instanceName)
+          info.instanceName = std::string(inst.instanceName.valueText());
+        info.syntax = &inst;
+        info.parameters = inst.parameters;
+        info.location = inst.moduleName.location();
+        ir.instances.push_back(std::move(info));
+        return;
+      }
+      case SyntaxKind::ParameterDeclarationStatement:
+        addParameters(ir, member.as<ParameterDeclarationStatementSyntax>());
+        return;
+      case SyntaxKind::ContinuousAssign: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::ContinuousAssign;
+        block.syntax = &member;
+        ir.blocks.push_back(std::move(block));
+        return;
+      }
+      case SyntaxKind::AlwaysBlock:
+      case SyntaxKind::AlwaysCombBlock:
+      case SyntaxKind::AlwaysFFBlock:
+      case SyntaxKind::AlwaysLatchBlock: {
+        auto& procedural = member.as<ProceduralBlockSyntax>();
+        pendingProcedures.push_back(
+            {&member, procedural.statement, BlockIR::Kind::Always});
+        return;
+      }
+      case SyntaxKind::InitialBlock: {
+        auto& procedural = member.as<ProceduralBlockSyntax>();
+        pendingProcedures.push_back(
+            {&member, procedural.statement, BlockIR::Kind::Initial});
+        return;
+      }
+      case SyntaxKind::FinalBlock: {
+        auto& procedural = member.as<ProceduralBlockSyntax>();
+        pendingProcedures.push_back({&member, procedural.statement, BlockIR::Kind::Final});
+        return;
+      }
+      case SyntaxKind::MetaHDLFFStatement: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::FF;
+        block.syntax = &member;
+        ir.blocks.push_back(std::move(block));
+        return;
+      }
+      case SyntaxKind::MetaHDLFSMStatement:
+      case SyntaxKind::MetaHDLFSMNCStatement: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::FSM;
+        block.syntax = &member;
+        ir.blocks.push_back(std::move(block));
+        return;
+      }
+      case SyntaxKind::MetaHDLControlStatement:
+        addControl(ir, member.as<MetaHDLControlStatementSyntax>());
+        return;
+      case SyntaxKind::MetaHDLMessageStatement:
+      case SyntaxKind::MetaHDLExitStatement:
+      case SyntaxKind::MetaHDLParseStatement:
+      case SyntaxKind::MetaHDLRawCode: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::RawCode;
+        block.syntax = &member;
+        ir.blocks.push_back(std::move(block));
+        return;
+      }
+      case SyntaxKind::GenerateRegion: {
+        auto& region = member.as<GenerateRegionSyntax>();
+        GenerateIR generate;
+        generate.syntax = &region;
+        ir.generates.push_back(generate);
+        for (auto* nested : region.members)
+          self(self, *nested);
+        return;
+      }
+      case SyntaxKind::FunctionDeclaration:
+      case SyntaxKind::TaskDeclaration:
+        addSubroutine(ir, member.as<FunctionDeclarationSyntax>());
+        return;
+      default:
+        return;
+    }
+  };
+
+  for (auto* member : unit.members) {
+    if (member)
+      processMember(processMember, *member);
+  }
+
+  // Second pass: procedure scopes, now that module names are known.
+  for (const auto& pending : pendingProcedures) {
+    BlockIR block;
+    block.kind = pending.kind;
+    block.syntax = pending.member;
+    block.scope = createStatementScope(*pending.body, *ir.moduleScope);
+    if (!block.scope)
+      block.scope = std::make_unique<Scope>(ir.moduleScope.get());
+    ir.blocks.push_back(std::move(block));
+  }
+
+  return ir;
+}
+
+std::unique_ptr<Scope> createStatementScope(const StatementSyntax& stmt,
+                                            const Scope& parent) {
+  switch (stmt.kind) {
+    case SyntaxKind::SequentialBlockStatement:
+    case SyntaxKind::ParallelBlockStatement: {
+      auto& block = stmt.as<BlockStatementSyntax>();
+      auto scope = std::make_unique<Scope>(&parent);
+      collectDirectLocals(block.items, *scope);
+      return scope;
+    }
+    case SyntaxKind::ForLoopStatement: {
+      auto& loop = stmt.as<ForLoopStatementSyntax>();
+      auto scope = std::make_unique<Scope>(&parent);
+      collectDirectLocals(loop.initializers, *scope);
+      return scope;
+    }
+    default:
+      return nullptr;
+  }
+}
+
+std::unique_ptr<Scope> createSubroutineScope(const FunctionDeclarationSyntax& subroutine,
+                                             const Scope& parent) {
+  auto scope = std::make_unique<Scope>(&parent);
+  collectDirectLocals(subroutine.items, *scope);
+  // Function/task arguments are locals of the subroutine body too.
+  if (subroutine.prototype->portList) {
+    for (auto* port : subroutine.prototype->portList->ports) {
+      if (port && port->kind == SyntaxKind::FunctionPort) {
+        auto& functionPort = port->as<FunctionPortSyntax>();
+        if (!functionPort.declarator->name.isMissing())
+          scope->addLocal(std::string(functionPort.declarator->name.valueText()),
+                          functionPort.dataType);
+      }
+    }
+  }
+  return scope;
+}
+
+} // namespace mhdlc::infer

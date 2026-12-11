@@ -1,5 +1,6 @@
 add_executable(mhdlc_tests options_test.cpp input_resolver_test.cpp ib_parser_test.cpp
-                             module_db_test.cpp mhdl_pp_test.cpp mhdl_parser_test.cpp)
+                             module_db_test.cpp mhdl_pp_test.cpp mhdl_parser_test.cpp
+                             infer_ir_test.cpp)
 target_link_libraries(mhdlc_tests PRIVATE mhdlc_core Catch2::Catch2WithMain)
 target_compile_definitions(mhdlc_tests PRIVATE MHDLC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME options COMMAND mhdlc_tests "[options]")
@@ -8,6 +9,7 @@ add_test(NAME ib-parser COMMAND mhdlc_tests "[ib-parser]")
 add_test(NAME module-db COMMAND mhdlc_tests "[module-db]")
 add_test(NAME mhdl-pp COMMAND mhdlc_tests "[mhdl-pp]")
 add_test(NAME mhdl-parser COMMAND mhdlc_tests "[mhdl-parser]")
+add_test(NAME infer-ir COMMAND mhdlc_tests "[infer][ir]")
 
 add_test(
   NAME analysis-dispatch
