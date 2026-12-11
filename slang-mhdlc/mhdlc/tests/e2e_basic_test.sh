@@ -3,7 +3,7 @@ set -euo pipefail
 BIN="$1"; TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$TMP/mb/sub" "$TMP/ip" "$TMP/mb2" "$TMP/out" "$TMP/outv" \
-         "$TMP/outc" "$TMP/outf" "$TMP/outr" "$TMP/outl"
+         "$TMP/outc" "$TMP/outf" "$TMP/outm" "$TMP/outr" "$TMP/outl"
 
 cat > "$TMP/mb/sub/top.mhdl" <<'EOF'
 input clk;
@@ -45,6 +45,25 @@ metahdl outfile = renamed_file;
 input i;
 output o;
 assign o = i;
+EOF
+
+cat > "$TMP/mb/msg.mhdl" <<'EOF'
+metahdl message "hello world";
+input i;
+output o;
+assign o = i;
+EOF
+
+cat > "$TMP/mb/stop.mhdl" <<'EOF'
+metahdl message "before exit";
+metahdl exit;
+input i;
+output o;
+assign o = i;
+EOF
+
+cat > "$TMP/mb/parse_bad.mhdl" <<'EOF'
+metahdl parse "mkhdl -o out";
 EOF
 
 cat > "$TMP/mb2/cyc_a.mhdl" <<'EOF'
@@ -119,7 +138,27 @@ test -f "$TMP/outf/sub/child.sv"
 test -f "$TMP/outr/sub/renamed_file.sv"
 grep -q '^module renamed_mod' "$TMP/outr/sub/renamed_file.sv"
 
-# 8. Cyclic and missing dependencies produce diagnostics instead of hanging.
+# 8. metahdl message prints to stderr; metahdl exit stops immediately with 1.
+set +e
+"$BIN" -mb "$TMP/mb" -o "$TMP/outm" msg.mhdl stop.mhdl 2>"$TMP/msg.err"
+rc=$?
+set -e
+test "$rc" -eq 1
+grep -q '\[M-MSG: "hello world"\]' "$TMP/msg.err"
+grep -q '\[M-MSG: "before exit"\]' "$TMP/msg.err"
+grep -q '\[M-Exit\]' "$TMP/msg.err"
+test -f "$TMP/outm/msg.sv"
+test ! -f "$TMP/outm/stop.sv"
+
+# 9. metahdl parse still reports not supported and fails.
+set +e
+"$BIN" -mb "$TMP/mb" -o "$TMP/outm" parse_bad.mhdl 2>"$TMP/parse.err"
+rc=$?
+set -e
+test "$rc" -eq 1
+grep -q 'not supported' "$TMP/parse.err"
+
+# 10. Cyclic and missing dependencies produce diagnostics instead of hanging.
 set +e
 perl -e 'alarm 20; exec @ARGV' -- "$BIN" -mb "$TMP/mb2" -o "$TMP/out" cyc_a.mhdl 2>"$TMP/cycle.err"
 rc=$?
@@ -136,7 +175,7 @@ test "$rc" -eq 1
 grep -q "cannot find" "$TMP/missing.err"
 test ! -f "$TMP/out/missing.sv"
 
-# 9. Usage errors stay exit code 2.
+# 11. Usage errors stay exit code 2.
 set +e
 "$BIN" sub/top.mhdl >/dev/null 2>&1
 rc=$?

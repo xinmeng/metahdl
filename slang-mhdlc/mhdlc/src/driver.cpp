@@ -1,7 +1,6 @@
 #include "mhdlc/driver.hh"
 
 #include <algorithm>
-#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -16,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "mhdlc/driver/metahdl_vars.hh"
 #include "mhdlc/frontend/frontend.hh"
 #include "mhdlc/ib_parser.hh"
 #include "mhdlc/infer/infer.hh"
@@ -93,67 +93,12 @@ void printLocationPrefix(const slang::SourceManager& sourceManager,
     std::fputs("slang-mhdlc: ", stderr);
 }
 
-/// The MVARs the compiler pipeline needs (Task 33); Task 34 extends this into
-/// the full metahdl variable module.
-struct ModuleSettings {
-  std::string modname;
-  std::string outfile;
-  int64_t hierarchyDepth = 300;
-};
-
-std::optional<std::string> scalarText(const slang::syntax::ExpressionSyntax& expression) {
-  using namespace slang::syntax;
-  switch (expression.kind) {
-    case SyntaxKind::IdentifierName:
-      return std::string(expression.as<IdentifierNameSyntax>().identifier.valueText());
-    case SyntaxKind::StringLiteralExpression:
-      return std::string(expression.as<LiteralExpressionSyntax>().literal.valueText());
-    case SyntaxKind::IntegerLiteralExpression:
-      return std::string(expression.as<LiteralExpressionSyntax>().literal.valueText());
-    default:
-      return std::nullopt;
-  }
-}
-
-ModuleSettings parseModuleSettings(const slang::syntax::MetaHDLModuleSyntax& unit,
-                                   std::string_view defaultName) {
-  using namespace slang::syntax;
-  ModuleSettings result;
-  result.modname = std::string(defaultName);
-  result.outfile = std::string(defaultName);
-
-  for (const auto* member : unit.members) {
-    if (!member || member->kind != SyntaxKind::MetaHDLControlStatement)
-      continue;
-    auto& control = member->as<MetaHDLControlStatementSyntax>();
-    if (control.equals.kind != slang::parsing::TokenKind::Equals || !control.value)
-      continue;
-    const std::string name(control.name.valueText());
-    if (name != "modname" && name != "outfile" && name != "hierachydepth")
-      continue;
-    const std::optional<std::string> text = scalarText(*control.value);
-    if (!text || text->empty())
-      continue;
-    if (name == "modname")
-      result.modname = *text;
-    else if (name == "outfile")
-      result.outfile = *text;
-    else {
-      std::string digits;
-      for (char c : *text) {
-        if (c != '_')
-          digits.push_back(c);
-      }
-      try {
-        const int64_t depth = std::stoll(digits);
-        if (depth > 0)
-          result.hierarchyDepth = depth;
-      }
-      catch (...) {
-      }
-    }
-  }
-  return result;
+void printDiagnostic(const slang::SourceManager& sourceManager, ControlSeverity severity,
+                     const std::string& code, const std::string& message,
+                     slang::SourceLocation location) {
+  printLocationPrefix(sourceManager, location);
+  std::fprintf(stderr, "%s: %s [%s]\n", severity == ControlSeverity::Error ? "error" : "warning",
+               message.c_str(), code.c_str());
 }
 
 struct DependencyRef {
@@ -202,12 +147,17 @@ private:
                            std::vector<DependencyRef>& dependencies) const;
 
   void registerInterface(const ModuleInterface& iface, std::string_view lookupName);
-  bool writeOutput(const std::string& sourcePath, std::string_view outfile,
+  bool writeOutput(const std::string& sourcePath, const MetaHDLVariables& variables,
                    std::string_view text);
   fs::path outputDirectoryFor(const std::string& sourcePath) const;
   void copySource(const std::string& sourcePath);
 
+  void reportControlDiagnostics(const MetaHDLVariables& variables,
+                                const slang::SourceManager& sourceManager);
+  void reportParserWarningsAsFatal(const slang::Diagnostics& diagnostics,
+                                   const MetaHDLVariables& variables);
   void reportInferDiagnostics(const infer::InferredModule& inferred,
+                              const MetaHDLVariables& variables,
                               const slang::SourceManager& sourceManager);
   void reportLowerError(const lower::LowerError& error,
                         const slang::SourceManager& sourceManager);
@@ -224,6 +174,8 @@ private:
   std::unordered_set<std::string> loadedSystemVerilog_;
   std::unordered_set<std::string> copiedSources_;
   bool hadError_ = false;
+  bool fatalWarning_ = false;
+  bool exitRequested_ = false;
 };
 
 void Compiler::indexSources() {
@@ -393,7 +345,34 @@ void Compiler::reportError(std::string code, std::string message,
   std::fprintf(stderr, "error: %s [%s]\n", message.c_str(), code.c_str());
 }
 
+void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
+                                        const slang::SourceManager& sourceManager) {
+  for (const auto& diagnostic : variables.diagnostics) {
+    printDiagnostic(sourceManager, diagnostic.severity, diagnostic.code, diagnostic.message,
+                    diagnostic.location);
+    if (diagnostic.severity == ControlSeverity::Error) {
+      hadError_ = true;
+    }
+    else if (variables.warningIsFatal(diagnostic.location)) {
+      fatalWarning_ = true;
+    }
+  }
+}
+
+void Compiler::reportParserWarningsAsFatal(const slang::Diagnostics& diagnostics,
+                                           const MetaHDLVariables& variables) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.isError())
+      continue;
+    if (slang::getDefaultSeverity(diagnostic.code) != slang::DiagnosticSeverity::Warning)
+      continue;
+    if (variables.warningIsFatal(diagnostic.location))
+      fatalWarning_ = true;
+  }
+}
+
 void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
+                                      const MetaHDLVariables& variables,
                                       const slang::SourceManager& sourceManager) {
   for (const auto& diagnostic : inferred.diagnostics) {
     std::string_view severity;
@@ -413,6 +392,13 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
     printLocationPrefix(sourceManager, diagnostic.location);
     std::fprintf(stderr, "%.*s: %s [%s]\n", static_cast<int>(severity.size()), severity.data(),
                  diagnostic.message.c_str(), diagnostic.code.c_str());
+
+    if (diagnostic.severity != infer::Severity::Warning)
+      continue;
+    const bool lint = MetaHDLVariables::isLintDiagnostic(diagnostic.code);
+    if (variables.warningIsFatal(diagnostic.location) ||
+        (lint && variables.lintWarningIsFatal(diagnostic.location)))
+      fatalWarning_ = true;
   }
 }
 
@@ -460,10 +446,10 @@ fs::path Compiler::outputDirectoryFor(const std::string& sourcePath) const {
   return outputBase;
 }
 
-bool Compiler::writeOutput(const std::string& sourcePath, std::string_view outfile,
+bool Compiler::writeOutput(const std::string& sourcePath, const MetaHDLVariables& variables,
                            std::string_view text) {
   const std::string extension = opt_.verilog ? ".v" : ".sv";
-  fs::path path = outputDirectoryFor(sourcePath) / (std::string(outfile) + extension);
+  fs::path path = outputDirectoryFor(sourcePath) / (variables.outfile + extension);
   path = path.lexically_normal();
 
   std::error_code ec;
@@ -571,6 +557,9 @@ bool Compiler::ensureDependency(const DependencyRef& dependency, size_t childDep
 
 bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
                               std::vector<StackEntry>& stack) {
+  if (exitRequested_)
+    return false;
+
   const std::string canonical = canonicalPath(path);
   auto cached = cache_.find(canonical);
   if (cached != cache_.end())
@@ -615,7 +604,27 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   }
 
   const std::string defaultName = stemOf(path);
-  const ModuleSettings settings = parseModuleSettings(*unit, defaultName);
+  MetaHDLVariables variables = parseMetaHDLVariables(*unit, defaultName);
+  reportControlDiagnostics(variables, parsed->sourceManager());
+  reportParserWarningsAsFatal(parsed->diagnostics(), variables);
+
+  for (const auto& action : variables.actions) {
+    if (action.kind == ControlActionKind::Message) {
+      std::fprintf(stderr, "[M-MSG: %s] %s\n", action.text.c_str(),
+                   formatSourceLocation(parsed->sourceManager(), action.location).c_str());
+    }
+    else {
+      std::fprintf(stderr, "[M-Exit] %s\n",
+                   formatSourceLocation(parsed->sourceManager(), action.location).c_str());
+      exitRequested_ = true;
+      break;
+    }
+  }
+  if (exitRequested_) {
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
 
   if (parsed->hasErrors()) {
     printSlangDiagnostics(parsed->sourceManager(), parsed->diagnostics());
@@ -630,10 +639,10 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 
   bool dependencyFailed = false;
   for (const auto& dependency : dependencies) {
-    if (depth + 1 > static_cast<size_t>(settings.hierarchyDepth)) {
+    if (depth + 1 > static_cast<size_t>(variables.hierarchyDepth)) {
       reportError("mhdl::driver.hierarchy-depth",
                   "module hierarchy depth limitation (" +
-                      std::to_string(settings.hierarchyDepth) +
+                      std::to_string(variables.hierarchyDepth) +
                       " levels) exceeded at instance of module '" + dependency.moduleName +
                       "' (possible instantiation loop)",
                   dependency.location, &parsed->sourceManager());
@@ -642,10 +651,12 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     }
     if (!ensureDependency(dependency, depth, stack, parsed->sourceManager())) {
       dependencyFailed = true;
+      if (exitRequested_)
+        break;
     }
   }
 
-  if (dependencyFailed) {
+  if (dependencyFailed || exitRequested_) {
     stack.pop_back();
     cache_[canonical] = ModuleCacheEntry{};
     return false;
@@ -653,17 +664,17 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 
   infer::InferredModule inferred;
   try {
-    inferred = infer::inferModule(*unit, settings.modname, moduleDb_);
+    inferred = infer::inferModule(*unit, variables.modname, moduleDb_);
   }
   catch (const std::exception& e) {
-    reportError("mhdl::driver.infer", "inference failed for module '" + settings.modname +
+    reportError("mhdl::driver.infer", "inference failed for module '" + variables.modname +
                                          "': " + e.what());
     stack.pop_back();
     cache_[canonical] = ModuleCacheEntry{};
     return false;
   }
 
-  reportInferDiagnostics(inferred, parsed->sourceManager());
+  reportInferDiagnostics(inferred, variables, parsed->sourceManager());
   if (infer::hasErrors(inferred.diagnostics)) {
     stack.pop_back();
     cache_[canonical] = ModuleCacheEntry{};
@@ -683,7 +694,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     return false;
   }
 
-  if (!writeOutput(path, settings.outfile, text)) {
+  if (!writeOutput(path, variables, text)) {
     stack.pop_back();
     cache_[canonical] = ModuleCacheEntry{};
     return false;
@@ -717,6 +728,8 @@ int Compiler::run() {
 
   std::vector<StackEntry> stack;
   for (const auto& path : inputs) {
+    if (exitRequested_)
+      break;
     if (isMetaHDLPath(path)) {
       compileMetaHDL(path, /* depth */ 0, stack);
       continue;
@@ -727,7 +740,7 @@ int Compiler::run() {
     hadError_ = true;
   }
 
-  if (hadError_)
+  if (exitRequested_ || hadError_ || fatalWarning_)
     return 1;
   return 0;
 }

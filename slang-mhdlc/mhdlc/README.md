@@ -51,6 +51,7 @@ ctest --test-dir mhdlc/build --output-on-failure
 | `.v/.sv` 模块接口提取（ANSI/non-ANSI 端口、参数） | `src/ib_parser.cpp` |
 | 模块接口惰性加载与缓存 | `src/module_db.cpp` |
 | `.mhdl` 预处理器 + 方言 Parser，推断/降级/代码生成，依赖调度与输出镜像 | `src/frontend/`、`src/driver.cpp` |
+| `metahdl` MVAR/EVAR、`message`/`exit` 控制 | `src/driver/metahdl_vars.cpp` |
 | 编译器驱动与退出码（0 成功 / 1 编译错误 / 2 用法错误） | `src/driver.cpp` |
 
 M1 编译器模式限制：
@@ -67,5 +68,6 @@ M1 编译器模式限制：
 - Catch2 单测：`mhdlc_tests`（`ctest -R 'options|input-resolver|ib-parser|module-db'`）。
 - 集成测试：`analysis-dispatch`（桩 Python 验证 argv/退出码透传）、
   `driver`（SV/MHDL 编译、`-f`、`-l`、缺 `-mb` 用法错误）、
-  `e2e-basic`（输出镜像、`-verilog`、`-CL/-L`、`-C`、`-f`、循环/缺失依赖）、
-  `e2e-compile`（生成代码 slang parse+elaborate）。
+  `e2e-basic`（输出镜像、`-verilog`、`-CL/-L`、`-C`、`-f`、message/exit、
+  循环/缺失依赖）、`e2e-compile`（生成代码 slang parse+elaborate）、
+  `metahdl-vars`（MVAR/EVAR、portchk、退出控制）。
