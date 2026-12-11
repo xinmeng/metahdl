@@ -1,0 +1,27 @@
+fsm cmdrx, clk, rst_n;
+
+cm_pim_ack = 1'b0;
+
+IDLE: begin
+   if ( pim_cm_req ) begin
+      cm_pim_ack = 1'b1;
+      goto DATA;
+   end
+   else begin
+      goto IDLE;
+   end
+end
+
+DATA: begin
+   cm_pim_ack = 1'b1;
+   if ( pim_cm_eof ) begin
+      cm_pim_ack = 1'b0;
+      goto IDLE;
+   end
+   else
+     begin
+        goto DATA;
+     end
+end
+
+endfsm

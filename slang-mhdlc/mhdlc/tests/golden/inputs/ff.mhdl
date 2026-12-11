@@ -1,0 +1,5 @@
+ff clk_a, clk_a_rst_n;
+  a_ff, a, 1'b0;
+  b_ff, b;
+  c_ff, a_ff & b_ff, 1'b0;
+endff

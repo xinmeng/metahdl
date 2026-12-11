@@ -31,6 +31,16 @@ add_test(NAME lower-verilog COMMAND mhdlc_tests "[lower][verilog]")
 add_test(NAME metahdl-vars COMMAND mhdlc_tests "[metahdl-vars]")
 add_test(NAME e2e-compile COMMAND mhdlc_tests "[e2e][compile]")
 
+add_executable(golden_elaborate golden_elaborate.cpp)
+target_link_libraries(golden_elaborate PRIVATE mhdlc_core)
+
+add_test(
+  NAME golden
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/golden/run_golden.sh
+          $<TARGET_FILE:slang-mhdlc> $<TARGET_FILE:golden_elaborate>
+          ${CMAKE_CURRENT_SOURCE_DIR}/golden)
+set_tests_properties(golden PROPERTIES TIMEOUT 120)
+
 add_test(
   NAME analysis-dispatch
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/analysis_dispatch_test.sh

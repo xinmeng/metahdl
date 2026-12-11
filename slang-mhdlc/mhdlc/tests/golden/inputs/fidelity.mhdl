@@ -1,0 +1,19 @@
+// Fidelity fixture: comments and blank lines around ordinary members.
+
+input clk;
+input rst_n;
+input [3:0] d;
+output [3:0] q;
+output ack;
+
+// combinational logic
+
+assign ack = (d != 4'd0); // ack is high for non-zero data
+
+// sequential logic
+
+ff clk, rst_n;
+  q, d, 4'd0; // reset to zero
+endff
+
+// trailing comment after the last member

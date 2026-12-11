@@ -1,0 +1,14 @@
+// simplest instantiation
+moda;
+
+// prefix connection rule
+moda x1_moda ( x1_ +);
+
+// suffix connection rule after prefix rule
+moda x2_moda ( x2_ + ,
+               + _22);
+
+// regexp connection rule
+moda x3_moda
+  ( "s/o/out/g",
+    "s/i/in/g" );
