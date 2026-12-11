@@ -50,7 +50,9 @@ TEST_CASE("module skeleton emits sorted header ports and declarations",
       "   input logic i2;\n"
       "   output logic o;\n"
       "\n"
-      "   assign o = i1 & i2;\n"
+      // Unmodified members keep their CST layout (Task 31: original trivia,
+      // no re-indentation).
+      "assign o = i1 & i2;\n"
       "\n"
       "endmodule\n";
   CHECK(sv == expected);
@@ -79,9 +81,10 @@ TEST_CASE("header and declarations are both global alphabetical",
       "   inout wire io;\n"
       "   input logic z_in;\n"
       "\n"
-      "   assign a_out = z_in;\n"
-      "\n"
-      "   assign io = z_in ? 1'b1 : 1'bz;\n"
+      // Two consecutive source lines stay consecutive and keep their original
+      // column (no synthesized blank line or indentation).
+      "assign a_out = z_in;\n"
+      "assign io = z_in ? 1'b1 : 1'bz;\n"
       "\n"
       "endmodule\n";
   CHECK(sv == expected);
@@ -168,8 +171,10 @@ TEST_CASE("unmodified body members and rawcode pass through", "[lower][skeleton]
   CHECK(sv.find("// kept verbatim") != std::string::npos);
   CHECK(sv.find("rawcode") == std::string::npos);
   CHECK(sv.find("endrawcode") == std::string::npos);
-  // Unmodified procedural members are re-indented but otherwise preserved.
-  CHECK(sv.find("   always_comb begin\n     o = i;\n   end") != std::string::npos);
+  // Unmodified procedural members are printed from the CST: original column
+  // and the original two-space body indentation survive (Task 31).
+  CHECK(sv.find("always_comb begin\n  o = i;\nend") != std::string::npos);
+  CHECK(sv.find("   always_comb begin") == std::string::npos);
   INFO(test::elaborationError(sv));
   CHECK(test::elaborationError(sv).empty());
 }

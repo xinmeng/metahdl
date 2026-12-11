@@ -4,6 +4,36 @@
 
 namespace mhdlc::lower {
 
+namespace {
+
+constexpr int kBodyIndent = 3;
+constexpr int kBranchIndent = 6;
+constexpr int kItemIndent = 9;
+
+/// The token whose leading trivia carries the same-line comment after item
+/// @a index (the next item, or `endff` for the last item).
+slang::parsing::Token tokenAfterItem(
+    const slang::syntax::MetaHDLFFStatementSyntax& ff, size_t index) {
+  if (index + 1 < ff.items.size())
+    return ff.items[index + 1]->getFirstToken();
+  return ff.endKeyword;
+}
+
+/// Appends one synthesized `target <= value;` line with the item's same-line
+/// trailing comment. Leading comments are emitted by the caller, only for the
+/// first branch in which the item appears, so they are never duplicated.
+void appendFfItem(std::string& out,
+                  const slang::syntax::MetaHDLFFItemSyntax& item,
+                  const slang::syntax::ExpressionSyntax& value, int indent,
+                  std::string_view trailingComment) {
+  std::string line =
+      expressionText(*item.target) + " <= " + expressionText(value) + ";";
+  appendTrailingComment(line, trailingComment);
+  appendLine(out, indent, line);
+}
+
+} // namespace
+
 void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSyntax& ff,
                    const infer::ModuleIR& ir, size_t order) {
   const std::string clock = ffClockName(ir, ff, order);
@@ -13,24 +43,44 @@ void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSynt
   // sensitivity list disagrees with the inferred ports.
   const std::string reset = ffResetName(ir, ff, order);
 
-  appendLine(out, 3,
-             "always_ff @(posedge " + clock + " or negedge " + reset + ")");
-  appendLine(out, 6, "if (!" + reset + ") begin");
-  for (const auto* item : ff.items) {
+  const slang::parsing::Token headerNext =
+      ff.items.empty() ? ff.endKeyword : ff.items[0]->getFirstToken();
+  const std::string headerComment = sameLineTrailingComment(headerNext);
+
+  // Keep the comment that followed `ff clk, rst_n;` on the synthesized
+  // sensitivity-list line (Task 31: lowered blocks keep their comments).
+  std::string headerLine =
+      "always_ff @(posedge " + clock + " or negedge " + reset + ")";
+  appendTrailingComment(headerLine, headerComment);
+  appendLine(out, kBodyIndent, headerLine);
+
+  appendLine(out, kBranchIndent, "if (!" + reset + ") begin");
+  for (size_t i = 0; i < ff.items.size(); ++i) {
+    const auto* item = ff.items[i];
     if (!item || !item->resetValue)
       continue;
-    appendLine(out, 9, expressionText(*item->target) + " <= " +
-                           expressionText(*item->resetValue) + ";");
+    appendLeadingComments(out, kItemIndent, item->getFirstToken(),
+                          /* skipFirstLine */ true);
+    appendFfItem(out, *item, *item->resetValue, kItemIndent,
+                 sameLineTrailingComment(tokenAfterItem(ff, i)));
   }
-  appendLine(out, 6, "end");
-  appendLine(out, 6, "else begin");
-  for (const auto* item : ff.items) {
+  appendLine(out, kBranchIndent, "end");
+
+  appendLine(out, kBranchIndent, "else begin");
+  for (size_t i = 0; i < ff.items.size(); ++i) {
+    const auto* item = ff.items[i];
     if (!item)
       continue;
-    appendLine(out, 9, expressionText(*item->target) + " <= " +
-                           expressionText(*item->expr) + ";");
+    // Items with a reset value already emitted their leading comments in the
+    // reset branch; emit them here only for the items that appear first in the
+    // else branch.
+    if (!item->resetValue)
+      appendLeadingComments(out, kItemIndent, item->getFirstToken(),
+                            /* skipFirstLine */ true);
+    appendFfItem(out, *item, *item->expr, kItemIndent,
+                 sameLineTrailingComment(tokenAfterItem(ff, i)));
   }
-  appendLine(out, 6, "end");
+  appendLine(out, kBranchIndent, "end");
 }
 
 } // namespace mhdlc::lower

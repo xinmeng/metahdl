@@ -31,6 +31,25 @@ std::string oneHotBits(size_t states, size_t index) {
   return bits;
 }
 
+/// The token whose leading trivia carries the same-line comment after state
+/// @a index (the next state label, or `endfsm` for the last state).
+slang::parsing::Token tokenAfterState(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
+                                      size_t index) {
+  if (index + 1 < fsm.states.size())
+    return fsm.states[index + 1]->label;
+  return fsm.endKeyword;
+}
+
+/// Removes everything up to and including the first newline. Used for the
+/// first prologue statement, whose leading same-line comment was already
+/// emitted on the synthesized sensitivity-list line.
+std::string stripFirstLine(std::string_view text) {
+  const size_t newline = text.find('\n');
+  if (newline == std::string_view::npos)
+    return std::string(text);
+  return std::string(text.substr(newline + 1));
+}
+
 /// Prints a `goto T;` statement as `<nsName> = T;`, keeping the goto keyword's
 /// leading trivia so the replacement stays on its original line.
 void appendGotoReplacement(const slang::syntax::MetaHDLGotoStatementSyntax& go,
@@ -79,7 +98,8 @@ std::string textWithGotoSubstitution(const slang::syntax::SyntaxNode& node,
 }
 
 void appendStateCaseItem(std::string& out, const slang::syntax::MetaHDLFSMStateSyntax& state,
-                         std::string_view nsName, const std::string& csName, int indent) {
+                         std::string_view nsName, const std::string& csName, int indent,
+                         std::string_view trailingComment) {
   std::string body;
   // The state body is printed with its own begin/end; the first line is placed
   // after the case label, so the closing end must line up with the label (one
@@ -89,7 +109,9 @@ void appendStateCaseItem(std::string& out, const slang::syntax::MetaHDLFSMStateS
   const std::string label =
       csName + "[_" + std::string(state.label.valueText()) + "_]";
   if (body.empty()) {
-    appendLine(out, indent, label + " : ;");
+    std::string line = label + " : ;";
+    appendTrailingComment(line, trailingComment);
+    appendLine(out, indent, line);
     return;
   }
 
@@ -99,6 +121,9 @@ void appendStateCaseItem(std::string& out, const slang::syntax::MetaHDLFSMStateS
   appendLine(out, indent, label + " : " + firstLine);
   if (newline != std::string::npos)
     out += body.substr(newline + 1);
+  // Attach the comment that followed the state's last source line (`end`, a
+  // bare `goto`, ...) to the last synthesized line.
+  appendTrailingComment(out, trailingComment);
 }
 
 } // namespace
@@ -141,6 +166,14 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
   const bool nonSequential =
       fsm.kind == slang::syntax::SyntaxKind::MetaHDLFSMNCStatement;
 
+  // Same-line comment after the `fsm ...;` header. Its token is the next
+  // prologue statement, the first state label, or `endfsm`.
+  const slang::parsing::Token headerNext =
+      !fsm.statements.empty() ? fsm.statements[0]->getFirstToken()
+      : !fsm.states.empty() ? fsm.states[0]->label
+                            : fsm.endKeyword;
+  const std::string headerComment = sameLineTrailingComment(headerNext);
+
   // Sequential part: reset to the first declared state, then load the next
   // state register. fsm_nc omits this part entirely (the user writes it).
   if (!nonSequential) {
@@ -150,8 +183,10 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
         fsm.states[0] && !fsm.states[0]->label.isMissing()
             ? std::string(fsm.states[0]->label.valueText())
             : std::string();
-    appendLine(out, kBodyIndent,
-               "always_ff @(posedge " + clock + " or negedge " + reset + ")");
+    std::string headerLine =
+        "always_ff @(posedge " + clock + " or negedge " + reset + ")";
+    appendTrailingComment(headerLine, headerComment);
+    appendLine(out, kBodyIndent, headerLine);
     appendLine(out, kBodyIndent * 2, "if (!" + reset + ") begin");
     if (!firstState.empty())
       appendLine(out, kBodyIndent * 3, csName + " <= " + firstState + ";");
@@ -164,18 +199,45 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
 
   // Combinational part: prologue statements, then a unique case over the
   // one-hot current-state register.
-  appendLine(out, kBodyIndent, "always_comb begin");
-  for (const auto* statement : fsm.statements) {
+  std::string combHeader = "always_comb begin";
+  if (nonSequential)
+    appendTrailingComment(combHeader, headerComment);
+  appendLine(out, kBodyIndent, combHeader);
+
+  bool firstStatement = true;
+  for (size_t i = 0; i < fsm.statements.size(); ++i) {
+    const auto* statement = fsm.statements[i];
     if (!statement)
       continue;
-    appendReindented(out, kBodyIndent * 2,
-                     textWithGotoSubstitution(*statement, nsName));
+    std::string text = textWithGotoSubstitution(*statement, nsName);
+    // The first prologue statement carries the fsm header's same-line comment,
+    // which was already emitted on the always_comb/always_ff line.
+    if (firstStatement && !headerComment.empty())
+      text = stripFirstLine(text);
+    firstStatement = false;
+
+    std::string rendered;
+    appendReindented(rendered, kBodyIndent * 2, text);
+    // Preserve the comment that followed this prologue statement's last line.
+    const slang::parsing::Token next =
+        i + 1 < fsm.statements.size() ? fsm.statements[i + 1]->getFirstToken()
+        : !fsm.states.empty()          ? fsm.states[0]->label
+                                       : fsm.endKeyword;
+    appendTrailingComment(rendered, sameLineTrailingComment(next));
+    out += rendered;
   }
+
   appendLine(out, kBodyIndent * 2, "unique case (1'b1)");
-  for (const auto* state : fsm.states) {
+  for (size_t i = 0; i < fsm.states.size(); ++i) {
+    const auto* state = fsm.states[i];
     if (!state || !state->body)
       continue;
-    appendStateCaseItem(out, *state, nsName, csName, kBodyIndent * 3);
+    // Comments above the state label. The first trivia line is the previous
+    // header/state's same-line comment, which is emitted as a trailing comment.
+    appendLeadingComments(out, kBodyIndent * 3, state->label,
+                          /* skipFirstLine */ true);
+    appendStateCaseItem(out, *state, nsName, csName, kBodyIndent * 3,
+                        sameLineTrailingComment(tokenAfterState(fsm, i)));
   }
   appendLine(out, kBodyIndent * 3,
              "default: " + nsName + " = " + std::to_string(states) + "'hX;");

@@ -36,13 +36,39 @@ void appendReindented(std::string& out, int indent, std::string_view text);
 
 /// Prints an expression using the original token text and spacing, with
 /// leading/trailing whitespace trimmed. Token-internal whitespace (including
-/// based-literal adjacency such as `1'b0`) is preserved exactly.
+/// based-literal adjacency such as `1'b0`) is preserved exactly. Leading trivia
+/// of the expression (comments and newlines that belong to the surrounding
+/// construct) is excluded so it is never duplicated into a synthesized line.
 std::string expressionText(const slang::syntax::ExpressionSyntax& expr);
 
 /// Prints a syntax node with its tokens and trivia. No SourceManager is
 /// available to the lowering entry point, so tokens are printed with their
 /// raw text (the same result as SyntaxPrinter without a SourceManager).
 std::string syntaxText(const slang::syntax::SyntaxNode& node);
+
+/// Raw text of a token's leading trivia (comments, whitespace and newlines).
+std::string leadingTriviaText(const slang::parsing::Token& token);
+
+/// Returns @a text without its leading newline characters (and carriage
+/// returns). Spaces and tabs are kept so the original alignment of the first
+/// comment or member line survives the normalization of the first body chunk.
+std::string_view stripLeadingNewlines(std::string_view text);
+
+/// Returns the comments that follow the previous token on the same line as
+/// @a token (the token that carries the trivia), including their leading
+/// spacing, or an empty string. Trivia stops at the first EndOfLine.
+std::string sameLineTrailingComment(const slang::parsing::Token& token);
+
+/// Appends the comments of @a token's leading trivia, one comment per line at
+/// @a indent. With @a skipFirstLine, trivia up to and including the first
+/// EndOfLine is ignored; callers use that when the same-line part was already
+/// emitted as a trailing comment.
+void appendLeadingComments(std::string& out, int indent,
+                           const slang::parsing::Token& token, bool skipFirstLine);
+
+/// Inserts @a comment before the final newline of @a out (appending it when
+/// @a out does not end with a newline). Empty comments are ignored.
+void appendTrailingComment(std::string& out, std::string_view comment);
 
 /// Resolves `metahdl <name> = <identifier>;` as of @a order.
 ///

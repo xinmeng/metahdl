@@ -120,12 +120,49 @@ void appendModuleHeader(std::string& out, const infer::InferredModule& inferred)
   out += ");\n\n";
 }
 
-void appendRawCode(std::string& out, const slang::syntax::MetaHDLRawCodeSyntax& raw) {
+/// Verbatim text of a `rawcode-endrawcode` block without the delimiters.
+/// `appendSynthesizedChunk` removes exactly one final newline so the next
+/// member's leading trivia supplies the original separation (Task 31).
+std::string rawCodeText(const slang::syntax::MetaHDLRawCodeSyntax& raw) {
   // The lexer captured the block verbatim, including its leading newline.
+  std::string text;
   for (const auto& token : raw.content)
-    out += token.rawText();
-  if (!out.empty() && out.back() != '\n')
+    text += token.rawText();
+  return text;
+}
+
+/// Appends one body chunk. Chunks carry their own leading trivia; only a chunk
+/// that would concatenate directly onto a previous line gets one newline.
+void appendChunk(std::string& out, std::string_view chunk, bool firstChunk) {
+  if (!firstChunk && !chunk.empty() && !isWhitespace(chunk.front()) &&
+      !out.empty() && out.back() != '\n')
     out += '\n';
+  out += chunk;
+}
+
+/// Appends a synthesized chunk: leading comment trivia followed by the
+/// synthesized body without its final newline. Separation from the next chunk
+/// comes from that member's original leading trivia.
+void appendSynthesizedChunk(std::string& out, std::string_view leading, std::string body,
+                            bool firstChunk) {
+  if (!body.empty() && body.back() == '\n')
+    body.pop_back();
+  std::string chunk;
+  chunk.reserve(leading.size() + body.size());
+  chunk += leading;
+  chunk += body;
+  appendChunk(out, chunk, firstChunk);
+}
+
+/// Same-line trailing comment carried by the end-of-file token, i.e. a comment
+/// after the last body member. Returns an empty string when the module syntax
+/// is detached from its compilation unit.
+std::string endOfFileTrailingComment(const slang::syntax::MetaHDLModuleSyntax& unit) {
+  const slang::syntax::SyntaxNode* parent = unit.parent;
+  if (!parent || parent->kind != slang::syntax::SyntaxKind::CompilationUnit)
+    return {};
+  return sameLineTrailingComment(
+      parent->as<slang::syntax::CompilationUnitSyntax>().endOfFile);
 }
 
 } // namespace
@@ -225,9 +262,88 @@ std::string syntaxText(const slang::syntax::SyntaxNode& node) {
 }
 
 std::string expressionText(const slang::syntax::ExpressionSyntax& expr) {
-  const std::string text = syntaxText(expr);
+  // Exclude the leading trivia of the expression's first token: comments and
+  // newlines there belong to the surrounding construct (e.g. the comment after
+  // an `ff clk;` header), not to the synthesized expression text.
+  slang::syntax::SyntaxPrinter printer;
+  printer.setSquashNewlines(false);
+  printer.printExcludingLeadingComments(expr);
+  const std::string text = printer.str();
   const std::string_view view = trim(text);
   return std::string(view);
+}
+
+std::string leadingTriviaText(const slang::parsing::Token& token) {
+  std::string out;
+  for (const auto& trivia : token.trivia())
+    out += trivia.getRawText();
+  return out;
+}
+
+std::string_view stripLeadingNewlines(std::string_view text) {
+  size_t begin = 0;
+  while (begin < text.size() && (text[begin] == '\n' || text[begin] == '\r'))
+    ++begin;
+  return text.substr(begin);
+}
+
+std::string sameLineTrailingComment(const slang::parsing::Token& token) {
+  std::string prefix;
+  bool hasComment = false;
+  for (const auto& trivia : token.trivia()) {
+    if (trivia.kind == slang::parsing::TriviaKind::EndOfLine)
+      break;
+    if (trivia.kind == slang::parsing::TriviaKind::LineComment ||
+        trivia.kind == slang::parsing::TriviaKind::BlockComment)
+      hasComment = true;
+    prefix += trivia.getRawText();
+  }
+  if (!hasComment)
+    return {};
+
+  std::string_view trimmed = trim(prefix);
+  std::string result(trimmed);
+  if (!result.empty() && result.front() != ' ')
+    result.insert(result.begin(), ' ');
+  return result;
+}
+
+void appendLeadingComments(std::string& out, int indent,
+                           const slang::parsing::Token& token, bool skipFirstLine) {
+  bool onFirstLine = skipFirstLine;
+  for (const auto& trivia : token.trivia()) {
+    if (onFirstLine) {
+      if (trivia.kind == slang::parsing::TriviaKind::EndOfLine)
+        onFirstLine = false;
+      continue;
+    }
+    if (trivia.kind != slang::parsing::TriviaKind::LineComment &&
+        trivia.kind != slang::parsing::TriviaKind::BlockComment)
+      continue;
+
+    const std::string_view raw = trivia.getRawText();
+    size_t start = 0;
+    while (start <= raw.size()) {
+      size_t end = raw.find('\n', start);
+      if (end == std::string_view::npos)
+        end = raw.size();
+      const std::string_view line = trim(raw.substr(start, end - start));
+      if (!line.empty())
+        appendLine(out, indent, line);
+      if (end == raw.size())
+        break;
+      start = end + 1;
+    }
+  }
+}
+
+void appendTrailingComment(std::string& out, std::string_view comment) {
+  if (comment.empty())
+    return;
+  if (!out.empty() && out.back() == '\n')
+    out.insert(out.size() - 1, comment);
+  else
+    out += comment;
 }
 
 std::string effectiveControlName(const infer::ModuleIR& ir, std::string_view name,
@@ -300,10 +416,21 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   const std::vector<std::string> instanceNames = instanceOutputNames(inferred);
 
   size_t fallbackOrder = 0;
+  bool firstChunk = true;
   for (const auto* member : unit.members) {
     const size_t memberOrder = fallbackOrder++;
     if (!member || isSynthesizedMember(*member, inferred.ir))
       continue;
+
+    // Leading comment trivia of a replaced member (ff/fsm/instance/rawcode) is
+    // carried into its synthesized output. The first chunk is normalized to the
+    // one blank line that follows the declaration section.
+    auto synthesizedLeading = [&]() {
+      std::string leading = leadingTriviaText(member->getFirstToken());
+      if (firstChunk)
+        leading = std::string(stripLeadingNewlines(leading));
+      return leading;
+    };
 
     // MetaHDL instances (including the `moda u;` declaration fallback) are
     // replaced by explicit `.port(expr)` connections from W3's resolution.
@@ -321,40 +448,58 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                 "' has no resolved connection data; inferModule must run first",
             member->getFirstToken().location()});
       }
-      appendInstanceBlock(out, inferred.instances[*index], instanceNames[*index]);
-      appendBlankLine(out);
+      std::string body;
+      appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index]);
+      appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
+      firstChunk = false;
       continue;
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLFFStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
-      appendFfBlock(out,
-                    member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
+      std::string body;
+      appendFfBlock(body, member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
                     inferred.ir, block ? block->order : memberOrder);
-      appendBlankLine(out);
+      appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
+      firstChunk = false;
       continue;
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLFSMStatement ||
         member->kind == slang::syntax::SyntaxKind::MetaHDLFSMNCStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
-      appendFsmBlock(out,
-                     member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
+      std::string body;
+      appendFsmBlock(body, member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
                      inferred.ir, block ? block->order : memberOrder);
-      appendBlankLine(out);
+      appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
+      firstChunk = false;
       continue;
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLRawCode) {
-      appendRawCode(out, member->as<slang::syntax::MetaHDLRawCodeSyntax>());
-      appendBlankLine(out);
+      appendSynthesizedChunk(
+          out, synthesizedLeading(),
+          rawCodeText(member->as<slang::syntax::MetaHDLRawCodeSyntax>()), firstChunk);
+      firstChunk = false;
       continue;
     }
 
-    appendReindented(out, kModuleIndent, syntaxText(*member));
-    appendBlankLine(out);
+    // Unmodified member: print the CST with its original trivia. No
+    // re-indentation and no injected blank lines; the next member's leading
+    // trivia carries the original separation (Task 31 / spec 6.3).
+    std::string chunk = syntaxText(*member);
+    if (firstChunk)
+      chunk = std::string(stripLeadingNewlines(chunk));
+    appendChunk(out, chunk, firstChunk);
+    firstChunk = false;
   }
 
+  if (!out.empty() && out.back() != '\n')
+    out += '\n';
+  appendTrailingComment(out, endOfFileTrailingComment(unit));
+  // Established style: one blank line before `endmodule`.
+  if (out.size() < 2 || out[out.size() - 2] != '\n')
+    out += '\n';
   out += "endmodule\n";
   return out;
 }
