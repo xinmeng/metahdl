@@ -84,14 +84,24 @@ controls. Comments and blank lines are kept to exercise CST fidelity.
 5. **Parse.** `golden_elaborate --parse-only` loads the generated file through
    slang; zero parse/preprocessor errors are required. Unknown modules are not
    resolved at parse level.
-6. **Full elaboration (best effort).** When `<root>/DWC_pcie_ctl.lst` exists,
-   `dwc_slang_elaborate` parses the generated top plus the whole DWC library as
-   one shared-preprocessor compilation unit and elaborates with
-   `--ignore-unknown-modules`, `--allow-hierarchical-const` and
-   `--allow-use-before-declare` equivalents (plus top-module selection and a
-   default timescale). A 300 s alarm keeps a slow machine from hanging; alarm
-   (142) and OOM-kill (137) fall back to parse-only and the test still passes.
-   Any other elaboration error fails the test.
+6. **Full elaboration with resolution guard (best effort).** When
+   `<root>/DWC_pcie_ctl.lst` exists, `dwc_slang_elaborate` parses the generated
+   top plus the whole DWC library as one shared-preprocessor compilation unit
+   and elaborates with `--ignore-unknown-modules`,
+   `--allow-hierarchical-const` and `--allow-use-before-declare` equivalents
+   (plus top-module selection and a default timescale). Because
+   `IgnoreUnknownModules` silently drops unresolved instances, success alone
+   does not prove the generated top used the real IP: the helper additionally
+   requires the definition `pex16_DWC_pcie_ctl` to exist in the compilation and
+   the elaborated `top_pcie` body to instantiate it. That checks parse,
+   structure and instantiation, not the inferred port directions and widths
+   (slang reports width mismatches as warnings, and a flipped input/output may
+   still elaborate cleanly); those are pinned by the interface snapshot and the
+   exact generated-line checks above. Two negative self-checks run against
+   temp copies with the instance renamed and with an absent required definition,
+   and must fail. A 300 s alarm keeps a slow machine from hanging; alarm (142)
+   and OOM-kill (137) fall back to parse-only and the test still passes. Any
+   other elaboration error fails the test.
 
 The generated top currently produces 693 expected `mhdl::infer.unused-output`
 warnings (one per unused DWC output). The runner requires exit 0 and no
@@ -127,7 +137,7 @@ The binaries can also be supplied through `SLANG_MHDLC_BIN`,
 | `expected/interface_summary.txt` | frozen extraction counts and samples |
 | `run_dwc_test.sh` | process-level runner and assertions |
 | `dwc_ib_summary.cpp` | prints the stable interface summary |
-| `dwc_slang_elaborate.cpp` | best-effort full-library elaboration helper |
+| `dwc_slang_elaborate.cpp` | best-effort full-library elaboration with a definition/instance resolution guard |
 
 `mhdlc/tests/CMakeLists.txt` builds both helpers and registers the `dwc` ctest.
 `golden_elaborate` gained the `--parse-only` switch used by the runner.

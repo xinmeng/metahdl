@@ -1,6 +1,7 @@
 // Best-effort full-library elaboration for the DWC integration test.
 //
 // Usage: dwc_slang_elaborate <generated.sv> <filelist> <dwc-root> <top-module>
+//                              <required-definition>
 //
 // The generated top is parsed as its own compilation unit. The DWC file list is
 // parsed as a single compilation unit (the IP is delivered for a shared
@@ -8,6 +9,12 @@
 // every file listed in DWC_pcie_ctl.lst is loaded into one syntax tree. The two
 // trees are elaborated together with top-module selection, ignoring modules
 // that the top does not instantiate.
+//
+// IgnoreUnknownModules makes an unresolved instance a silent drop, so counting
+// errors alone would let a generated top that instantiates a nonexistent module
+// pass. After elaboration the helper therefore also requires <required-definition>
+// to exist in the compilation and the elaborated <top-module> body to contain an
+// instance of it; either check failing exits nonzero.
 //
 // The DWC list stores build-machine absolute paths; everything after the final
 // "src/" is re-rooted at <dwc-root> so the check is independent of where the IP
@@ -20,6 +27,8 @@
 #include <vector>
 
 #include "slang/ast/Compilation.h"
+#include "slang/ast/symbols/CompilationUnitSymbols.h"
+#include "slang/ast/symbols/InstanceSymbols.h"
 #include "slang/diagnostics/DiagnosticEngine.h"
 #include "slang/numeric/Time.h"
 #include "slang/parsing/Preprocessor.h"
@@ -56,15 +65,16 @@ bool resolveEntry(const std::string& root, std::string line, std::string& path) 
 } // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) {
-    std::fprintf(stderr,
-                 "usage: dwc_slang_elaborate <generated.sv> <filelist> <root> <top>\n");
+  if (argc != 6) {
+    std::fprintf(stderr, "usage: dwc_slang_elaborate <generated.sv> <filelist> <root> "
+                         "<top> <required-definition>\n");
     return 2;
   }
   const std::string generated = argv[1];
   const std::string fileListPath = argv[2];
   const std::string root = argv[3];
   const std::string top = argv[4];
+  const std::string required = argv[5];
 
   std::ifstream fileList(fileListPath);
   if (!fileList) {
@@ -149,9 +159,59 @@ int main(int argc, char** argv) {
     ++errors;
   }
 
+  // Error count alone cannot prove the generated top used the real DWC module:
+  // IgnoreUnknownModules drops unresolved instances silently. Require both the
+  // definition and the instance edge in the elaborated hierarchy.
+  bool definitionFound = false;
+  for (const slang::ast::Symbol* symbol : compilation.getDefinitions()) {
+    if (symbol->name == required) {
+      definitionFound = true;
+      break;
+    }
+  }
+
+  const slang::ast::RootSymbol& rootSymbol = compilation.getRoot();
+  const slang::ast::InstanceSymbol* topInstance = nullptr;
+  for (const slang::ast::InstanceSymbol* instance : rootSymbol.topInstances) {
+    if (instance->name == top) {
+      topInstance = instance;
+      break;
+    }
+  }
+
+  bool instanceFound = false;
+  if (topInstance) {
+    for (const slang::ast::InstanceSymbol& child :
+         topInstance->body.membersOfType<slang::ast::InstanceSymbol>()) {
+      if (child.getDefinition().name == required) {
+        instanceFound = true;
+        break;
+      }
+    }
+  }
+
+  if (!definitionFound) {
+    std::fprintf(stderr,
+                 "dwc_slang_elaborate: required definition '%s' not found in the compilation\n",
+                 required.c_str());
+  }
+  if (!topInstance) {
+    std::fprintf(stderr,
+                 "dwc_slang_elaborate: top module '%s' has no elaborated top instance\n",
+                 top.c_str());
+  }
+  else if (!instanceFound) {
+    std::fprintf(stderr,
+                 "dwc_slang_elaborate: top '%s' does not contain an instance of '%s'; "
+                 "IgnoreUnknownModules may have dropped an unresolved instance\n",
+                 top.c_str(), required.c_str());
+  }
+
   std::fprintf(stderr,
                "dwc_slang_elaborate: %zu DWC files, top '%s', %d error(s), "
-               "%zu diagnostic(s)\n",
-               ownedPaths.size(), top.c_str(), errors, diagnostics.size());
-  return errors == 0 ? 0 : 1;
+               "%zu diagnostic(s), definition '%s' %s, instance %s\n",
+               ownedPaths.size(), top.c_str(), errors, diagnostics.size(), required.c_str(),
+               definitionFound ? "resolved" : "missing",
+               instanceFound ? "found" : "missing");
+  return errors == 0 && definitionFound && instanceFound ? 0 : 1;
 }

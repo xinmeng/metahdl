@@ -21,7 +21,9 @@
 # absolute build/source paths in the generated file, and parses the output
 # through slang with zero parse errors. A full-library elaboration through
 # DWC_pcie_ctl.lst is attempted with a 5 minute guard; when it does not finish
-# (alarm / memory) the test records parse-only instead of failing.
+# (alarm / memory) the test records parse-only instead of failing. Successful
+# elaboration additionally requires pex16_DWC_pcie_ctl to be resolved and
+# instantiated, pinned by negative self-checks.
 set -euo pipefail
 
 BIN="${1:-${SLANG_MHDLC_BIN:-}}"
@@ -171,27 +173,76 @@ fi
 
 # --- optional full-library elaboration -------------------------------------
 # DWC ships a 673-file list for a shared-preprocessor (MFU) flow. Elaborating
-# the generated top against it validates every port direction and width we
-# inferred. A 5 minute guard keeps a slow / memory-tight machine from failing
-# the test: timeout and OOM kills fall back to the parse-only result above.
+# the generated top against it checks that the generated file parses as a whole
+# design, that pex16_DWC_pcie_ctl is resolved from the DWC library, and that the
+# selected top instantiates it. It does not validate the inferred directions and
+# widths: slang reports width mismatches as warnings and a flipped input/output
+# may still elaborate cleanly. Those are pinned by the interface snapshot and
+# the exact generated-line checks above. A 5 minute guard keeps a slow /
+# memory-tight machine from failing the test: timeout and OOM kills fall back to
+# the parse-only result above.
 DWC_FILELIST="$DWC_SRC/DWC_pcie_ctl.lst"
+REQUIRED_DEF="pex16_DWC_pcie_ctl"
 ELAB_MODE="parse-only"
+
+elaborate() { # <generated.sv> <required-definition>
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm 300; exec @ARGV' "$DWC_ELAB" "$1" "$DWC_FILELIST" \
+      "$DWC_SRC" top_pcie "$2"
+  else
+    "$DWC_ELAB" "$1" "$DWC_FILELIST" "$DWC_SRC" top_pcie "$2"
+  fi
+}
+
+# assert_guard_fails <label> <generated.sv> <required-definition> <expected text>
+# Pins the resolution guard: an unresolved instance or an absent definition must
+# make the helper exit nonzero with the corresponding diagnostic.
+assert_guard_fails() {
+  local status
+  set +e
+  elaborate "$2" "$3" >"$TMP/guard.log" 2>&1
+  status=$?
+  set -e
+  case "$status" in
+    0)
+      cat "$TMP/guard.log" >&2
+      fail "elaboration guard self-check '$1' was accepted"
+      ;;
+    137 | 142)
+      echo "dwc: guard self-check '$1' did not finish (status $status); skipped" >&2
+      return 0
+      ;;
+  esac
+  if ! grep -qF "$4" "$TMP/guard.log"; then
+    cat "$TMP/guard.log" >&2
+    fail "guard self-check '$1' failed without the expected diagnostic"
+  fi
+}
+
 if [[ -f "$DWC_FILELIST" ]]; then
   set +e
-  if command -v perl >/dev/null 2>&1; then
-    perl -e 'alarm 300; exec @ARGV' "$DWC_ELAB" "$GENERATED" "$DWC_FILELIST" \
-      "$DWC_SRC" top_pcie >"$TMP/elaborate.log" 2>&1
-  else
-    "$DWC_ELAB" "$GENERATED" "$DWC_FILELIST" "$DWC_SRC" top_pcie \
-      >"$TMP/elaborate.log" 2>&1
-  fi
+  elaborate "$GENERATED" "$REQUIRED_DEF" >"$TMP/elaborate.log" 2>&1
   elab_status=$?
   set -e
   case "$elab_status" in
     0)
-      ELAB_MODE="full elaboration"
+      ELAB_MODE="full elaboration, definition resolved"
+      # IgnoreUnknownModules would drop an unresolved DWC instance without an
+      # error, so exercise both guard branches against deliberately broken
+      # inputs before trusting the positive result.
+      sed 's/pex16_DWC_pcie_ctl u_dwc/pex16_DWC_pcie_missing u_dwc/' \
+        "$GENERATED" >"$TMP/top_renamed.sv"
+      grep -qF "pex16_DWC_pcie_missing u_dwc (" "$TMP/top_renamed.sv" ||
+        fail "could not rename the DWC instance for the guard self-check"
+      assert_guard_fails "an unresolved DWC instance" "$TMP/top_renamed.sv" \
+        "$REQUIRED_DEF" \
+        "top 'top_pcie' does not contain an instance of '$REQUIRED_DEF'"
+      assert_guard_fails "an absent required definition" "$GENERATED" \
+        "pex16_DWC_pcie_absent" \
+        "required definition 'pex16_DWC_pcie_absent' not found in the compilation"
+      rm -f "$TMP/top_renamed.sv"
       ;;
-    137|142)
+    137 | 142)
       echo "dwc: full DWC elaboration did not finish (status $elab_status); parse-only" >&2
       ;;
     *)
