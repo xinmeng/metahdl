@@ -1058,6 +1058,18 @@ bool Preprocessor::handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& 
     if (name == "while")
         return handleMetaHDLWhile(token, trivia);
 
+    if (name == "switch")
+        return handleMetaHDLSwitch(token, trivia);
+
+    if (name == "case" || name == "default" || name == "breaksw") {
+        SmallVector<Token> line;
+        line.push_back(token);
+        readMetaHDLLine(line);
+        addMetaHDLTrivia(trivia, line.copy(alloc));
+        addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
+        return true;
+    }
+
     if (name == "endfor" || name == "endwhile") {
         SmallVector<Token> endTokens;
         endTokens.push_back(token);
@@ -1528,6 +1540,167 @@ bool Preprocessor::handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& triv
     frame.condition = std::move(condition);
     frame.iterations = 1;
     state.frames.push_back(std::move(frame));
+    return true;
+}
+
+bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& trivia) {
+    auto& state = metaHDLState();
+
+    SmallVector<Token> line;
+    readMetaHDLLine(line);
+
+    SmallVector<Token> headerTrivia;
+    headerTrivia.push_back(token);
+    headerTrivia.append_range(line);
+    addMetaHDLTrivia(trivia, headerTrivia.copy(alloc));
+
+    std::string err;
+    SmallVector<Token> expression;
+    bool headerOk = extractParenthesized(line, expression, err);
+    if (!headerOk)
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+
+    SmallVector<Token> body;
+    bool bodyOk = collectMetaHDLLoopBody(body, "switch", "endswitch", token);
+    if (!bodyOk)
+        return true;
+
+    // The collector keeps the matching `endswitch token at the end.
+    if (!body.empty() && body.back().kind == TokenKind::Directive &&
+        body.back().valueText() == "`endswitch") {
+        body.pop_back();
+    }
+
+    if (!headerOk)
+        return true;
+
+    auto value = evalMetaHDLTokens(expression, &err);
+    if (!value) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+        return true;
+    }
+    int switchValue = (int)*value;
+
+    struct SwitchItem {
+        enum class Kind { Case, Default, Break, Code };
+
+        Kind kind = Kind::Code;
+        SmallVector<Token> tokens;
+    };
+
+    SmallVector<SwitchItem> items;
+    SmallVector<Token> code;
+    auto flushCode = [&items, &code]() {
+        if (code.empty())
+            return;
+        SwitchItem item;
+        item.kind = SwitchItem::Kind::Code;
+        item.tokens = std::move(code);
+        items.push_back(std::move(item));
+        code.clear();
+    };
+
+    int depth = 0;
+    for (size_t i = 0; i < body.size(); i++) {
+        Token current = body[i];
+        if (current.kind == TokenKind::Directive &&
+            current.directiveKind() == SyntaxKind::MacroUsage && isMetaHDLAtLineStart(current)) {
+            std::string_view text = current.valueText();
+            if (text == "`switch") {
+                depth++;
+                code.push_back(current);
+                continue;
+            }
+            if (text == "`endswitch") {
+                if (depth > 0)
+                    depth--;
+                code.push_back(current);
+                continue;
+            }
+            if (depth == 0) {
+                if (text == "`case") {
+                    flushCode();
+                    SwitchItem item;
+                    item.kind = SwitchItem::Kind::Case;
+                    // Collect the tokens on the same line as the label.
+                    size_t j = i + 1;
+                    while (j < body.size() && body[j].isOnSameLine()) {
+                        item.tokens.push_back(body[j]);
+                        j++;
+                    }
+                    i = j - 1;
+                    if (!item.tokens.empty() && item.tokens.back().kind == TokenKind::Colon)
+                        item.tokens.pop_back();
+                    items.push_back(std::move(item));
+                    continue;
+                }
+                if (text == "`default") {
+                    flushCode();
+                    SwitchItem item;
+                    item.kind = SwitchItem::Kind::Default;
+                    items.push_back(std::move(item));
+                    // Skip the rest of the label line.
+                    while (i + 1 < body.size() && body[i + 1].isOnSameLine())
+                        i++;
+                    continue;
+                }
+                if (text == "`breaksw") {
+                    flushCode();
+                    SwitchItem item;
+                    item.kind = SwitchItem::Kind::Break;
+                    items.push_back(std::move(item));
+                    while (i + 1 < body.size() && body[i + 1].isOnSameLine())
+                        i++;
+                    continue;
+                }
+            }
+        }
+        code.push_back(current);
+    }
+    flushCode();
+
+    bool active = false;
+    bool done = false;
+    bool ignoreMore = false;
+    SmallVector<Token> selected;
+
+    for (auto& item : items) {
+        switch (item.kind) {
+            case SwitchItem::Kind::Case: {
+                if (!done && !ignoreMore) {
+                    std::string caseErr;
+                    auto caseValue = evalMetaHDLTokens(item.tokens, &caseErr);
+                    if (!caseValue) {
+                        addDiag(diag::MetaHDLInvalidExpression, token.range()) << caseErr;
+                        active = false;
+                    }
+                    else {
+                        active = (int)*caseValue == switchValue;
+                    }
+                    if (active)
+                        done = true;
+                }
+                break;
+            }
+            case SwitchItem::Kind::Default:
+                if (!done)
+                    active = true;
+                break;
+            case SwitchItem::Kind::Break:
+                if (active) {
+                    active = false;
+                    ignoreMore = true;
+                }
+                break;
+            case SwitchItem::Kind::Code:
+                if (active)
+                    selected.append_range(item.tokens);
+                break;
+        }
+    }
+
+    if (!selected.empty())
+        pushMetaHDLBlockFrame(std::move(selected), token);
     return true;
 }
 

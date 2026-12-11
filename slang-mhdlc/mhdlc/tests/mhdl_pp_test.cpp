@@ -395,3 +395,137 @@ TEST_CASE("unbalanced loop directives are diagnosed", "[mhdl-pp]") {
   CHECK(fixture.hasDiag(slang::diag::MetaHDLUnbalancedDirective));
 }
 
+
+//------------------------------------------------------------------------------
+// Task 13: `switch / `case / `default / `breaksw / `endswitch
+//------------------------------------------------------------------------------
+
+TEST_CASE("`switch selects the matching case", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`let sel = 2
+`switch (`sel)
+`case 0:
+ZERO
+`breaksw
+`case 1:
+ONE
+`breaksw
+`case 2:
+TWO
+`breaksw
+`default:
+OTHER
+`breaksw
+`endswitch
+)",
+                            "switch_basic.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"TWO"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`switch falls back to default", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`let sel = 7
+`switch (`sel)
+`case 0:
+ZERO
+`breaksw
+`default:
+OTHER
+`breaksw
+`endswitch
+)",
+                            "switch_default.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"OTHER"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`switch falls through without `breaksw", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`switch (1)
+`case 0:
+ZERO
+`breaksw
+`case 1:
+ONE
+`case 2:
+TWO
+`breaksw
+`default:
+OTHER
+`endswitch
+)",
+                            "switch_fallthrough.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"ONE", "TWO"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`switch stops after `breaksw", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`switch (1)
+`case 1:
+ONE
+`breaksw
+`case 2:
+TWO
+`breaksw
+`default:
+OTHER
+`endswitch
+)",
+                            "switch_break.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"ONE"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("nested `switch statements", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`switch (1)
+`case 1:
+outer
+`switch (0)
+`case 0:
+inner
+`breaksw
+`default:
+inner_default
+`endswitch
+after
+`breaksw
+`default:
+nope
+`endswitch
+)",
+                            "switch_nested.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"outer", "inner", "after"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`switch evaluates macro case values", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`define A 3
+`switch (`A)
+`case `A:
+matched
+`breaksw
+`default:
+nope
+`endswitch
+)",
+                            "switch_macros.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"matched"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`case outside `switch is diagnosed", "[mhdl-pp]") {
+  PreprocessFixture fixture("`case 1:\nA\n", "switch_unbalanced.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"A"});
+  CHECK(fixture.hasDiag(slang::diag::MetaHDLUnbalancedDirective));
+}
+
+TEST_CASE("`let expansion locations point back to the definition", "[mhdl-pp]") {
+  std::string text = "`let x = 5\nvalue = `x;\n";
+  PreprocessFixture fixture(text, "loc.mhdl");
+  auto tokens = fixture.tokens();
+  REQUIRE(tokens.size() == 4);
+  REQUIRE(tokens[2].rawText() == "5");
+
+  auto& sm = fixture.sourceManager();
+  CHECK(sm.isMacroLoc(tokens[2].location()));
+  CHECK(sm.getExpansionRange(tokens[2].location()).start().offset() == text.find("`x"));
+  CHECK(sm.getFullyOriginalLoc(tokens[2].location()).offset() == text.find("5"));
+}
