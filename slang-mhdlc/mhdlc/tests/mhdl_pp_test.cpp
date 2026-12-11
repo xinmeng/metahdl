@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "slang/diagnostics/PreprocessorDiags.h"
+#include "slang/parsing/MetaHDLDirectives.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/text/SourceManager.h"
 #include "slang/util/BumpAllocator.h"
@@ -95,4 +96,105 @@ TEST_CASE("dialect can be selected by the display name", "[mhdl-pp]") {
   auto tokens = fixture.tokens();
   CHECK(tokens.empty());
   CHECK_FALSE(fixture.hasDiag(slang::diag::UnknownDirective));
+}
+
+//------------------------------------------------------------------------------
+// Task 10: `let and `:: macro value concatenation
+//------------------------------------------------------------------------------
+
+TEST_CASE("manual `let and `:: example", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`define x 2
+`let y = `x ** 10
+`let z = LOG2(`y)
+`let a = CEIL(LOG2(4))
+assign cat_`z::k = 1'b0;
+)",
+                            "let.mhdl");
+  CHECK(fixture.rawTexts() ==
+        std::vector<std::string>{"assign", "cat_10k", "=", "1", "'b", "0", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`let arithmetic operators", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`let a = 2 + 3 * 4
+`let b = (2 + 3) * 4
+`let c = 2 ** 10
+`let d = 10 / 4
+`let e = 10 % 4
+`let f = 7 & 3
+`let g = 1 << 4
+`let h = !0
+`let i = 1 && 0
+`let j = 1 || 0
+`let k = 3 ^ 1
+`let l = 5 > 2
+`let m = 5 <= 5
+a=`a; b=`b; c=`c;
+d=`d; e=`e; f=`f; g=`g;
+h=`h; i=`i; j=`j; k=`k; l=`l; m=`m;
+)",
+                            "let_math.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{
+                                  "a", "=", "14", ";", "b", "=", "20", ";", "c", "=", "1024", ";",
+                                  "d", "=", "2.500000", ";", "e", "=", "2", ";", "f", "=", "3", ";",
+                                  "g", "=", "16", ";", "h", "=", "1", ";", "i", "=", "0", ";",
+                                  "j", "=", "1", ";", "k", "=", "2", ";", "l", "=", "1", ";",
+                                  "m", "=", "1", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`let numeric functions", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`let a = LOG2(10)
+`let b = CEIL(`a)
+`let c = FLOOR(`a)
+`let d = ROUND(`a)
+`let e = ODD(3)
+`let f = EVEN(4)
+`let g = ABS(-7)
+`let h = MAX(2, 5)
+`let i = MIN(2, 5)
+a = `a ;
+b = `b ;
+c = `c ;
+d = `d ;
+e = `e ;
+f = `f ;
+g = `g ;
+h = `h ;
+i = `i ;
+)",
+                            "let_funcs.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"a", "=", "3.321928", ";", "b", "=", "4",
+                                                       ";", "c", "=", "3", ";", "d", "=", "3", ";",
+                                                       "e", "=", "1", ";", "f", "=", "1", ";",
+                                                       "g", "=", "7", ";", "h", "=", "5", ";",
+                                                       "i", "=", "2", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`:: does not paste ordinary SystemVerilog scope", "[mhdl-pp]") {
+  PreprocessFixture fixture("pkg::type_t x;\n", "scope.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"pkg", "::", "type_t", "x", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`let reports undefined variables and bad expressions", "[mhdl-pp]") {
+  PreprocessFixture fixture("`let a = `nope + 1\n", "let_err.mhdl");
+  CHECK(fixture.tokens().empty());
+  CHECK(fixture.hasDiag(slang::diag::MetaHDLInvalidExpression));
+}
+
+TEST_CASE("evalMetaHDLNumber public API", "[mhdl-pp]") {
+  slang::parsing::MacroMap macros;
+  macros.emplace("x", "2");
+  std::string err;
+
+  CHECK(slang::parsing::evalMetaHDLNumber("`x ** 10", macros, &err) == 1024);
+  CHECK(slang::parsing::evalMetaHDLNumber("LOG2(1024)", macros, &err) == 10);
+  // vpp.y gives shifts higher precedence than power and bitwise ops higher
+  // precedence than shifts.
+  CHECK(slang::parsing::evalMetaHDLNumber("2**3<<1", macros, &err) == 64);
+  CHECK(slang::parsing::evalMetaHDLNumber("1<<2&3", macros, &err) == 4);
+  CHECK_FALSE(slang::parsing::evalMetaHDLNumber("1 +", macros, &err));
+  CHECK_FALSE(slang::parsing::evalMetaHDLNumber("`undefined + 1", macros, &err));
 }

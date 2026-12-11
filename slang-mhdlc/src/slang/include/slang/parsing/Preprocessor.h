@@ -207,7 +207,16 @@ private:
     MetaHDLState& metaHDLState();
     bool isMetaHDLBuffer() const;
     bool isMetaHDLAtLineStart(Token token) const;
+    bool isMetaHDLDirectiveName(std::string_view name) const;
     bool handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& trivia);
+    bool expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia);
+    bool handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia);
+    bool readMetaHDLLine(SmallVector<Token>& tokens);
+    void addMetaHDLTrivia(SmallVectorBase<Trivia>& trivia, std::span<const Token> tokens);
+    std::optional<std::string> lookupMetaHDLValue(std::string_view name);
+    std::optional<double> evalMetaHDLTokens(std::span<const Token> tokens, std::string* err);
+    Token createMetaHDLNumberToken(std::string_view text, double value, SourceLocation location,
+                                   const TriviaView& trivia);
     bool nextMetaHDLToken(Token& token);
     Token nextMetaProcessed();
 
