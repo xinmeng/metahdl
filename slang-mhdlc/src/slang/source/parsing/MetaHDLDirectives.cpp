@@ -678,6 +678,11 @@ public:
         size_t index = 0;
         Token directive;
 
+        // Lexer stack depth of the file that contained the directive. The frame
+        // is paused while a deeper source (an `include from the replayed body)
+        // is being lexed so that source's text stays in place.
+        size_t lexerDepth = 0;
+
         // Loop state.
         std::string endDirective;
         std::string variableName;
@@ -798,7 +803,7 @@ Token Preprocessor::nextProcessed() {
     return result;
 }
 
-bool Preprocessor::nextMetaHDLToken(Token& token) {
+bool Preprocessor::nextMetaHDLPushedToken(Token& token) {
     auto& state = metaHDLState();
 
     if (auto expandedToken = state.popExpanded()) {
@@ -810,6 +815,17 @@ bool Preprocessor::nextMetaHDLToken(Token& token) {
         token = *pushed;
         return true;
     }
+
+    return false;
+}
+
+bool Preprocessor::nextMetaHDLToken(Token& token) {
+    auto& state = metaHDLState();
+
+    // A frame is paused while a deeper source (an `include pushed from the
+    // replayed body) is active, so that the included text stays in place.
+    if (!state.frames.empty() && state.frames.back().lexerDepth < lexerStack.size())
+        return false;
 
     while (!state.frames.empty()) {
         auto& frame = state.frames.back();
@@ -1081,7 +1097,24 @@ bool Preprocessor::handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& 
         line.push_back(token);
         readMetaHDLLine(line);
         addMetaHDLTrivia(trivia, line.copy(alloc));
-        addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
+
+        // handleMetaHDLSwitch keeps label / `breaksw tokens that are nested in
+        // an open conditional inside the replayed case code, because slicing
+        // them out would truncate the conditional. Such a token is ordinary
+        // text by the time it is replayed; consume it without a diagnostic.
+        // The switch selection has already been decided, so a conditional
+        // `breaksw does not stop fallthrough into later cases (see the W1
+        // fix round 1 report for the vpp deviation).
+        bool inSwitch = false;
+        for (auto it = state.frames.rbegin(); it != state.frames.rend(); ++it) {
+            if (it->kind == MetaHDLState::Frame::Kind::Switch) {
+                inSwitch = true;
+                break;
+            }
+        }
+
+        if (!inSwitch)
+            addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
         return true;
     }
 
@@ -1184,8 +1217,6 @@ Preprocessor::collectMetaHDLCondBranch(SmallVector<Token>& tokens, Token& termin
 }
 
 bool Preprocessor::handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia) {
-    auto& state = metaHDLState();
-
     SmallVector<Token> expression;
     readMetaHDLLine(expression);
 
@@ -1207,14 +1238,8 @@ bool Preprocessor::handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia)
             taken = (int)*value != 0;
     }
 
-    auto pushBlock = [&state, &token](SmallVector<Token>&& body) {
-        if (body.empty())
-            return;
-        MetaHDLState::Frame frame;
-        frame.kind = MetaHDLState::Frame::Kind::Block;
-        frame.body = std::move(body);
-        frame.directive = token;
-        state.frames.push_back(std::move(frame));
+    auto pushBlock = [this, &token](SmallVector<Token>&& body) {
+        pushMetaHDLBlockFrame(std::move(body), token);
     };
 
     auto addTerminatorTrivia = [this, &trivia](Token terminator) {
@@ -1286,6 +1311,7 @@ void Preprocessor::pushMetaHDLBlockFrame(SmallVector<Token>&& body, Token direct
     frame.kind = MetaHDLState::Frame::Kind::Block;
     frame.body = std::move(body);
     frame.directive = directive;
+    frame.lexerDepth = lexerStack.size();
     state.frames.push_back(std::move(frame));
 }
 
@@ -1510,6 +1536,7 @@ bool Preprocessor::handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia
     frame.stepExpression = std::move(stepExpression);
     frame.stepKind = stepKind;
     frame.iterations = 1;
+    frame.lexerDepth = lexerStack.size();
     state.frames.push_back(std::move(frame));
     return true;
 }
@@ -1554,6 +1581,7 @@ bool Preprocessor::handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& triv
     frame.endDirective = "`endwhile";
     frame.condition = std::move(condition);
     frame.iterations = 1;
+    frame.lexerDepth = lexerStack.size();
     state.frames.push_back(std::move(frame));
     return true;
 }
@@ -1614,11 +1642,36 @@ bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& tri
     };
 
     int depth = 0;
+    // Nesting of open conditional constructs (MetaHDL `if and slang
+    // `ifdef/`ifndef) inside the switch body. A `case/`default/`breaksw inside
+    // an open conditional is not a switch structure token; slicing it out would
+    // truncate the conditional and the replayed `if would then read past
+    // `endswitch looking for its `endif.
+    int condDepth = 0;
     for (size_t i = 0; i < body.size(); i++) {
         Token current = body[i];
+        if (current.kind == TokenKind::Directive) {
+            switch (current.directiveKind()) {
+                case SyntaxKind::IfDefDirective:
+                case SyntaxKind::IfNDefDirective:
+                    condDepth++;
+                    break;
+                case SyntaxKind::EndIfDirective:
+                    if (condDepth > 0)
+                        condDepth--;
+                    break;
+                default:
+                    break;
+            }
+        }
         if (current.kind == TokenKind::Directive &&
             current.directiveKind() == SyntaxKind::MacroUsage && isMetaHDLAtLineStart(current)) {
             std::string_view text = current.valueText();
+            if (text == "`if") {
+                condDepth++;
+                code.push_back(current);
+                continue;
+            }
             if (text == "`switch") {
                 depth++;
                 code.push_back(current);
@@ -1630,7 +1683,7 @@ bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& tri
                 code.push_back(current);
                 continue;
             }
-            if (depth == 0) {
+            if (depth == 0 && condDepth == 0) {
                 if (text == "`case") {
                     flushCode();
                     SwitchItem item;
@@ -1712,8 +1765,17 @@ bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& tri
         }
     }
 
-    if (!selected.empty())
-        pushMetaHDLBlockFrame(std::move(selected), token);
+    if (!selected.empty()) {
+        // Tag the frame as a switch so that structural tokens kept inside a
+        // nested conditional (handled below) can tell they belong to a switch.
+        auto& state = metaHDLState();
+        MetaHDLState::Frame frame;
+        frame.kind = MetaHDLState::Frame::Kind::Switch;
+        frame.body = std::move(selected);
+        frame.directive = token;
+        frame.lexerDepth = lexerStack.size();
+        state.frames.push_back(std::move(frame));
+    }
     return true;
 }
 

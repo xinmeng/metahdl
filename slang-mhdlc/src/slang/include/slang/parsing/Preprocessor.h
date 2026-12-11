@@ -231,6 +231,7 @@ private:
     Token createMetaHDLNumberToken(std::string_view text, double value, SourceLocation location,
                                    const TriviaView& trivia);
     bool nextMetaHDLToken(Token& token);
+    bool nextMetaHDLPushedToken(Token& token);
     Token nextMetaProcessed();
 
     // directive handling methods

@@ -9,21 +9,33 @@
 #include "slang/parsing/MetaHDLDirectives.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/text/SourceManager.h"
+#include "slang/util/Bag.h"
 #include "slang/util/BumpAllocator.h"
+
+#include "test_util.hh"
 
 namespace {
 
+using mhdlctest::TempTree;
+using slang::Bag;
 using slang::BumpAllocator;
 using slang::Diagnostics;
 using slang::SourceManager;
 using slang::parsing::Preprocessor;
+using slang::parsing::PreprocessorOptions;
 using slang::parsing::Token;
 using slang::parsing::TokenKind;
 
 /// Owns the slang objects needed to preprocess one in-memory buffer.
 class PreprocessFixture {
 public:
-  PreprocessFixture(std::string_view text, std::string_view name, bool useLineDirective = false) {
+  PreprocessFixture(std::string_view text, std::string_view name, const Bag& options = {}) {
+    preprocessor_ = std::make_unique<Preprocessor>(sourceManager_, alloc_, diagnostics_, options);
+    buffer_ = sourceManager_.assignText(name, text);
+    preprocessor_->pushSource(buffer_);
+  }
+
+  PreprocessFixture(std::string_view text, std::string_view name, bool useLineDirective) {
     preprocessor_ = std::make_unique<Preprocessor>(sourceManager_, alloc_, diagnostics_);
     if (useLineDirective) {
       preprocessor_->pushSource(text, name);
@@ -297,6 +309,63 @@ TEST_CASE("`if reports invalid expressions", "[mhdl-pp]") {
   CHECK(fixture.hasDiag(slang::diag::MetaHDLInvalidExpression));
 }
 
+TEST_CASE("`ifdef directives in a replayed `if body stay in order", "[mhdl-pp]") {
+  // The terminating `endif of the disabled branch is buffered in
+  // Preprocessor::currentToken by the skip loop; it must be processed before
+  // the next replayed body token or the second `ifdef is treated as nested in
+  // the disabled branch and its taken branch is silently skipped.
+  PreprocessFixture fixture(R"(`define DEFINED
+`if 1
+`ifdef UNDEF
+A
+`endif
+`ifdef DEFINED
+B
+`endif
+C
+`endif
+)",
+                            "replay_ifdef_order.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"B", "C"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("disabled `ifdef in a replayed loop body does not leak branches", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`for (i=1; i<=3; i++)
+`ifdef UNDEFINED
+skipped
+`endif
+K`i;
+`endfor
+)",
+                            "replay_loop_ifdef.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"K1", ";", "K2", ";", "K3", ";"});
+  // A leaked BranchEntry per iteration would surface as a missing `endif at EOF.
+  CHECK_FALSE(fixture.hasDiag(slang::diag::MissingEndIfDirective));
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("nested `if inside `ifdef in a replayed loop body", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`define DEFINED
+`for (i=1; i<=2; i++)
+`ifdef UNDEFINED
+`if 1
+inner_skipped
+`endif
+`endif
+`if 1
+`ifdef DEFINED
+M`i
+`endif
+`endif
+`endfor
+)",
+                            "replay_loop_nested_if.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"M1", "M2"});
+  CHECK_FALSE(fixture.hasDiag(slang::diag::MissingEndIfDirective));
+  CHECK(fixture.diagnostics().empty());
+}
+
 
 
 //------------------------------------------------------------------------------
@@ -393,6 +462,81 @@ TEST_CASE("unbalanced loop directives are diagnosed", "[mhdl-pp]") {
   PreprocessFixture fixture("`endfor\n`endwhile\n", "loop_unbalanced.mhdl");
   CHECK(fixture.tokens().empty());
   CHECK(fixture.hasDiag(slang::diag::MetaHDLUnbalancedDirective));
+}
+
+TEST_CASE("`include in a replayed `if body appears in place", "[mhdl-pp]") {
+  TempTree tree({{"if_inc.mh", "FROM_INCLUDE\n"}});
+  Bag options;
+  PreprocessorOptions ppOptions;
+  ppOptions.additionalIncludePaths.push_back(tree.root());
+  options.set(ppOptions);
+
+  PreprocessFixture fixture(R"(`if 1
+`include "if_inc.mh"
+after
+`endif
+)",
+                            "include_if.mhdl", options);
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"FROM_INCLUDE", "after"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`include in a replayed loop body appears in iteration order", "[mhdl-pp]") {
+  TempTree tree({{"loop_inc.mh", "INC\n"}});
+  Bag options;
+  PreprocessorOptions ppOptions;
+  ppOptions.additionalIncludePaths.push_back(tree.root());
+  options.set(ppOptions);
+
+  PreprocessFixture fixture(R"(`for (i=1; i<=3; i++)
+`include "loop_inc.mh"
+ITER`i
+`endfor
+)",
+                            "include_loop.mhdl", options);
+  CHECK(fixture.rawTexts() ==
+        std::vector<std::string>{"INC", "ITER1", "INC", "ITER2", "INC", "ITER3"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("macros from `include are visible to the rest of the loop body", "[mhdl-pp]") {
+  TempTree tree({{"macro_inc.mh", "`define FROM_INCLUDE 42\nINC\n"}});
+  Bag options;
+  PreprocessorOptions ppOptions;
+  ppOptions.additionalIncludePaths.push_back(tree.root());
+  options.set(ppOptions);
+
+  PreprocessFixture fixture(R"(`for (i=1; i<=2; i++)
+`include "macro_inc.mh"
+VAL`i = `FROM_INCLUDE;
+`endfor
+)",
+                            "include_loop_macro.mhdl", options);
+  CHECK(fixture.rawTexts() ==
+        std::vector<std::string>{"INC", "VAL1", "=", "42", ";", "INC", "VAL2", "=", "42", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`include with MetaHDL directives inside a replayed loop", "[mhdl-pp]") {
+  // The include pushes a source while the loop frame is replaying; the
+  // directives in the included .mhdl file push their own frames at the deeper
+  // lexer depth and must not disturb the loop frame.
+  TempTree tree(
+      {{"body.mhdl", "`if `i == 1\nFIRST\n`else\nSECOND\n`endif\n"}});
+  Bag options;
+  PreprocessorOptions ppOptions;
+  ppOptions.additionalIncludePaths.push_back(tree.root());
+  options.set(ppOptions);
+
+  PreprocessFixture fixture(R"(`for (i=1; i<=2; i++)
+`include "body.mhdl"
+AFTER`i
+`endfor
+)",
+                            "include_loop_mhdl.mhdl", options);
+  CHECK(fixture.rawTexts() ==
+        std::vector<std::string>{"FIRST", "AFTER1", "SECOND", "AFTER2"});
+  CHECK(fixture.diagnostics().empty());
 }
 
 
@@ -515,6 +659,51 @@ TEST_CASE("`case outside `switch is diagnosed", "[mhdl-pp]") {
   PreprocessFixture fixture("`case 1:\nA\n", "switch_unbalanced.mhdl");
   CHECK(fixture.rawTexts() == std::vector<std::string>{"A"});
   CHECK(fixture.hasDiag(slang::diag::MetaHDLUnbalancedDirective));
+}
+
+TEST_CASE("`breaksw inside a MetaHDL `if does not desynchronize `switch", "[mhdl-pp]") {
+  // Slicing has to track MetaHDL `if nesting: otherwise the `breaksw truncates
+  // the case body in the middle of the `if, and the replayed `if runs past the
+  // `endswitch looking for its `endif and discards the rest of the file.
+  PreprocessFixture fixture(R"(`let X = 1
+`switch (1)
+`case 1:
+ONE
+`if `X
+`breaksw
+`endif
+AFTER_IF
+`breaksw
+`default:
+OTHER
+`endswitch
+CODE_AFTER_SWITCH
+)",
+                            "switch_if_break.mhdl");
+  CHECK(fixture.rawTexts() ==
+        std::vector<std::string>{"ONE", "AFTER_IF", "CODE_AFTER_SWITCH"});
+  CHECK_FALSE(fixture.hasDiag(slang::diag::MetaHDLMissingEndDirective));
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("nested `if `case labels stay inside the `switch body", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`switch (1)
+`case 1:
+`if 0
+`case 99:
+NOPE
+`endif
+MATCHED
+`breaksw
+`default:
+OTHER
+`endswitch
+AFTER
+)",
+                            "switch_if_case.mhdl");
+  // The nested label is not a switch label and is dropped with the untaken `if.
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"MATCHED", "AFTER"});
+  CHECK(fixture.diagnostics().empty());
 }
 
 TEST_CASE("`let expansion locations point back to the definition", "[mhdl-pp]") {

@@ -549,19 +549,23 @@ Token Preprocessor::handleDirectives(Token token) {
 }
 
 Token Preprocessor::nextRaw() {
-    // MetaHDL replay buffers (loop bodies, expanded directive values) take
-    // priority over everything else.
-    if (metaState) {
-        Token metaToken;
-        if (nextMetaHDLToken(metaToken))
-            return metaToken;
-    }
+    // Tokens that have already been taken from the stream (lookahead, macro
+    // expansions, MetaHDL replay state) must be handed back before reading
+    // anything new. In particular, slang's disabled branch skip loop leaves the
+    // terminating `elsif`/`else`/`endif` directive in currentToken; that
+    // directive has to be processed before the next replayed MetaHDL token, or
+    // conditionals inside a replayed body go out of sync.
+    auto nextBuffered = [&]() -> std::optional<Token> {
+        // it's possible we have a token buffered from looking ahead when handling a directive
+        if (currentToken)
+            return std::exchange(currentToken, Token());
 
-    // it's possible we have a token buffered from looking ahead when handling a directive
-    if (currentToken)
-        return std::exchange(currentToken, Token());
+        if (metaState) {
+            Token metaToken;
+            if (nextMetaHDLPushedToken(metaToken))
+                return metaToken;
+        }
 
-    auto getNext = [&] {
         // if we are expandeding a macro we'll have tokens from that to return
         if (currentMacroToken) {
             auto result = *currentMacroToken;
@@ -573,6 +577,23 @@ Token Preprocessor::nextRaw() {
             return result;
         }
 
+        // MetaHDL replay frames (directive bodies). Frames suspend themselves
+        // while a source pushed from the replayed body (an `include) is being
+        // lexed, so the included text appears in place and macros it defines
+        // are visible to the remainder of the body.
+        if (metaState) {
+            Token metaToken;
+            if (nextMetaHDLToken(metaToken))
+                return metaToken;
+        }
+
+        return std::nullopt;
+    };
+
+    if (auto buffered = nextBuffered())
+        return *buffered;
+
+    auto getNext = [&] {
         SLANG_ASSERT(!lexerStack.empty());
         return lexerStack.back()->lex(keywordVersionStack.back().version);
     };
@@ -608,10 +629,20 @@ Token Preprocessor::nextRaw() {
     };
 
     appendTrivia(token);
-    do {
+    while (true) {
+        // Popping the include can expose buffered tokens again (for instance the
+        // meta state continues a replay frame that paused for the include).
+        if (auto buffered = nextBuffered()) {
+            token = *buffered;
+            appendTrivia(token);
+            break;
+        }
+
         token = getNext();
         appendTrivia(token);
-    } while (token.kind == TokenKind::EndOfFile && !popSource());
+        if (token.kind != TokenKind::EndOfFile || popSource())
+            break;
+    }
 
     // Ensure EoL at the end of trivia to prevent inlining issues
     if (trivia.empty() || trivia.back().kind != TriviaKind::EndOfLine)
