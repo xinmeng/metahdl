@@ -214,8 +214,17 @@ private:
     bool expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia);
+    bool handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia);
+    bool handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& trivia);
     MetaHDLCondTerm collectMetaHDLCondBranch(SmallVector<Token>& tokens, Token& terminator,
                                              bool allowElse);
+    bool collectMetaHDLLoopBody(SmallVector<Token>& tokens, std::string_view keyword,
+                                std::string_view endKeyword, Token directive);
+    bool readMetaHDLParenthesized(SmallVector<Token>& inner, std::string_view directiveName,
+                                  Token directive);
+    bool advanceMetaHDLLoop(size_t frameIndex);
+    void setMetaHDLVariable(std::string_view name, double value, SourceLocation definitionLoc);
+    void pushMetaHDLBlockFrame(SmallVector<Token>&& body, Token directive);
     bool readMetaHDLLine(SmallVector<Token>& tokens);
     void addMetaHDLTrivia(SmallVectorBase<Trivia>& trivia, std::span<const Token> tokens);
     std::optional<std::string> lookupMetaHDLValue(std::string_view name);

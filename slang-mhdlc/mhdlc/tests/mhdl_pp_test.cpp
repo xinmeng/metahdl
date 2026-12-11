@@ -298,3 +298,100 @@ TEST_CASE("`if reports invalid expressions", "[mhdl-pp]") {
 }
 
 
+
+//------------------------------------------------------------------------------
+// Task 12: `for / `while
+//------------------------------------------------------------------------------
+
+TEST_CASE("`for replays the body for each value", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`for (i=1; `i<=3; i++)
+A_`i;
+`endfor
+)",
+                            "for_basic.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"A_1", ";", "A_2", ";", "A_3", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`for supports compound and expression steps", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`for (i=0; i<8; i+=2)
+B`i
+`endfor
+`for (j=2; `j>0; j=j-1)
+C`j
+`endfor
+)",
+                            "for_steps.mhdl");
+  CHECK(fixture.rawTexts() ==
+        std::vector<std::string>{"B0", "B2", "B4", "B6", "C2", "C1"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("nested `for loops", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`for (i=1; `i<=2; i++)
+`for (j=1; `j<=2; j++)
+X`i`j
+`endfor
+`endfor
+)",
+                            "for_nested.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"X11", "X12", "X21", "X22"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`for and `let match the manual arbiter pattern", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`define SLV_NUM 3
+`for (i=1; `i<=`SLV_NUM; i++)
+`let j = `i + 1
+`if `i != `SLV_NUM
+SLAVE_`i -> SLAVE_`j;
+`else
+SLAVE_`i -> SLAVE_1;
+`endif
+`endfor
+)",
+                            "for_arb.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{
+                                  "SLAVE_1", "->", "SLAVE_2", ";",
+                                  "SLAVE_2", "->", "SLAVE_3", ";",
+                                  "SLAVE_3", "->", "SLAVE_1", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`while loops with a decrementing counter", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`let n = 3
+`while (`n > 0)
+W`n
+`let n = `n - 1
+`endwhile
+)",
+                            "while_basic.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"W3", "W2", "W1"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`for keeps body token source locations", "[mhdl-pp]") {
+  std::string text = "`for (i=1; `i<=3; i++)\nmarker\n`endfor\n";
+  PreprocessFixture fixture(text, "for_locs.mhdl");
+  auto tokens = fixture.tokens();
+  REQUIRE(tokens.size() == 3);
+  const size_t expectedOffset = text.find("marker");
+  for (const auto& token : tokens) {
+    CHECK(token.rawText() == "marker");
+    CHECK(token.location().offset() == expectedOffset);
+  }
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`while enforces the iteration limit", "[mhdl-pp]") {
+  PreprocessFixture fixture("`while (1)\n`endwhile\n", "while_limit.mhdl");
+  CHECK(fixture.tokens().empty());
+  CHECK(fixture.hasDiag(slang::diag::MetaHDLLoopLimit));
+}
+
+TEST_CASE("unbalanced loop directives are diagnosed", "[mhdl-pp]") {
+  PreprocessFixture fixture("`endfor\n`endwhile\n", "loop_unbalanced.mhdl");
+  CHECK(fixture.tokens().empty());
+  CHECK(fixture.hasDiag(slang::diag::MetaHDLUnbalancedDirective));
+}
+

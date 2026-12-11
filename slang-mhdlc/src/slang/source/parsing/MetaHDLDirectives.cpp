@@ -505,6 +505,72 @@ bool isMetaHDLIfKeyword(Token token) {
            token.directiveKind() == SyntaxKind::MacroUsage && token.valueText() == "`if";
 }
 
+/// Extracts the contents of a parenthesized directive header from a single line.
+bool extractParenthesized(std::span<const Token> line, SmallVector<Token>& inner,
+                          std::string& err) {
+    size_t index = 0;
+    if (index >= line.size() || line[index].kind != TokenKind::OpenParenthesis) {
+        err = "expected '('";
+        return false;
+    }
+
+    int depth = 0;
+    for (index++; index < line.size(); index++) {
+        Token token = line[index];
+        if (token.kind == TokenKind::OpenParenthesis) {
+            depth++;
+        }
+        else if (token.kind == TokenKind::CloseParenthesis) {
+            if (depth == 0)
+                return true;
+            depth--;
+        }
+        inner.push_back(token);
+    }
+
+    err = "missing ')'";
+    return false;
+}
+
+/// Splits the `for header at top-level semicolons into init / cond / step.
+bool splitForHeader(std::span<const Token> header, SmallVector<Token>& init,
+                    SmallVector<Token>& condition, SmallVector<Token>& step, std::string& err) {
+    int depth = 0;
+    SmallVector<Token>* current = &init;
+    for (Token token : header) {
+        switch (token.kind) {
+            case TokenKind::OpenParenthesis:
+                depth++;
+                break;
+            case TokenKind::CloseParenthesis:
+                depth--;
+                break;
+            case TokenKind::Semicolon:
+                if (depth == 0) {
+                    if (current == &init)
+                        current = &condition;
+                    else if (current == &condition)
+                        current = &step;
+                    else {
+                        err = "too many ';' in for header";
+                        return false;
+                    }
+                    continue;
+                }
+                break;
+            default:
+                break;
+        }
+        current->push_back(token);
+    }
+
+    if (current != &step) {
+        err = "expected 'init; cond; step' in for header";
+        return false;
+    }
+    return true;
+}
+
 struct FileExtent {
     SourceLocation start;
     SourceLocation end;
@@ -605,11 +671,20 @@ public:
     // frame is drained first, then popped and the outer frame continues.
     struct Frame {
         enum class Kind { Block, For, While, Switch };
+        enum class StepKind { None, Increment, Decrement, AddAssign, SubAssign, Assign };
 
         Kind kind = Kind::Block;
         SmallVector<Token> body;
         size_t index = 0;
         Token directive;
+
+        // Loop state.
+        std::string endDirective;
+        std::string variableName;
+        SmallVector<Token> condition;
+        SmallVector<Token> stepExpression;
+        StepKind stepKind = StepKind::None;
+        uint64_t iterations = 0;
     };
 
     SmallVector<Frame> frames;
@@ -727,7 +802,17 @@ bool Preprocessor::nextMetaHDLToken(Token& token) {
             token = frame.body[frame.index++];
             return true;
         }
-        state.frames.pop_back();
+
+        if (frame.kind == MetaHDLState::Frame::Kind::Block ||
+            frame.kind == MetaHDLState::Frame::Kind::Switch) {
+            state.frames.pop_back();
+            continue;
+        }
+
+        if (!advanceMetaHDLLoop(state.frames.size() - 1)) {
+            state.frames.pop_back();
+            continue;
+        }
     }
 
     return false;
@@ -950,6 +1035,8 @@ bool Preprocessor::handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& 
     if (token.kind != TokenKind::Directive || token.directiveKind() != SyntaxKind::MacroUsage)
         return false;
 
+    auto& state = metaHDLState();
+
     std::string_view text = token.valueText();
     if (text.empty() || text[0] != '`')
         return false;
@@ -964,6 +1051,42 @@ bool Preprocessor::handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& 
 
     if (name == "if")
         return handleMetaHDLIf(token, trivia);
+
+    if (name == "for")
+        return handleMetaHDLFor(token, trivia);
+
+    if (name == "while")
+        return handleMetaHDLWhile(token, trivia);
+
+    if (name == "endfor" || name == "endwhile") {
+        SmallVector<Token> endTokens;
+        endTokens.push_back(token);
+        addMetaHDLTrivia(trivia, endTokens.copy(alloc));
+
+        if (!state.frames.empty()) {
+            auto& frame = state.frames.back();
+            bool matches = (frame.kind == MetaHDLState::Frame::Kind::For && name == "endfor") ||
+                           (frame.kind == MetaHDLState::Frame::Kind::While &&
+                            name == "endwhile");
+            if (matches && frame.index >= frame.body.size()) {
+                if (!advanceMetaHDLLoop(state.frames.size() - 1))
+                    state.frames.pop_back();
+                return true;
+            }
+        }
+
+        addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
+        return true;
+    }
+
+    if (name == "endswitch") {
+        SmallVector<Token> line;
+        line.push_back(token);
+        readMetaHDLLine(line);
+        addMetaHDLTrivia(trivia, line.copy(alloc));
+        addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
+        return true;
+    }
 
     // Directives implemented by later tasks still need to be consumed so that
     // .mhdl buffers don't report them as unknown directives.
@@ -1124,6 +1247,287 @@ bool Preprocessor::handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia)
     if (!selected.empty())
         pushBlock(std::move(selected));
 
+    return true;
+}
+
+void Preprocessor::pushMetaHDLBlockFrame(SmallVector<Token>&& body, Token directive) {
+    if (body.empty())
+        return;
+
+    auto& state = metaHDLState();
+    MetaHDLState::Frame frame;
+    frame.kind = MetaHDLState::Frame::Kind::Block;
+    frame.body = std::move(body);
+    frame.directive = directive;
+    state.frames.push_back(std::move(frame));
+}
+
+void Preprocessor::setMetaHDLVariable(std::string_view name, double value,
+                                      SourceLocation definitionLoc) {
+    auto& state = metaHDLState();
+
+    MetaHDLState::Variable variable;
+    variable.text = formatMetaHDLNumber(value);
+    variable.value = std::strtod(variable.text.c_str(), nullptr);
+    variable.definitionLoc = definitionLoc;
+    state.variables[std::string(name)] = std::move(variable);
+}
+
+bool Preprocessor::collectMetaHDLLoopBody(SmallVector<Token>& tokens, std::string_view keyword,
+                                          std::string_view endKeyword, Token directive) {
+    auto& state = metaHDLState();
+    std::string openDirective = "`" + std::string(keyword);
+    std::string closeDirective = "`" + std::string(endKeyword);
+
+    int depth = 0;
+    while (true) {
+        Token next = nextRaw();
+        if (next.kind == TokenKind::EndOfFile) {
+            state.pushBack(next);
+            addDiag(diag::MetaHDLMissingEndDirective, directive.range()) << endKeyword;
+            return false;
+        }
+
+        if (next.kind == TokenKind::Directive && next.directiveKind() == SyntaxKind::MacroUsage &&
+            isMetaHDLAtLineStart(next)) {
+            std::string_view text = next.valueText();
+            if (text == openDirective) {
+                depth++;
+            }
+            else if (text == closeDirective) {
+                if (depth == 0) {
+                    // Keep the terminator in the body so that directive line
+                    // reads stop at the iteration boundary instead of pulling
+                    // tokens from the next iteration.
+                    tokens.push_back(next);
+                    return true;
+                }
+                depth--;
+            }
+        }
+
+        tokens.push_back(next);
+    }
+}
+
+bool Preprocessor::advanceMetaHDLLoop(size_t frameIndex) {
+    auto& state = metaHDLState();
+    auto& frame = state.frames[frameIndex];
+
+    std::string err;
+    if (frame.kind == MetaHDLState::Frame::Kind::For) {
+        auto variable = state.variables.find(frame.variableName);
+        double value = variable == state.variables.end() ? 0.0 : variable->second.value;
+        SourceLocation definitionLoc = variable == state.variables.end()
+                                           ? frame.directive.location()
+                                           : variable->second.definitionLoc;
+
+        using StepKind = MetaHDLState::Frame::StepKind;
+        switch (frame.stepKind) {
+            case StepKind::Increment:
+                value += 1.0;
+                break;
+            case StepKind::Decrement:
+                value -= 1.0;
+                break;
+            case StepKind::AddAssign:
+            case StepKind::SubAssign:
+            case StepKind::Assign: {
+                auto stepValue = evalMetaHDLTokens(frame.stepExpression, &err);
+                if (!stepValue) {
+                    addDiag(diag::MetaHDLInvalidExpression, frame.directive.range()) << err;
+                    return false;
+                }
+                if (frame.stepKind == StepKind::AddAssign)
+                    value += *stepValue;
+                else if (frame.stepKind == StepKind::SubAssign)
+                    value -= *stepValue;
+                else
+                    value = *stepValue;
+                break;
+            }
+            case StepKind::None:
+                break;
+        }
+
+        setMetaHDLVariable(frame.variableName, value, definitionLoc);
+    }
+
+    auto condition = evalMetaHDLTokens(frame.condition, &err);
+    if (!condition) {
+        addDiag(diag::MetaHDLInvalidExpression, frame.directive.range()) << err;
+        return false;
+    }
+    if ((int)*condition == 0)
+        return false;
+
+    if (++frame.iterations > (uint64_t)MetaHDLLoopLimit) {
+        addDiag(diag::MetaHDLLoopLimit, frame.directive.range()) << (int64_t)MetaHDLLoopLimit;
+        return false;
+    }
+
+    frame.index = 0;
+    return true;
+}
+
+bool Preprocessor::handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia) {
+    auto& state = metaHDLState();
+
+    SmallVector<Token> line;
+    readMetaHDLLine(line);
+
+    SmallVector<Token> headerTrivia;
+    headerTrivia.push_back(token);
+    headerTrivia.append_range(line);
+    addMetaHDLTrivia(trivia, headerTrivia.copy(alloc));
+
+    std::string err;
+    SmallVector<Token> inner;
+    bool headerOk = extractParenthesized(line, inner, err);
+    if (!headerOk)
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+
+    SmallVector<Token> init;
+    SmallVector<Token> condition;
+    SmallVector<Token> step;
+    if (headerOk && !splitForHeader(inner, init, condition, step, err)) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+        headerOk = false;
+    }
+
+    std::string variableName;
+    SmallVector<Token> initExpression;
+    bool initOk = false;
+    if (headerOk && init.size() >= 2 && init[0].kind == TokenKind::Identifier &&
+        init[1].kind == TokenKind::Equals) {
+        variableName = std::string(init[0].rawText());
+        initExpression.append_range(std::span<const Token>(init).subspan(2));
+        initOk = true;
+    }
+    else if (headerOk) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range())
+            << std::string_view("expected 'identifier = expression' as the for initializer");
+        headerOk = false;
+    }
+
+    // Parse the step before consuming the loop body so all validation happens
+    // while the raw stream is still positioned where we expect.
+    using StepKind = MetaHDLState::Frame::StepKind;
+    StepKind stepKind = StepKind::None;
+    SmallVector<Token> stepExpression;
+    if (headerOk) {
+        if (step.size() >= 2 && step[0].kind == TokenKind::Identifier) {
+            switch (step[1].kind) {
+                case TokenKind::DoublePlus:
+                    stepKind = StepKind::Increment;
+                    break;
+                case TokenKind::DoubleMinus:
+                    stepKind = StepKind::Decrement;
+                    break;
+                case TokenKind::PlusEqual:
+                    stepKind = StepKind::AddAssign;
+                    break;
+                case TokenKind::MinusEqual:
+                    stepKind = StepKind::SubAssign;
+                    break;
+                case TokenKind::Equals:
+                    stepKind = StepKind::Assign;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        if (stepKind == StepKind::None) {
+            addDiag(diag::MetaHDLInvalidExpression, token.range())
+                << std::string_view("unsupported for loop step");
+            headerOk = false;
+        }
+        else if (stepKind == StepKind::AddAssign || stepKind == StepKind::SubAssign ||
+                 stepKind == StepKind::Assign) {
+            stepExpression.append_range(std::span<const Token>(step).subspan(2));
+        }
+    }
+
+    SmallVector<Token> body;
+    bool bodyOk = collectMetaHDLLoopBody(body, "for", "endfor", token);
+    if (!bodyOk)
+        return true;
+
+    if (!headerOk || !initOk)
+        return true;
+
+    auto initValue = evalMetaHDLTokens(initExpression, &err);
+    if (!initValue) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+        return true;
+    }
+
+    setMetaHDLVariable(variableName, *initValue, init[0].location());
+
+    auto conditionValue = evalMetaHDLTokens(condition, &err);
+    if (!conditionValue) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+        return true;
+    }
+    if ((int)*conditionValue == 0)
+        return true;
+
+    MetaHDLState::Frame frame;
+    frame.kind = MetaHDLState::Frame::Kind::For;
+    frame.body = std::move(body);
+    frame.directive = token;
+    frame.endDirective = "`endfor";
+    frame.variableName = std::move(variableName);
+    frame.condition = std::move(condition);
+    frame.stepExpression = std::move(stepExpression);
+    frame.stepKind = stepKind;
+    frame.iterations = 1;
+    state.frames.push_back(std::move(frame));
+    return true;
+}
+
+bool Preprocessor::handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& trivia) {
+    auto& state = metaHDLState();
+
+    SmallVector<Token> line;
+    readMetaHDLLine(line);
+
+    SmallVector<Token> headerTrivia;
+    headerTrivia.push_back(token);
+    headerTrivia.append_range(line);
+    addMetaHDLTrivia(trivia, headerTrivia.copy(alloc));
+
+    std::string err;
+    SmallVector<Token> condition;
+    bool headerOk = extractParenthesized(line, condition, err);
+    if (!headerOk)
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+
+    SmallVector<Token> body;
+    bool bodyOk = collectMetaHDLLoopBody(body, "while", "endwhile", token);
+    if (!bodyOk)
+        return true;
+
+    if (!headerOk)
+        return true;
+
+    auto conditionValue = evalMetaHDLTokens(condition, &err);
+    if (!conditionValue) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+        return true;
+    }
+    if ((int)*conditionValue == 0)
+        return true;
+
+    MetaHDLState::Frame frame;
+    frame.kind = MetaHDLState::Frame::Kind::While;
+    frame.body = std::move(body);
+    frame.directive = token;
+    frame.endDirective = "`endwhile";
+    frame.condition = std::move(condition);
+    frame.iterations = 1;
+    state.frames.push_back(std::move(frame));
     return true;
 }
 
