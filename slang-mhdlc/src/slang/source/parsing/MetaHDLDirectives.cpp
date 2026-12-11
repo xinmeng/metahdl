@@ -1015,7 +1015,7 @@ Token Preprocessor::createMetaHDLNumberToken(std::string_view rawText, double va
 
     auto intValue = (uint64_t)(int64_t)value;
     return Token(alloc, TokenKind::IntegerLiteral, trivia, text, location,
-                 SVInt(32, intValue, true));
+                 SVInt(64, intValue, true));
 }
 
 bool Preprocessor::readMetaHDLLine(SmallVector<Token>& tokens) {
@@ -1736,8 +1736,23 @@ bool Preprocessor::expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& triv
 
     SourceLocation expansionLoc =
         sourceManager.createExpansionLoc(variable->second.definitionLoc, token.range(), name);
-    state.pushExpanded(createMetaHDLNumberToken(variable->second.text, variable->second.value,
-                                                expansionLoc, token.trivia()));
+
+    std::string_view valueText = variable->second.text;
+    if (!valueText.empty() && valueText.front() == '-') {
+        // Emit a separate minus token, matching what the lexer would produce
+        // for the negative number text.
+        char* mem = (char*)alloc.allocate(1, 1);
+        mem[0] = '-';
+        state.pushExpanded(Token(alloc, TokenKind::Minus, token.trivia(), std::string_view(mem, 1),
+                                 expansionLoc));
+        state.pushExpanded(createMetaHDLNumberToken(valueText.substr(1),
+                                                    std::fabs(variable->second.value),
+                                                    expansionLoc, TriviaView()));
+    }
+    else {
+        state.pushExpanded(createMetaHDLNumberToken(valueText, variable->second.value,
+                                                    expansionLoc, token.trivia()));
+    }
 
     (void)trivia;
     return true;

@@ -529,3 +529,9 @@ TEST_CASE("`let expansion locations point back to the definition", "[mhdl-pp]") 
   CHECK(sm.getExpansionRange(tokens[2].location()).start().offset() == text.find("`x"));
   CHECK(sm.getFullyOriginalLoc(tokens[2].location()).offset() == text.find("5"));
 }
+
+TEST_CASE("negative `let values expand as minus plus magnitude", "[mhdl-pp]") {
+  PreprocessFixture fixture("`let n = -3\nv = `n ;\n", "let_negative.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"v", "=", "-", "3", ";"});
+  CHECK(fixture.diagnostics().empty());
+}
