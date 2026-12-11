@@ -565,6 +565,11 @@ AnnotateMacros = 1 << 5
 - [ ] 重新生成 DWC 测试报告，纳入单根修复和宏注解结果。
 - [ ] 为 workbook 中的命令建立可执行脚本，减少手工步骤。
 
+** RTL 阅读能力
+- [ ] 开发 Driver 追踪脚本：输入信号（可精确到 bit），用 `drivers -> fan_in -> where`
+      找出精确驱动逻辑，并从 fan_in 中提取驱动该信号的 `assign` 与 `always` 语句块。
+- [ ] 开发 RTL 阅读 SKILL：逐块阅读 RTL（`assign`/`always`/`generate` 等），总结每块的功能。
+
 * 风险与注意事项
 
 - **重复 elaboration**：pyslang 每个进程独立 parse/elaborate；逐模块调用会重复展开 673 个文件，成本高。
