@@ -124,6 +124,69 @@ TEST_CASE("MetaHDL file body is parsed as a single implicit module", "[mhdl-pars
     CHECK(f.print(cu) == text);
 }
 
+TEST_CASE("MetaHDL ff blocks parse items with and without reset values",
+          "[mhdl-parser][ff]") {
+    std::string text =
+        "ff;\n"
+        "  a_ff, a;\n"
+        "  b_ff, b, 1'b0;\n"
+        "endff\n";
+    ParseFixture f(text, "ff.mhdl");
+    auto& cu = f.parseMetaHDL();
+
+    REQUIRE(f.diagnostics().empty());
+    REQUIRE(cu.members.size() == 1);
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFFStatement);
+
+    auto& ff = module.members[0]->as<MetaHDLFFStatementSyntax>();
+    CHECK(ff.keyword.kind == TokenKind::FFKeyword);
+    CHECK(!ff.clock);
+    CHECK(!ff.reset);
+    REQUIRE(ff.items.size() == 2);
+    CHECK(ff.items[0]->target->kind == SyntaxKind::IdentifierName);
+    CHECK(ff.items[0]->expr->kind == SyntaxKind::IdentifierName);
+    CHECK(ff.items[0]->resetValue == nullptr);
+    CHECK(ff.items[1]->resetValue != nullptr);
+    CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL ff blocks parse explicit clock and reset", "[mhdl-parser][ff]") {
+    std::string text =
+        "ff clk_a, clk_a_rst_n;\n"
+        "  a_ff, a, 1'b0;\n"
+        "  b_ff, b;\n"
+        "  c_ff, a_ff & b_ff, 1'b0;\n"
+        "endff\n";
+    ParseFixture f(text, "ff_clock.mhdl");
+    auto& cu = f.parseMetaHDL();
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    auto& ff = module.members[0]->as<MetaHDLFFStatementSyntax>();
+    CHECK(ff.clock.valueText() == "clk_a");
+    CHECK(ff.reset.valueText() == "clk_a_rst_n");
+    REQUIRE(ff.items.size() == 3);
+    CHECK(ff.items[0]->resetValue != nullptr);
+    CHECK(ff.items[1]->resetValue == nullptr);
+    CHECK(ff.items[2]->expr->kind == SyntaxKind::BinaryAndExpression);
+    CHECK(ff.items[2]->resetValue != nullptr);
+    CHECK(f.print(cu) == text);
+
+    // A clock without a reset is also valid.
+    ParseFixture clockOnly("ff clk_a;\n  a_ff, a;\nendff\n", "ff_clk_only.mhdl");
+    auto& clockCu = clockOnly.parseMetaHDL();
+    REQUIRE(clockOnly.diagnostics().empty());
+    auto& clockFf = clockCu.members[0]
+                        ->as<MetaHDLModuleSyntax>()
+                        .members[0]
+                        ->as<MetaHDLFFStatementSyntax>();
+    CHECK(clockFf.clock.valueText() == "clk_a");
+    CHECK(!clockFf.reset);
+}
+
 TEST_CASE("MetaHDL keywords remain identifiers in .sv files", "[mhdl-parser][keywords]") {
     // `ff` and `goto` are ordinary identifiers in standard SV, both as
     // declarations and as expressions.
