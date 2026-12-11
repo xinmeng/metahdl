@@ -404,6 +404,8 @@ private:
       }
       case BlockIR::Kind::FSM: {
         auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
+        const auto kind = block.syntax->kind;
+        (void)kind;
         const auto keyword = fsm.keyword.location();
         if (fsm.clock)
           graph_.addSink(std::string(fsm.clock.valueText()), fsm.clock.location());
