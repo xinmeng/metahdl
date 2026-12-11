@@ -106,6 +106,8 @@ void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl) {
       info.isInterface = true;
       info.direction = PortDir::Interface;
       info.modport = modport;
+      if (header.nameOrKeyword.kind != parsing::TokenKind::InterfaceKeyword)
+        info.typeText = std::string(header.nameOrKeyword.valueText());
       info.declarator = declarator;
       info.member = &decl;
       info.location = declarator->name.location();
@@ -606,6 +608,32 @@ std::unique_ptr<Scope> createSubroutineScope(const FunctionDeclarationSyntax& su
     }
   }
   return scope;
+}
+
+namespace {
+
+void appendCompact(const SyntaxNode& node, std::string& out) {
+  for (uint32_t i = 0; i < node.getChildCount(); i++) {
+    if (auto* child = node.childNode(i)) {
+      appendCompact(*child, out);
+      continue;
+    }
+    const parsing::Token token = node.childToken(i);
+    if (token.kind == parsing::TokenKind::Unknown || token.isMissing() ||
+        token.rawText().empty())
+      continue;
+    if (!out.empty() && out.back() != ' ')
+      out.push_back(' ');
+    out += token.rawText();
+  }
+}
+
+} // namespace
+
+std::string printCompact(const SyntaxNode& node) {
+  std::string result;
+  appendCompact(node, result);
+  return result;
 }
 
 } // namespace mhdlc::infer

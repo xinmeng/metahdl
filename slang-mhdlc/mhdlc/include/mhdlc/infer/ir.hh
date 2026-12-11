@@ -134,6 +134,8 @@ struct DeclIR {
   mhdlc::PortDir direction = mhdlc::PortDir::Input;
   bool isInterface = false;
   std::string modport;
+  /// Type text for interface ports (the interface type name).
+  std::string typeText;
   const slang::syntax::DataTypeSyntax* type = nullptr;
   const slang::syntax::DeclaratorSyntax* declarator = nullptr;
   const slang::syntax::MemberSyntax* member = nullptr;
@@ -253,5 +255,12 @@ std::unique_ptr<Scope> createStatementScope(const slang::syntax::StatementSyntax
 /// Creates the procedure scope for a function/task body.
 std::unique_ptr<Scope> createSubroutineScope(
     const slang::syntax::FunctionDeclarationSyntax& subroutine, const Scope& parent);
+
+/// Prints @a node with no trivia and a single space between tokens.
+///
+/// Used for text that must be synthesized without a SourceManager (oracle
+/// module text, width/range text). The output is always lexically separated so
+/// adjacent identifiers cannot merge.
+std::string printCompact(const slang::syntax::SyntaxNode& node);
 
 } // namespace mhdlc::infer

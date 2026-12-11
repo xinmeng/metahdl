@@ -1,0 +1,66 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "mhdlc/infer/diagnostics.hh"
+#include "mhdlc/infer/ir.hh"
+#include "mhdlc/infer/net_graph.hh"
+#include "mhdlc/module_db.hh"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/text/SourceLocation.h"
+
+namespace mhdlc::infer {
+
+/// A module-level signal after direction (and later width) inference.
+struct InferredSignal {
+  std::string name;
+  mhdlc::PortDir direction = mhdlc::PortDir::NonPort;
+  /// Deterministic, human-readable source locations ("<offset>") of the
+  /// drivers/sinks of this signal, sorted and deduplicated.
+  std::vector<std::string> drivers;
+  std::vector<std::string> sinks;
+  bool explicitDirection = false;
+  bool isInterface = false;
+  slang::SourceLocation location;
+};
+
+/// A port of the inferred module.
+struct InferredPort {
+  std::string name;
+  mhdlc::PortInfo info;
+  std::vector<std::string> drivers;
+  std::vector<std::string> sinks;
+};
+
+/// Result of inferring one MetaHDL module.
+struct InferredModule {
+  /// Interface of the module after inference. Ports and parameters are sorted
+  /// by name (ports) / declaration order (parameters).
+  mhdlc::ModuleInterface iface;
+  /// Every module-level signal, sorted by name.
+  std::vector<InferredSignal> signals;
+  /// Ports only, sorted by name.
+  std::vector<InferredPort> ports;
+  /// Structured diagnostics, sorted by source location. Inference never throws
+  /// for user errors; callers decide how to report them.
+  std::vector<Diagnostic> diagnostics;
+  /// The module IR the result was built from (moved out of the pipeline).
+  ModuleIR ir;
+  /// True when `metahdl + portchk;` was in effect.
+  bool portCheck = false;
+
+  const InferredSignal* findSignal(std::string_view name) const;
+  const InferredPort* findPort(std::string_view name) const;
+};
+
+/// Runs the inference engine over an implicit MetaHDL module body.
+///
+/// This is the W3 entry point consumed by W4 lowering. ModuleDB is queried for
+/// instantiated module interfaces; missing modules produce a warning and are
+/// treated as opaque.
+InferredModule inferModule(const slang::syntax::MetaHDLModuleSyntax& unit,
+                           const std::string& moduleName, const mhdlc::ModuleDB& db);
+
+} // namespace mhdlc::infer

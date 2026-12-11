@@ -1,0 +1,951 @@
+#include "mhdlc/infer/net_graph.hh"
+
+#include <algorithm>
+#include <cctype>
+#include <optional>
+#include <regex>
+#include <string>
+#include <utility>
+
+#include "mhdlc/module_db.hh"
+
+namespace mhdlc::infer {
+namespace {
+
+using namespace slang;
+using namespace slang::syntax;
+
+const ModuleInterface* lookupModule(const ModuleDB& db, std::string_view name) {
+  return const_cast<ModuleDB&>(db).find(name);
+}
+
+bool isAssignmentKind(SyntaxKind kind) {
+  switch (kind) {
+    case SyntaxKind::AssignmentExpression:
+    case SyntaxKind::NonblockingAssignmentExpression:
+    case SyntaxKind::AddAssignmentExpression:
+    case SyntaxKind::SubtractAssignmentExpression:
+    case SyntaxKind::MultiplyAssignmentExpression:
+    case SyntaxKind::DivideAssignmentExpression:
+    case SyntaxKind::ModAssignmentExpression:
+    case SyntaxKind::AndAssignmentExpression:
+    case SyntaxKind::OrAssignmentExpression:
+    case SyntaxKind::XorAssignmentExpression:
+    case SyntaxKind::LogicalLeftShiftAssignmentExpression:
+    case SyntaxKind::LogicalRightShiftAssignmentExpression:
+    case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
+    case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool isCompoundAssignmentKind(SyntaxKind kind) {
+  return isAssignmentKind(kind) && kind != SyntaxKind::AssignmentExpression &&
+         kind != SyntaxKind::NonblockingAssignmentExpression;
+}
+
+bool isIncDecKind(SyntaxKind kind) {
+  return kind == SyntaxKind::UnaryPreincrementExpression ||
+         kind == SyntaxKind::UnaryPredecrementExpression ||
+         kind == SyntaxKind::PostincrementExpression ||
+         kind == SyntaxKind::PostdecrementExpression;
+}
+
+std::string tokenText(const parsing::Token& token) { return std::string(token.valueText()); }
+
+/// Extracts the base net of an lvalue-ish expression.
+struct NetTarget {
+  std::string name;
+  bool plain = false;
+  bool hasSlice = false;
+};
+
+NetTarget baseNet(const ExpressionSyntax& expr) {
+  switch (expr.kind) {
+    case SyntaxKind::IdentifierName:
+      return {std::string(expr.as<IdentifierNameSyntax>().identifier.valueText()), true,
+              false};
+    case SyntaxKind::ParenthesizedExpression: {
+      auto& paren = expr.as<ParenthesizedExpressionSyntax>();
+      return baseNet(*paren.expression);
+    }
+    case SyntaxKind::ElementSelectExpression: {
+      auto& select = expr.as<ElementSelectExpressionSyntax>();
+      NetTarget target = baseNet(*select.left);
+      target.hasSlice = true;
+      // A select on a non-identifier expression is not a plain net.
+      return target;
+    }
+    case SyntaxKind::MemberAccessExpression: {
+      auto& member = expr.as<MemberAccessExpressionSyntax>();
+      NetTarget target = baseNet(*member.left);
+      target.plain = false;
+      target.hasSlice = true;
+      return target;
+    }
+    default:
+      return {};
+  }
+}
+
+/// Returns true when the connection expression is a literal-like value.
+bool isLiteralLike(const ExpressionSyntax& expr) {
+  switch (expr.kind) {
+    case SyntaxKind::IntegerLiteralExpression:
+    case SyntaxKind::IntegerVectorExpression:
+    case SyntaxKind::RealLiteralExpression:
+    case SyntaxKind::TimeLiteralExpression:
+    case SyntaxKind::StringLiteralExpression:
+    case SyntaxKind::UnbasedUnsizedLiteralExpression:
+    case SyntaxKind::NullLiteralExpression:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool startsWithDigit(std::string_view text) {
+  return !text.empty() && std::isdigit(static_cast<unsigned char>(text.front())) != 0;
+}
+
+void applyRegexRule(InstanceConnection& connection, std::string_view rule,
+                    std::vector<Diagnostic>& diagnostics) {
+  // Rules have the form s<delim>pattern<delim>replacement<delim>flags.
+  if (rule.size() < 4 || rule[0] != 's') {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.bad-connection-rule", "invalid connection regex rule '" +
+                                                std::string(rule) + "'"));
+    return;
+  }
+  const char delim = rule[1];
+  const size_t patternEnd = rule.find(delim, 2);
+  if (patternEnd == std::string_view::npos) {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.bad-connection-rule", "invalid connection regex rule '" +
+                                                std::string(rule) + "'"));
+    return;
+  }
+  const size_t replacementEnd = rule.find(delim, patternEnd + 1);
+  const std::string pattern(rule.substr(2, patternEnd - 2));
+  const std::string replacement =
+      std::string(rule.substr(patternEnd + 1, replacementEnd == std::string_view::npos
+                                                     ? std::string_view::npos
+                                                     : replacementEnd - patternEnd - 1));
+  try {
+    const std::regex regex(pattern);
+    const std::string replaced =
+        std::regex_replace(connection.netName, regex, replacement);
+    if (replaced.empty() || startsWithDigit(replaced)) {
+      // Legacy turns numeric results into literals / drops empty nets.
+      connection.netName.clear();
+      connection.plainNet = false;
+      connection.explicitSlice = false;
+      connection.unconnected = true;
+      return;
+    }
+    connection.netName = replaced;
+  }
+  catch (const std::regex_error&) {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.bad-connection-rule", "invalid connection regex '" + pattern + "'",
+        connection.location));
+  }
+}
+
+void applyRule(std::vector<InstanceConnection>& connections,
+               const MetaHDLConnectionRuleSyntax& rule,
+               std::vector<Diagnostic>& diagnostics) {
+  if (rule.regex) {
+    const std::string text = tokenText(rule.regex);
+    for (auto& connection : connections) {
+      if (connection.unconnected || connection.netName.empty() ||
+          connection.direction == PortDir::Interface)
+        continue;
+      applyRegexRule(connection, text, diagnostics);
+    }
+    return;
+  }
+  const bool isPrefix = static_cast<bool>(rule.prefix);
+  const std::string affix = isPrefix ? tokenText(rule.prefix) : tokenText(rule.suffix);
+  for (auto& connection : connections) {
+    if (connection.unconnected || connection.netName.empty() ||
+        connection.direction == PortDir::Interface)
+      continue;
+    connection.netName = isPrefix ? affix + connection.netName
+                                  : connection.netName + affix;
+  }
+}
+
+} // namespace
+
+void NetGraph::addDriver(std::string_view name, SourceLocation location,
+                         const void* site) {
+  Node& node = nodes_[std::string(name)];
+  node.drivers.push_back(location);
+  node.driverSites.push_back(site);
+}
+
+void NetGraph::addSink(std::string_view name, SourceLocation location) {
+  Node& node = nodes_[std::string(name)];
+  node.sinks.push_back(location);
+}
+
+const NetGraph::Node* NetGraph::find(std::string_view name) const {
+  auto it = nodes_.find(std::string(name));
+  return it == nodes_.end() ? nullptr : &it->second;
+}
+
+std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleDB& db,
+                                               std::vector<Diagnostic>& diagnostics) {
+  std::vector<ResolvedInstance> result;
+  result.reserve(ir.instances.size());
+  for (const auto& instance : ir.instances) {
+    ResolvedInstance resolved;
+    resolved.instance = &instance;
+    resolved.interface = lookupModule(db, instance.moduleName);
+    if (!resolved.interface) {
+      diagnostics.push_back(Diagnostic::warning(
+          "mhdlc::infer.unknown-module",
+          "module '" + instance.moduleName + "' is not in the module database; "
+          "instance connections are not inferred",
+          instance.location));
+      result.push_back(std::move(resolved));
+      continue;
+    }
+
+    for (const auto& port : resolved.interface->ports) {
+      InstanceConnection connection;
+      connection.portName = port.name;
+      connection.direction = port.dir;
+      connection.location = instance.location;
+      if (port.dir == PortDir::Interface) {
+        connection.unconnected = true;
+      }
+      else {
+        connection.netName = port.name;
+        connection.plainNet = true;
+      }
+      resolved.connections.push_back(std::move(connection));
+    }
+
+    if (instance.syntax) {
+      for (auto* item : instance.syntax->items) {
+        if (!item)
+          continue;
+        if (item->kind == SyntaxKind::MetaHDLInstanceConnection) {
+          auto& named = item->as<MetaHDLInstanceConnectionSyntax>();
+          const std::string portName(named.portName.valueText());
+          auto it = std::find_if(resolved.connections.begin(), resolved.connections.end(),
+                                 [&](const InstanceConnection& connection) {
+                                   return connection.portName == portName;
+                                 });
+          if (it == resolved.connections.end()) {
+            diagnostics.push_back(Diagnostic::error(
+                "mhdlc::infer.unknown-port",
+                "module '" + instance.moduleName + "' has no port '" + portName + "'",
+                named.portName.location()));
+            continue;
+          }
+          it->expr = named.expr;
+          it->location = named.portName.location();
+          it->netName.clear();
+          it->plainNet = false;
+          it->explicitSlice = false;
+          it->unconnected = named.expr == nullptr;
+          if (named.expr) {
+            NetTarget target = baseNet(*named.expr);
+            it->netName = target.name;
+            it->plainNet = target.plain;
+            it->explicitSlice = target.hasSlice;
+            if (isLiteralLike(*named.expr))
+              it->unconnected = true;
+          }
+        }
+        else if (item->kind == SyntaxKind::MetaHDLConnectionRule) {
+          applyRule(resolved.connections, item->as<MetaHDLConnectionRuleSyntax>(),
+                    diagnostics);
+        }
+      }
+    }
+
+    result.push_back(std::move(resolved));
+  }
+  return result;
+}
+
+namespace {
+
+/// Walks a module body and populates a NetGraph. Locals are resolved through
+/// lexical scopes; only module signals (declared or implicit) become nodes.
+class Walker {
+public:
+  Walker(const ModuleIR& ir, NetGraph& graph) : ir_(ir), graph_(graph) {}
+
+  void run() {
+    for (const auto& block : ir_.blocks)
+      walkBlock(block);
+
+    if (!instances_)
+      return;
+    for (const auto& instance : *instances_) {
+      const void* site = instance.instance;
+      for (const auto& connection : instance.connections) {
+        if (connection.direction == PortDir::Interface || connection.unconnected)
+          continue;
+        const bool input = connection.direction == PortDir::Input ||
+                           connection.direction == PortDir::Inout;
+        const bool output = connection.direction == PortDir::Output ||
+                            connection.direction == PortDir::Inout;
+        if (connection.plainNet && !connection.netName.empty()) {
+          if (input)
+            graph_.addSink(connection.netName, connection.location);
+          if (output)
+            graph_.addDriver(connection.netName, connection.location, site);
+        }
+        else if (connection.expr) {
+          if (input)
+            readExpression(*connection.expr, *ir_.moduleScope);
+          if (output)
+            writeTarget(*connection.expr, *ir_.moduleScope, site);
+        }
+      }
+    }
+  }
+
+  void setInstances(const std::vector<ResolvedInstance>* instances) {
+    instances_ = instances;
+  }
+
+private:
+  void walkBlock(const BlockIR& block) {
+    if (!block.syntax)
+      return;
+    switch (block.kind) {
+      case BlockIR::Kind::ContinuousAssign: {
+        auto& assign = block.syntax->as<ContinuousAssignSyntax>();
+        for (auto* assignment : assign.assignments) {
+          if (!assignment)
+            continue;
+          handleExpression(*assignment, *ir_.moduleScope, assignment);
+        }
+        return;
+      }
+      case BlockIR::Kind::Always:
+      case BlockIR::Kind::Initial:
+      case BlockIR::Kind::Final: {
+        auto& procedural = block.syntax->as<ProceduralBlockSyntax>();
+        const Scope* scope = block.scope ? block.scope.get() : ir_.moduleScope.get();
+        walkStatement(*procedural.statement, *scope, block.syntax);
+        return;
+      }
+      case BlockIR::Kind::FF: {
+        auto& ff = block.syntax->as<MetaHDLFFStatementSyntax>();
+        if (ff.clock)
+          graph_.addSink(std::string(ff.clock.valueText()), ff.clock.location());
+        if (ff.reset)
+          graph_.addSink(std::string(ff.reset.valueText()), ff.reset.location());
+        for (auto* item : ff.items) {
+          if (!item)
+            continue;
+          writeTarget(*item->target, *ir_.moduleScope, block.syntax);
+          readExpression(*item->expr, *ir_.moduleScope);
+          if (item->resetValue)
+            readExpression(*item->resetValue, *ir_.moduleScope);
+        }
+        return;
+      }
+      case BlockIR::Kind::FSM: {
+        auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
+        const auto kind = block.syntax->kind;
+        (void)kind;
+        if (fsm.clock)
+          graph_.addSink(std::string(fsm.clock.valueText()), fsm.clock.location());
+        if (fsm.reset)
+          graph_.addSink(std::string(fsm.reset.valueText()), fsm.reset.location());
+        for (auto* statement : fsm.statements) {
+          if (statement)
+            walkStatement(*statement, *ir_.moduleScope, block.syntax);
+        }
+        for (auto* state : fsm.states) {
+          if (!state || !state->body)
+            continue;
+          auto scope = createStatementScope(*state->body, *ir_.moduleScope);
+          const Scope& stateScope = scope ? *scope : *ir_.moduleScope;
+          walkStatement(*state->body, stateScope, block.syntax);
+        }
+        return;
+      }
+      case BlockIR::Kind::RawCode:
+      case BlockIR::Kind::Control:
+        return;
+    }
+  }
+
+  void walkStatement(const StatementSyntax& stmt, const Scope& scope, const void* site) {
+    switch (stmt.kind) {
+      case SyntaxKind::SequentialBlockStatement:
+      case SyntaxKind::ParallelBlockStatement: {
+        auto& block = stmt.as<BlockStatementSyntax>();
+        auto inner = createStatementScope(stmt, scope);
+        const Scope& blockScope = inner ? *inner : scope;
+        for (auto* item : block.items) {
+          if (!item)
+            continue;
+          if (item->kind == SyntaxKind::DataDeclaration ||
+              item->kind == SyntaxKind::NetDeclaration ||
+              item->kind == SyntaxKind::TypedefDeclaration)
+            continue;
+          if (ExpressionSyntax::isKind(item->kind))
+            handleExpression(item->as<ExpressionSyntax>(), blockScope, site);
+          else
+            walkStatement(item->as<StatementSyntax>(), blockScope, site);
+        }
+        return;
+      }
+      case SyntaxKind::ExpressionStatement: {
+        auto& expr = stmt.as<ExpressionStatementSyntax>();
+        handleExpression(*expr.expr, scope, site);
+        return;
+      }
+      case SyntaxKind::ConditionalStatement: {
+        auto& cond = stmt.as<ConditionalStatementSyntax>();
+        readPredicate(*cond.predicate, scope);
+        walkStatement(*cond.statement, scope, site);
+        if (cond.elseClause)
+          walkStatement(cond.elseClause->clause->as<StatementSyntax>(), scope, site);
+        return;
+      }
+      case SyntaxKind::CaseStatement: {
+        auto& caseStmt = stmt.as<CaseStatementSyntax>();
+        readExpression(*caseStmt.expr, scope);
+        for (auto* item : caseStmt.items) {
+          if (!item)
+            continue;
+          if (item->kind == SyntaxKind::StandardCaseItem) {
+            auto& standard = item->as<StandardCaseItemSyntax>();
+            for (auto* expr : standard.expressions) {
+              if (expr)
+                readExpression(*expr, scope);
+            }
+            walkClause(*standard.clause, scope, site);
+          }
+          else if (item->kind == SyntaxKind::DefaultCaseItem) {
+            auto& defaultItem = item->as<DefaultCaseItemSyntax>();
+            walkClause(*defaultItem.clause, scope, site);
+          }
+        }
+        return;
+      }
+      case SyntaxKind::ForLoopStatement: {
+        auto& loop = stmt.as<ForLoopStatementSyntax>();
+        auto inner = createStatementScope(stmt, scope);
+        const Scope& loopScope = inner ? *inner : scope;
+        for (auto* initializer : loop.initializers) {
+          if (!initializer)
+            continue;
+          if (initializer->kind == SyntaxKind::ForVariableDeclaration) {
+            auto& decl = initializer->as<ForVariableDeclarationSyntax>();
+            if (decl.declarator->initializer)
+              readExpression(*decl.declarator->initializer->expr, loopScope);
+          }
+          else if (ExpressionSyntax::isKind(initializer->kind)) {
+            handleExpression(initializer->as<ExpressionSyntax>(), loopScope, site);
+          }
+        }
+        if (loop.stopExpr)
+          readExpression(*loop.stopExpr, loopScope);
+        for (auto* step : loop.steps) {
+          if (step)
+            handleExpression(*step, loopScope, site);
+        }
+        walkStatement(*loop.statement, loopScope, site);
+        return;
+      }
+      case SyntaxKind::LoopStatement: {
+        auto& loop = stmt.as<LoopStatementSyntax>();
+        readExpression(*loop.expr, scope);
+        walkStatement(*loop.statement, scope, site);
+        return;
+      }
+      case SyntaxKind::DoWhileStatement: {
+        auto& loop = stmt.as<DoWhileStatementSyntax>();
+        walkStatement(*loop.statement, scope, site);
+        readExpression(*loop.expr, scope);
+        return;
+      }
+      case SyntaxKind::ForeachLoopStatement: {
+        auto& loop = stmt.as<ForeachLoopStatementSyntax>();
+        readExpression(*loop.loopList->arrayName, scope);
+        walkStatement(*loop.statement, scope, site);
+        return;
+      }
+      case SyntaxKind::TimingControlStatement: {
+        auto& timing = stmt.as<TimingControlStatementSyntax>();
+        readTimingControl(*timing.timingControl, scope);
+        walkStatement(*timing.statement, scope, site);
+        return;
+      }
+      case SyntaxKind::ReturnStatement: {
+        auto& ret = stmt.as<ReturnStatementSyntax>();
+        if (ret.returnValue)
+          readExpression(*ret.returnValue, scope);
+        return;
+      }
+      case SyntaxKind::MetaHDLGotoStatement:
+      case SyntaxKind::EmptyStatement:
+      case SyntaxKind::DisableStatement:
+        return;
+      default:
+        // Unknown statement forms are ignored rather than guessed at; this
+        // keeps declarations out of the read set.
+        return;
+    }
+  }
+
+  void walkClause(const SyntaxNode& clause, const Scope& scope, const void* site) {
+    if (ExpressionSyntax::isKind(clause.kind)) {
+      handleExpression(clause.as<ExpressionSyntax>(), scope, site);
+      return;
+    }
+    walkStatement(clause.as<StatementSyntax>(), scope, site);
+  }
+
+  void readPredicate(const ConditionalPredicateSyntax& predicate, const Scope& scope) {
+    for (auto* condition : predicate.conditions) {
+      if (!condition)
+        continue;
+      readExpression(*condition->expr, scope);
+    }
+  }
+
+  void readTimingControl(const TimingControlSyntax& timing, const Scope& scope) {
+    for (uint32_t i = 0; i < timing.getChildCount(); i++) {
+      if (auto* child = timing.childNode(i)) {
+        if (ExpressionSyntax::isKind(child->kind))
+          readExpression(child->as<ExpressionSyntax>(), scope);
+        else
+          readTimingControlNode(*child, scope);
+      }
+    }
+  }
+
+  void readTimingControlNode(const SyntaxNode& node, const Scope& scope) {
+    for (uint32_t i = 0; i < node.getChildCount(); i++) {
+      if (auto* child = node.childNode(i)) {
+        if (ExpressionSyntax::isKind(child->kind))
+          readExpression(child->as<ExpressionSyntax>(), scope);
+        else
+          readTimingControlNode(*child, scope);
+      }
+    }
+  }
+
+  void handleExpression(const ExpressionSyntax& expr, const Scope& scope,
+                        const void* site) {
+    if (BinaryExpressionSyntax::isKind(expr.kind)) {
+      auto& binary = expr.as<BinaryExpressionSyntax>();
+      if (isAssignmentKind(expr.kind)) {
+        writeTarget(*binary.left, scope, site);
+        if (isCompoundAssignmentKind(expr.kind))
+          readExpression(*binary.left, scope);
+        readExpression(*binary.right, scope);
+        return;
+      }
+    }
+    if (isIncDecKind(expr.kind)) {
+      const ExpressionSyntax* operand = nullptr;
+      if (expr.kind == SyntaxKind::PostincrementExpression ||
+          expr.kind == SyntaxKind::PostdecrementExpression) {
+        operand = expr.as<PostfixUnaryExpressionSyntax>().operand;
+      }
+      else {
+        operand = expr.as<PrefixUnaryExpressionSyntax>().operand;
+      }
+      writeTarget(*operand, scope, site);
+      readExpression(*operand, scope);
+      return;
+    }
+    readExpression(expr, scope);
+  }
+
+  void writeTarget(const ExpressionSyntax& expr, const Scope& scope, const void* site) {
+    switch (expr.kind) {
+      case SyntaxKind::IdentifierName: {
+        const std::string name(expr.as<IdentifierNameSyntax>().identifier.valueText());
+        const NameClass kind = scope.resolve(name);
+        if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
+          graph_.addDriver(name, expr.getFirstToken().location(), site);
+        return;
+      }
+      case SyntaxKind::ElementSelectExpression: {
+        auto& select = expr.as<ElementSelectExpressionSyntax>();
+        writeTarget(*select.left, scope, site);
+        if (select.select->selector) {
+          if (select.select->selector->kind == SyntaxKind::BitSelect) {
+            readExpression(*select.select->selector->as<BitSelectSyntax>().expr, scope);
+          }
+          else if (RangeSelectSyntax::isKind(select.select->selector->kind)) {
+            auto& range = select.select->selector->as<RangeSelectSyntax>();
+            readExpression(*range.left, scope);
+            readExpression(*range.right, scope);
+          }
+        }
+        return;
+      }
+      case SyntaxKind::MemberAccessExpression:
+        writeTarget(*expr.as<MemberAccessExpressionSyntax>().left, scope, site);
+        return;
+      case SyntaxKind::ParenthesizedExpression:
+        writeTarget(*expr.as<ParenthesizedExpressionSyntax>().expression, scope, site);
+        return;
+      case SyntaxKind::ConcatenationExpression:
+        for (auto* element : expr.as<ConcatenationExpressionSyntax>().expressions) {
+          if (element)
+            writeTarget(*element, scope, site);
+        }
+        return;
+      case SyntaxKind::StreamingConcatenationExpression:
+        for (auto* element :
+             expr.as<StreamingConcatenationExpressionSyntax>().expressions) {
+          if (element && element->expression)
+            writeTarget(*element->expression, scope, site);
+        }
+        return;
+      default:
+        // Not an lvalue: collect reads instead of inventing a driver.
+        readExpression(expr, scope);
+        return;
+    }
+  }
+
+  void readExpression(const ExpressionSyntax& expr, const Scope& scope) {
+    switch (expr.kind) {
+      case SyntaxKind::IdentifierName: {
+        const std::string name(expr.as<IdentifierNameSyntax>().identifier.valueText());
+        const NameClass kind = scope.resolve(name);
+        if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
+          graph_.addSink(name, expr.getFirstToken().location());
+        return;
+      }
+      case SyntaxKind::ParenthesizedExpression:
+        readExpression(*expr.as<ParenthesizedExpressionSyntax>().expression, scope);
+        return;
+      case SyntaxKind::ElementSelectExpression: {
+        auto& select = expr.as<ElementSelectExpressionSyntax>();
+        readExpression(*select.left, scope);
+        if (select.select->selector) {
+          if (select.select->selector->kind == SyntaxKind::BitSelect) {
+            readExpression(*select.select->selector->as<BitSelectSyntax>().expr, scope);
+          }
+          else if (RangeSelectSyntax::isKind(select.select->selector->kind)) {
+            auto& range = select.select->selector->as<RangeSelectSyntax>();
+            readExpression(*range.left, scope);
+            readExpression(*range.right, scope);
+          }
+        }
+        return;
+      }
+      case SyntaxKind::MemberAccessExpression:
+        readExpression(*expr.as<MemberAccessExpressionSyntax>().left, scope);
+        return;
+      case SyntaxKind::InvocationExpression: {
+        auto& invocation = expr.as<InvocationExpressionSyntax>();
+        // Do not treat the callee name as a signal; function/task names are
+        // registered in the module scope but user functions may not be.
+        if (invocation.left->kind != SyntaxKind::IdentifierName &&
+            invocation.left->kind != SyntaxKind::SystemName &&
+            invocation.left->kind != SyntaxKind::ScopedName &&
+            invocation.left->kind != SyntaxKind::IdentifierSelectName) {
+          readExpression(*invocation.left, scope);
+        }
+        if (invocation.arguments) {
+          for (auto* argument : invocation.arguments->parameters) {
+            if (!argument)
+              continue;
+            if (argument->kind == SyntaxKind::OrderedArgument) {
+              const PropertyExprSyntax& property =
+                  *argument->as<OrderedArgumentSyntax>().expr;
+              readPropertyExpr(property, scope);
+            }
+            else if (argument->kind == SyntaxKind::NamedArgument) {
+              auto& named = argument->as<NamedArgumentSyntax>();
+              if (named.expr)
+                readPropertyExpr(*named.expr, scope);
+            }
+          }
+        }
+        return;
+      }
+      case SyntaxKind::ConcatenationExpression:
+        for (auto* element : expr.as<ConcatenationExpressionSyntax>().expressions) {
+          if (element)
+            readExpression(*element, scope);
+        }
+        return;
+      case SyntaxKind::MultipleConcatenationExpression: {
+        auto& concat = expr.as<MultipleConcatenationExpressionSyntax>();
+        readExpression(*concat.expression, scope);
+        for (auto* element : concat.concatenation->expressions) {
+          if (element)
+            readExpression(*element, scope);
+        }
+        return;
+      }
+      case SyntaxKind::StreamingConcatenationExpression: {
+        auto& stream = expr.as<StreamingConcatenationExpressionSyntax>();
+        if (stream.sliceSize)
+          readExpression(*stream.sliceSize, scope);
+        for (auto* element : stream.expressions) {
+          if (element && element->expression)
+            readExpression(*element->expression, scope);
+        }
+        return;
+      }
+      case SyntaxKind::ConditionalExpression: {
+        auto& conditional = expr.as<ConditionalExpressionSyntax>();
+        readPredicate(*conditional.predicate, scope);
+        readExpression(*conditional.left, scope);
+        readExpression(*conditional.right, scope);
+        return;
+      }
+      default:
+        if (PrefixUnaryExpressionSyntax::isKind(expr.kind)) {
+          readExpression(*expr.as<PrefixUnaryExpressionSyntax>().operand, scope);
+          return;
+        }
+        if (PostfixUnaryExpressionSyntax::isKind(expr.kind)) {
+          readExpression(*expr.as<PostfixUnaryExpressionSyntax>().operand, scope);
+          return;
+        }
+        break;
+      case SyntaxKind::CastExpression:
+        readExpression(
+            *expr.as<CastExpressionSyntax>().right->expression, scope);
+        return;
+      case SyntaxKind::SignedCastExpression:
+        readExpression(*expr.as<SignedCastExpressionSyntax>().inner->expression, scope);
+        return;
+      case SyntaxKind::BadExpression:
+        readExpression(*expr.as<BadExpressionSyntax>().expr, scope);
+        return;
+      case SyntaxKind::MinTypMaxExpression: {
+        auto& mtm = expr.as<MinTypMaxExpressionSyntax>();
+        readExpression(*mtm.min, scope);
+        readExpression(*mtm.typ, scope);
+        readExpression(*mtm.max, scope);
+        return;
+      }
+      case SyntaxKind::InsideExpression: {
+        auto& inside = expr.as<InsideExpressionSyntax>();
+        readExpression(*inside.expr, scope);
+        for (auto* range : inside.ranges->valueRanges) {
+          if (range)
+            readExpression(*range, scope);
+        }
+        return;
+      }
+      case SyntaxKind::ValueRangeExpression: {
+        auto& range = expr.as<ValueRangeExpressionSyntax>();
+        readExpression(*range.left, scope);
+        readExpression(*range.right, scope);
+        return;
+      }
+      case SyntaxKind::IntegerLiteralExpression:
+      case SyntaxKind::IntegerVectorExpression:
+      case SyntaxKind::RealLiteralExpression:
+      case SyntaxKind::TimeLiteralExpression:
+      case SyntaxKind::StringLiteralExpression:
+      case SyntaxKind::UnbasedUnsizedLiteralExpression:
+      case SyntaxKind::NullLiteralExpression:
+      case SyntaxKind::EmptyQueueExpression:
+      case SyntaxKind::EmptyArgument:
+        return;
+    }
+
+    if (NameSyntax::isKind(expr.kind)) {
+      // Non-identifier names (system names, scoped names, class names) are not
+      // module signals. IdentifierSelectName is a select on a name and is
+      // handled by its parent expression.
+      return;
+    }
+
+    // Generic expression fallback: recurse into expression children only, so
+    // declarations and field/type names are never read as signals.
+    for (uint32_t i = 0; i < expr.getChildCount(); i++) {
+      if (auto* child = expr.childNode(i)) {
+        if (ExpressionSyntax::isKind(child->kind))
+          readExpression(child->as<ExpressionSyntax>(), scope);
+      }
+    }
+  }
+
+  void readPropertyExpr(const PropertyExprSyntax& property, const Scope& scope) {
+    if (property.kind == SyntaxKind::SimplePropertyExpr) {
+      auto& simple = property.as<SimplePropertyExprSyntax>();
+      if (simple.expr && simple.expr->kind == SyntaxKind::SimpleSequenceExpr) {
+        auto& sequence = simple.expr->as<SimpleSequenceExprSyntax>();
+        readExpression(*sequence.expr, scope);
+        return;
+      }
+    }
+    for (uint32_t i = 0; i < property.getChildCount(); i++) {
+      if (auto* child = property.childNode(i)) {
+        if (child->kind == SyntaxKind::SimplePropertyExpr ||
+            child->kind == SyntaxKind::ParenthesizedPropertyExpr)
+          readPropertyExpr(child->as<PropertyExprSyntax>(), scope);
+      }
+    }
+  }
+
+  const ModuleIR& ir_;
+  NetGraph& graph_;
+  const std::vector<ResolvedInstance>* instances_ = nullptr;
+};
+
+} // namespace
+
+void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
+                     NetGraph& graph) {
+  Walker walker(ir, graph);
+  walker.setInstances(&instances);
+  walker.run();
+}
+
+NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& decls,
+                                                    bool portCheck) const {
+  DirectionResult result;
+  std::map<std::string, const DeclIR*> explicitInfo;
+  std::map<std::string, bool> declared;
+  for (const auto& decl : decls) {
+    declared.emplace(decl.name, true);
+    auto it = explicitInfo.find(decl.name);
+    if (it == explicitInfo.end() || (!it->second->hasExplicitDirection &&
+                                     decl.hasExplicitDirection)) {
+      explicitInfo[decl.name] = &decl;
+    }
+  }
+
+  std::vector<std::string> names;
+  names.reserve(nodes_.size() + explicitInfo.size());
+  for (const auto& [name, node] : nodes_) {
+    (void)node;
+    names.push_back(name);
+  }
+  for (const auto& [name, decl] : explicitInfo) {
+    (void)decl;
+    if (!nodes_.contains(name))
+      names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+
+  for (const auto& name : names) {
+    const Node* node = find(name);
+    const bool hasDriver = node && !node->drivers.empty();
+    const bool hasSink = node && !node->sinks.empty();
+    const DeclIR* decl = explicitInfo.count(name) ? explicitInfo[name] : nullptr;
+
+    PortDir direction = PortDir::NonPort;
+    if (decl && decl->hasExplicitDirection) {
+      direction = decl->direction;
+      if (decl->isInterface)
+        direction = PortDir::Interface;
+    }
+    else if (hasDriver && hasSink) {
+      direction = PortDir::NonPort;
+    }
+    else if (hasDriver) {
+      direction = PortDir::Output;
+    }
+    else if (hasSink) {
+      direction = PortDir::Input;
+    }
+    else {
+      // Declared but never used.
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdlc::infer.unused-signal",
+          "signal '" + name + "' has no driver and no load", decl ? decl->location
+                                                                  : SourceLocation()));
+      direction = PortDir::NonPort;
+    }
+    result.directions[name] = direction;
+
+    if (!portCheck || direction == PortDir::Interface ||
+        direction == PortDir::NonPort)
+      continue;
+
+    if (decl && decl->hasExplicitDirection) {
+      // Explicit direction: check that the declared usage exists and that an
+      // input is not driven.
+      if (direction == PortDir::Input && hasDriver) {
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdlc::infer.portchk",
+            "port '" + name + "' is declared input but is driven", decl->location));
+      }
+      if (direction == PortDir::Input && !hasSink) {
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdlc::infer.portchk",
+            "missing input '" + name + "' (no load)", decl->location));
+      }
+      if (direction == PortDir::Output && !hasDriver) {
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdlc::infer.portchk",
+            "missing output '" + name + "' (no driver)", decl->location));
+      }
+      if (direction == PortDir::Inout) {
+        if (!hasDriver) {
+          result.diagnostics.push_back(Diagnostic::error(
+              "mhdlc::infer.portchk",
+              "missing driver for inout '" + name + "'", decl->location));
+        }
+        if (!hasSink) {
+          result.diagnostics.push_back(Diagnostic::error(
+              "mhdlc::infer.portchk",
+              "missing load for inout '" + name + "'", decl->location));
+        }
+      }
+    }
+    else {
+      const char* kind = direction == PortDir::Input ? "input" : "output";
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdlc::infer.portchk",
+          std::string("new ") + kind + " '" + name + "'", decl ? decl->location
+                                                               : SourceLocation()));
+    }
+  }
+
+  // Lint findings.
+  for (const auto& [name, node] : nodes_) {
+    std::vector<const void*> sites;
+    for (const void* site : node.driverSites) {
+      if (std::find(sites.begin(), sites.end(), site) == sites.end())
+        sites.push_back(site);
+    }
+    if (sites.size() > 1) {
+      result.diagnostics.push_back(Diagnostic::warning(
+          "mhdlc::infer.multi-driver",
+          "net '" + name + "' has " + std::to_string(sites.size()) + " drivers",
+          node.drivers.empty() ? SourceLocation() : node.drivers.front()));
+    }
+  }
+  for (const auto& [name, direction] : result.directions) {
+    if (direction != PortDir::Output && direction != PortDir::Inout)
+      continue;
+    const Node* node = find(name);
+    if (node && !node->sinks.empty())
+      continue;
+    SourceLocation location;
+    if (node && !node->drivers.empty())
+      location = node->drivers.front();
+    else if (explicitInfo.count(name))
+      location = explicitInfo[name]->location;
+    result.diagnostics.push_back(Diagnostic::warning(
+        "mhdlc::infer.unused-output", "output '" + name + "' is not used", location));
+  }
+
+  sortDiagnostics(result.diagnostics);
+  return result;
+}
+
+} // namespace mhdlc::infer

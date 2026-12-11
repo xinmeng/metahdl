@@ -1,0 +1,324 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <string_view>
+#include <vector>
+
+#include "infer_test_util.hh"
+#include "mhdlc/infer/infer.hh"
+
+using namespace mhdlc;
+using namespace mhdlc::infer;
+using namespace mhdlc::test;
+
+namespace {
+
+bool hasCode(const std::vector<Diagnostic>& diagnostics, std::string_view code) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.code == code)
+      return true;
+  }
+  return false;
+}
+
+size_t countCode(const std::vector<Diagnostic>& diagnostics, std::string_view code) {
+  size_t result = 0;
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.code == code)
+      result++;
+  }
+  return result;
+}
+
+PortDir directionOf(const InferredModule& module, std::string_view name) {
+  const InferredSignal* signal = module.findSignal(name);
+  REQUIRE(signal);
+  return signal->direction;
+}
+
+} // namespace
+
+TEST_CASE("infer directions from continuous assignments", "[infer][direction]") {
+  MetaHDLParser parser(
+      "assign a = b;\n"
+      "assign c = c + 1'b1;\n"
+      "assign d = e;\n"
+      "assign f = e;\n",
+      "directions_assign.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "assigns", fixture.db());
+
+  CHECK(directionOf(inferred, "b") == PortDir::Input);
+  CHECK(directionOf(inferred, "a") == PortDir::Output);
+  CHECK(directionOf(inferred, "c") == PortDir::NonPort);
+  CHECK(directionOf(inferred, "e") == PortDir::Input);
+  CHECK(directionOf(inferred, "d") == PortDir::Output);
+  CHECK(directionOf(inferred, "f") == PortDir::Output);
+
+  REQUIRE(inferred.findPort("a"));
+  REQUIRE(inferred.findPort("b"));
+  CHECK(inferred.findPort("c") == nullptr);
+  // Ports are sorted by name.
+  std::vector<std::string> names;
+  for (const auto& port : inferred.ports)
+    names.push_back(port.name);
+  CHECK(names == std::vector<std::string>{"a", "b", "d", "e", "f"});
+  CHECK(inferred.iface.ports.size() == names.size());
+}
+
+TEST_CASE("infer directions from procedural blocks and locals", "[infer][direction]") {
+  MetaHDLParser parser(
+      "input i;\n"
+      "output o;\n"
+      "always_comb begin\n"
+      "  logic tmp;\n"
+      "  tmp = i;\n"
+      "  o = tmp;\n"
+      "end\n",
+      "directions_always.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "always", fixture.db());
+
+  CHECK(directionOf(inferred, "i") == PortDir::Input);
+  CHECK(directionOf(inferred, "o") == PortDir::Output);
+  CHECK(inferred.findSignal("tmp") == nullptr);
+  CHECK(inferred.findPort("tmp") == nullptr);
+}
+
+TEST_CASE("infer directions from ff blocks", "[infer][direction]") {
+  MetaHDLParser parser(
+      "ff clk, rst_n;\n"
+      "  q_ff, d;\n"
+      "  r_ff, d, 1'b0;\n"
+      "endff\n",
+      "directions_ff.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "ff", fixture.db());
+
+  CHECK(directionOf(inferred, "clk") == PortDir::Input);
+  CHECK(directionOf(inferred, "rst_n") == PortDir::Input);
+  CHECK(directionOf(inferred, "d") == PortDir::Input);
+  CHECK(directionOf(inferred, "q_ff") == PortDir::Output);
+  CHECK(directionOf(inferred, "r_ff") == PortDir::Output);
+}
+
+TEST_CASE("infer directions from fsm blocks", "[infer][direction]") {
+  MetaHDLParser parser(
+      "fsm f, clk, rst_n;\n"
+      "IDLE: begin\n"
+      "  busy = 1'b1;\n"
+      "  if (req) goto RUN;\n"
+      "end\n"
+      "RUN: begin\n"
+      "  busy = 1'b0;\n"
+      "  goto IDLE;\n"
+      "end\n"
+      "endfsm\n",
+      "directions_fsm.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "fsm", fixture.db());
+
+  CHECK(directionOf(inferred, "clk") == PortDir::Input);
+  CHECK(directionOf(inferred, "rst_n") == PortDir::Input);
+  CHECK(directionOf(inferred, "req") == PortDir::Input);
+  CHECK(directionOf(inferred, "busy") == PortDir::Output);
+  // The FSM name and state labels never become signals.
+  CHECK(inferred.findSignal("f") == nullptr);
+  CHECK(inferred.findSignal("IDLE") == nullptr);
+  CHECK(inferred.findSignal("RUN") == nullptr);
+}
+
+TEST_CASE("infer directions from instance connections", "[infer][direction][instance]") {
+  MetaHDLParser parser(
+      "infer_ip u (.i(a), .d(d), .o(o), .io(io));\n",
+      "directions_inst.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  REQUIRE(fixture.db().find("infer_ip") != nullptr);
+  InferredModule inferred = inferModule(unit, "inst", fixture.db());
+
+  CHECK(directionOf(inferred, "a") == PortDir::Input);
+  CHECK(directionOf(inferred, "d") == PortDir::Input);
+  CHECK(directionOf(inferred, "o") == PortDir::Output);
+  // The instance inout drives and loads the net.
+  CHECK(directionOf(inferred, "io") == PortDir::NonPort);
+}
+
+TEST_CASE("bare module-name declarations default-connect every port",
+          "[infer][direction][instance]") {
+  MetaHDLParser parser("moda u;\n", "directions_default.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "defaults", fixture.db());
+
+  CHECK(directionOf(inferred, "i1") == PortDir::Input);
+  CHECK(directionOf(inferred, "i2") == PortDir::Input);
+  CHECK(directionOf(inferred, "o1") == PortDir::Output);
+}
+
+TEST_CASE("explicit directions override inference and nonport is internal",
+          "[infer][direction]") {
+  MetaHDLParser parser(
+      "input x;\n"
+      "output y;\n"
+      "nonport n;\n"
+      "assign x = y;\n"
+      "assign n = x;\n"
+      "assign y = n;\n",
+      "directions_explicit.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "explicit", fixture.db());
+
+  CHECK(directionOf(inferred, "x") == PortDir::Input);
+  CHECK(directionOf(inferred, "y") == PortDir::Output);
+  CHECK(directionOf(inferred, "n") == PortDir::NonPort);
+  REQUIRE(inferred.findSignal("x"));
+  CHECK(inferred.findSignal("x")->explicitDirection);
+  REQUIRE(inferred.findSignal("n"));
+  CHECK(inferred.findSignal("n")->explicitDirection);
+  // Without portchk an explicit direction never errors on conflicting usage.
+  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdlc::infer.portchk"));
+}
+
+TEST_CASE("portchk reports driven inputs and new ports", "[infer][direction][portchk]") {
+  MetaHDLParser conflict(
+      "metahdl + portchk;\n"
+      "input x;\n"
+      "output y;\n"
+      "assign x = y;\n"
+      "assign y = x;\n",
+      "portchk_conflict.mhdl");
+  auto& conflictUnit = conflict.module();
+  INFO(conflict.diagnosticSummary());
+  REQUIRE_FALSE(conflict.hasErrors());
+  InferFixture conflictFixture;
+  InferredModule conflictModule =
+      inferModule(conflictUnit, "conflict", conflictFixture.db());
+  CHECK(conflictModule.portCheck);
+  CHECK(hasCode(conflictModule.diagnostics, "mhdlc::infer.portchk"));
+  bool sawDrivenInput = false;
+  for (const auto& diagnostic : conflictModule.diagnostics) {
+    if (diagnostic.code == "mhdlc::infer.portchk" &&
+        diagnostic.message.find("declared input but is driven") != std::string::npos)
+      sawDrivenInput = true;
+  }
+  CHECK(sawDrivenInput);
+
+  MetaHDLParser extra(
+      "metahdl + portchk;\n"
+      "assign extra = i;\n",
+      "portchk_extra.mhdl");
+  auto& extraUnit = extra.module();
+  INFO(extra.diagnosticSummary());
+  REQUIRE_FALSE(extra.hasErrors());
+  InferFixture extraFixture;
+  InferredModule extraModule = inferModule(extraUnit, "extra", extraFixture.db());
+  CHECK(countCode(extraModule.diagnostics, "mhdlc::infer.portchk") == 2);
+
+  // `metahdl - portchk;` turns the check back off.
+  MetaHDLParser disabled(
+      "metahdl + portchk;\n"
+      "metahdl - portchk;\n"
+      "input x;\n"
+      "assign x = x;\n",
+      "portchk_disabled.mhdl");
+  auto& disabledUnit = disabled.module();
+  INFO(disabled.diagnosticSummary());
+  REQUIRE_FALSE(disabled.hasErrors());
+  InferFixture disabledFixture;
+  InferredModule disabledModule =
+      inferModule(disabledUnit, "disabled", disabledFixture.db());
+  CHECK_FALSE(disabledModule.portCheck);
+  CHECK_FALSE(hasCode(disabledModule.diagnostics, "mhdlc::infer.portchk"));
+}
+
+TEST_CASE("portchk reports missing output drivers", "[infer][direction][portchk]") {
+  MetaHDLParser parser(
+      "metahdl + portchk;\n"
+      "output y;\n",
+      "portchk_missing.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "missing", fixture.db());
+  bool sawMissing = false;
+  for (const auto& diagnostic : inferred.diagnostics) {
+    if (diagnostic.code == "mhdlc::infer.portchk" &&
+        diagnostic.message.find("missing output") != std::string::npos)
+      sawMissing = true;
+  }
+  CHECK(sawMissing);
+}
+
+TEST_CASE("inference lints multi-driver nets and unused outputs", "[infer][direction][lint]") {
+  MetaHDLParser multi(
+      "assign x = a;\n"
+      "assign x = b;\n",
+      "lint_multi.mhdl");
+  auto& multiUnit = multi.module();
+  INFO(multi.diagnosticSummary());
+  REQUIRE_FALSE(multi.hasErrors());
+  InferFixture multiFixture;
+  InferredModule multiModule = inferModule(multiUnit, "multi", multiFixture.db());
+  CHECK(hasCode(multiModule.diagnostics, "mhdlc::infer.multi-driver"));
+
+  MetaHDLParser unused("output lonely;\n", "lint_unused.mhdl");
+  auto& unusedUnit = unused.module();
+  INFO(unused.diagnosticSummary());
+  REQUIRE_FALSE(unused.hasErrors());
+  InferFixture unusedFixture;
+  InferredModule unusedModule = inferModule(unusedUnit, "unused", unusedFixture.db());
+  CHECK(hasCode(unusedModule.diagnostics, "mhdlc::infer.unused-output"));
+  CHECK_FALSE(hasCode(unusedModule.diagnostics, "mhdlc::infer.unused-signal"));
+}
+
+TEST_CASE("an explicitly declared but entirely unused signal is an error",
+          "[infer][direction]") {
+  MetaHDLParser parser("logic unused;\n", "unused_signal.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "unused_signal", fixture.db());
+  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.unused-signal"));
+}
+
+TEST_CASE("unknown instantiated modules produce a warning", "[infer][direction][instance]") {
+  MetaHDLParser parser("unknown_mod u (.x(a));\n", "unknown_module.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "unknown", fixture.db());
+  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.unknown-module"));
+  CHECK(inferred.findSignal("a") == nullptr);
+}

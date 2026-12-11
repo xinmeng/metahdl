@@ -1,0 +1,100 @@
+#pragma once
+
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "mhdlc/infer/diagnostics.hh"
+#include "mhdlc/infer/ir.hh"
+#include "mhdlc/module_db.hh"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/text/SourceLocation.h"
+
+namespace mhdlc::infer {
+
+/// One port connection of a resolved instance.
+///
+/// MetaHDL connection rules (`x_ +`, `+ _22`, `"s/o/out/g"`), explicit named
+/// connections and the implicit same-name defaults are all resolved into this
+/// shape before net-graph and width work.
+struct InstanceConnection {
+  std::string portName;
+  mhdlc::PortDir direction = mhdlc::PortDir::Input;
+  /// Explicit connection expression, if the item was `.port(expr)`.
+  const slang::syntax::ExpressionSyntax* expr = nullptr;
+  /// Base net the port connects to. Empty when the port is unconnected, the
+  /// connection is a literal/non-lvalue, or the port is an interface port.
+  std::string netName;
+  /// True when the connection is a plain net (default, rule-derived or a bare
+  /// identifier): instance port widths are propagated to it.
+  bool plainNet = false;
+  /// True when an explicit connection selects a fixed range, e.g.
+  /// `.o1(x2_o1[10:0])`. Such nets keep their declared width instead of the
+  /// parameterized port width (manual modd example).
+  bool explicitSlice = false;
+  bool unconnected = false;
+  slang::SourceLocation location;
+};
+
+/// A MetaHDL instance resolved against ModuleDB.
+struct ResolvedInstance {
+  const InstanceIR* instance = nullptr;
+  const mhdlc::ModuleInterface* interface = nullptr;
+  std::vector<InstanceConnection> connections;
+};
+
+/// Resolves every instance connection rule of @a ir into concrete net names.
+/// Emits `mhdlc::infer.unknown-module` warnings for modules missing from the
+/// database and `mhdlc::infer.unknown-port` errors for bad explicit ports.
+std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const mhdlc::ModuleDB& db,
+                                               std::vector<Diagnostic>& diagnostics);
+
+/// Directed source/sink graph over module-level signals.
+///
+/// Sources: continuous assignment LHS, procedural writes, ff/fsm outputs and
+/// instance output/inout ports.
+/// Sinks: expression reads, conditions, sensitivity lists and instance
+/// input/inout ports.
+class NetGraph {
+public:
+  struct Node {
+    std::vector<slang::SourceLocation> drivers;
+    std::vector<slang::SourceLocation> sinks;
+    /// Identity of the code block that produced each driver. Used to avoid
+    /// reporting if/else branches of one always block as multiple drivers.
+    std::vector<const void*> driverSites;
+  };
+
+  /// @param site identity of the driving code block (optional).
+  void addDriver(std::string_view name, slang::SourceLocation location,
+                 const void* site = nullptr);
+  void addSink(std::string_view name, slang::SourceLocation location);
+
+  const Node* find(std::string_view name) const;
+  const std::map<std::string, Node>& nodes() const { return nodes_; }
+
+  struct DirectionResult {
+    /// Direction for every declared or inferred signal, sorted by name.
+    std::map<std::string, mhdlc::PortDir> directions;
+    std::vector<Diagnostic> diagnostics;
+  };
+
+  /// Infers port directions and lint findings.
+  ///
+  /// Rules (spec 5.2): no source + sink -> input; source + no sink -> output;
+  /// both -> internal net; neither -> error; explicit input/output/nonport
+  /// overrides inference. When @a portCheck is set, explicit ports are
+  /// compared with inferred usage (conflicts and new/missing ports error).
+  DirectionResult inferDirections(const std::vector<DeclIR>& decls,
+                                  bool portCheck = false) const;
+
+private:
+  std::map<std::string, Node> nodes_;
+};
+
+/// Walks @a ir and populates @a graph with sources and sinks.
+void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
+                     NetGraph& graph);
+
+} // namespace mhdlc::infer
