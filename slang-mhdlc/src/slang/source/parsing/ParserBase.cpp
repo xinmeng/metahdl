@@ -271,6 +271,7 @@ void ParserBase::Window::moveToNext() {
     lastConsumed = currentToken;
     currentToken = Token();
     currentOffset++;
+    consumedTokenCount++;
 }
 
 void ParserBase::Window::insertHead(std::span<const Token> tokens) {

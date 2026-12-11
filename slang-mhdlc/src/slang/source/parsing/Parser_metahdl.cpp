@@ -83,14 +83,16 @@ MetaHDLFFStatementSyntax& Parser::parseMetaHDLFFStatement(AttrList attributes) {
         if (isMetaHDLEndKeyword(peek().kind))
             break;
 
-        SourceLocation loc = peek().location();
+        uint64_t consumedBefore = getConsumedTokenCount();
         auto* item = &parseMetaHDLFFItem();
 
         // The item parser can return without consuming anything (e.g. on a
         // stray `)`); drop that empty item, diagnose and skip the offending
         // token so we make progress towards the next item or `endff` instead
-        // of looping forever.
-        if (peek().location() == loc) {
+        // of looping forever. Compare the token consumption counter rather
+        // than source locations: preprocessor loop replays reuse the original
+        // body tokens, so consecutive iterations share a location.
+        if (getConsumedTokenCount() == consumedBefore) {
             if (!isMetaHDLEndKeyword(peek().kind) && !peek(TokenKind::EndOfFile)) {
                 skipToken(errored ? std::nullopt
                                   : std::make_optional(diag::ExpectedStatement));
@@ -162,13 +164,16 @@ MetaHDLFSMStatementSyntax& Parser::parseMetaHDLFSMStatement(AttrList attributes)
             continue;
         }
 
-        SourceLocation loc = peek().location();
+        uint64_t consumedBefore = getConsumedTokenCount();
         auto* statement = &parseStatement();
 
         // parseStatement reports and returns without consuming anything when it
         // cannot parse a statement. Drop that empty statement and skip the
         // offending token so we can recover at the state list or `endfsm`.
-        if (peek().location() == loc) {
+        // Compare the token consumption counter rather than source locations:
+        // preprocessor loop replays reuse the original body tokens, so
+        // consecutive iterations share a location.
+        if (getConsumedTokenCount() == consumedBefore) {
             if (!isMetaHDLEndKeyword(peek().kind) && !peek(TokenKind::EndOfFile)) {
                 skipToken(errored ? std::nullopt
                                   : std::make_optional(diag::ExpectedStatement));

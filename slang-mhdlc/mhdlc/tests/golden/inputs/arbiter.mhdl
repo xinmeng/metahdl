@@ -1,9 +1,8 @@
 fsm arb;
 
-slave_grnt_1 = 1'b0;
-slave_grnt_2 = 1'b0;
-slave_grnt_3 = 1'b0;
-slave_grnt_4 = 1'b0;
+`for (i=1; `i<=`SLV_NUM; i++)
+slave_grnt_`i = 1'b0;
+`endfor
 
 `for (i=1; `i<=`SLV_NUM; i++)
  `let j = `i + 1

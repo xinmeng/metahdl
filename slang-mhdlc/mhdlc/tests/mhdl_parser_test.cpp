@@ -225,6 +225,36 @@ TEST_CASE("MetaHDL ff blocks parse explicit clock and reset", "[mhdl-parser][ff]
     CHECK(!clockFf.reset);
 }
 
+TEST_CASE("MetaHDL ff items replayed by a `for directive are all kept",
+          "[mhdl-parser][ff][replay]") {
+    // Every iteration of a preprocessor-replayed loop reuses the body tokens
+    // and therefore their source locations. The item list progress guard must
+    // not treat the second replayed item as a non-consuming parse.
+    std::string text =
+        "ff;\n"
+        "`for (i=1; `i<=3; i++)\n"
+        "  a_`i, a_`i;\n"
+        "`endfor\n"
+        "endff\n";
+    ParseFixture f(text, "ff_replay.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    auto& ff = module.members[0]->as<MetaHDLFFStatementSyntax>();
+    REQUIRE(ff.items.size() == 3);
+    for (size_t i = 0; i < ff.items.size(); i++) {
+        std::string name = "a_" + std::to_string(i + 1);
+        REQUIRE(ff.items[i]->target->kind == SyntaxKind::IdentifierName);
+        REQUIRE(ff.items[i]->expr->kind == SyntaxKind::IdentifierName);
+        CHECK(ff.items[i]->target->as<IdentifierNameSyntax>().identifier.valueText() == name);
+        CHECK(ff.items[i]->expr->as<IdentifierNameSyntax>().identifier.valueText() == name);
+    }
+    CHECK(!ff.endKeyword.isMissing());
+}
+
 TEST_CASE("MetaHDL fsm blocks parse states and goto transitions", "[mhdl-parser][fsm]") {
     std::string text =
         "fsm cmdrx, clk, rst_n;\n"
@@ -291,6 +321,51 @@ TEST_CASE("MetaHDL fsm_nc sets the nc flag and allows a prologue", "[mhdl-parser
     REQUIRE(fsm.states.size() == 1);
     CHECK(fsm.states[0]->label.valueText() == "S1");
     CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL fsm prologue statements replayed by a `for directive are all kept",
+          "[mhdl-parser][fsm][replay]") {
+    // The inner loop replays a single-statement body, so consecutive replayed
+    // statements start at the same source location; the outer body has more
+    // than one statement and is replayed for several iterations. A progress
+    // guard that compares source locations reports ExpectedStatement here and
+    // drops replayed statements.
+    std::string text =
+        "fsm f;\n"
+        "`for (i=1; `i<=3; i++)\n"
+        "`for (j=1; `j<=2; j++)\n"
+        "gnt_`i`j = 1'b0;\n"
+        "`endfor\n"
+        "req_`i = 1'b1;\n"
+        "ack_`i = 1'b1;\n"
+        "`endfor\n"
+        "IDLE: begin\n"
+        "  goto IDLE;\n"
+        "end\n"
+        "endfsm\n";
+    ParseFixture f(text, "fsm_replay.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    auto& fsm = module.members[0]->as<MetaHDLFSMStatementSyntax>();
+    REQUIRE(fsm.statements.size() == 12);
+    CHECK(!fsm.endKeyword.isMissing());
+    REQUIRE(fsm.states.size() == 1);
+    CHECK(fsm.states[0]->label.valueText() == "IDLE");
+
+    std::vector<std::string> expected = {"gnt_11", "gnt_12", "req_1",  "ack_1", "gnt_21", "gnt_22",
+                                         "req_2",  "ack_2",  "gnt_31", "gnt_32", "req_3", "ack_3"};
+    for (size_t i = 0; i < expected.size(); i++) {
+        REQUIRE(fsm.statements[i]->kind == SyntaxKind::ExpressionStatement);
+        auto& stmt = fsm.statements[i]->as<ExpressionStatementSyntax>();
+        REQUIRE(stmt.expr->kind == SyntaxKind::AssignmentExpression);
+        auto& assign = stmt.expr->as<BinaryExpressionSyntax>();
+        REQUIRE(assign.left->kind == SyntaxKind::IdentifierName);
+        CHECK(assign.left->as<IdentifierNameSyntax>().identifier.valueText() == expected[i]);
+    }
 }
 
 TEST_CASE("MetaHDL goto is only allowed inside an fsm block", "[mhdl-parser][fsm]") {

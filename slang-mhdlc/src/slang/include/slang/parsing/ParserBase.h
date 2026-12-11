@@ -45,6 +45,12 @@ protected:
     Token getLastConsumed() const;
     bool haveDiagAtCurrentLoc();
 
+    /// The total number of tokens consumed from the token stream so far. This is
+    /// monotonic and advances for every consumed token, including tokens replayed
+    /// by the preprocessor that reuse the original source locations, so it can be
+    /// used to detect that a parse operation made progress.
+    uint64_t getConsumedTokenCount() const { return window.consumedTokenCount; }
+
     const std::pair<Token, Token>& getLastPoppedDelims() const { return lastPoppedDelims; }
 
     Preprocessor& getPP() { return window.tokenSource; }
@@ -74,6 +80,9 @@ protected:
 
         // the last token we consumed
         Token lastConsumed;
+
+        // total number of tokens consumed so far; only ever incremented
+        uint64_t consumedTokenCount = 0;
 
         // the current offset within the lookahead buffer
         size_t currentOffset = 0;
