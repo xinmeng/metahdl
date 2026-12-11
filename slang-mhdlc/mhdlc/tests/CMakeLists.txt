@@ -2,6 +2,7 @@ add_executable(mhdlc_tests options_test.cpp input_resolver_test.cpp ib_parser_te
                              module_db_test.cpp mhdl_pp_test.cpp mhdl_parser_test.cpp
                              infer_ir_test.cpp infer_direction_test.cpp infer_width_test.cpp
                              infer_oracle_test.cpp infer_params_test.cpp infer_fsm_test.cpp
+                             infer_control_test.cpp
                              lower_skeleton_test.cpp lower_ff_test.cpp lower_fsm_test.cpp
                              lower_inst_test.cpp lower_fidelity_test.cpp
                              lower_verilog_test.cpp metahdl_vars_test.cpp
@@ -20,6 +21,7 @@ add_test(NAME infer-width COMMAND mhdlc_tests "[infer][width]")
 add_test(NAME infer-oracle COMMAND mhdlc_tests "[infer][oracle]")
 add_test(NAME infer-params COMMAND mhdlc_tests "[infer][params]")
 add_test(NAME infer-fsm COMMAND mhdlc_tests "[infer][fsm]")
+add_test(NAME infer-control COMMAND mhdlc_tests "[infer][control]")
 add_test(NAME lower-skeleton COMMAND mhdlc_tests "[lower][skeleton]")
 add_test(NAME lower-ff COMMAND mhdlc_tests "[lower][ff]")
 add_test(NAME lower-fsm COMMAND mhdlc_tests "[lower][fsm]")

@@ -37,13 +37,16 @@ struct FsmInfo {
 
 /// Checks every `fsm` / `fsm_nc` block of @a ir (spec 5.6).
 ///
+/// `relaxedfsm` is an EVAR: each block uses the value in effect at its source
+/// position (default true), so one module can mix strict and relaxed blocks.
+///
 /// - dead states (no outgoing goto) and unreachable states (no incoming goto)
-///   are warnings when @a relaxed is true and errors otherwise;
+///   are warnings when relaxedfsm is true and errors otherwise;
 /// - duplicate state labels and unknown goto targets are always errors.
 ///
 /// The returned info is in source order and feeds FSM lowering; diagnostics are
 /// appended to @a diagnostics.
-std::vector<FsmInfo> checkFsms(const ModuleIR& ir, bool relaxed,
+std::vector<FsmInfo> checkFsms(const ModuleIR& ir,
                                std::vector<Diagnostic>& diagnostics);
 
 } // namespace mhdlc::infer

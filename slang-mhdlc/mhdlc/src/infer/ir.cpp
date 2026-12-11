@@ -403,11 +403,47 @@ const BlockIR* ModuleIR::findBlock(const MemberSyntax& member) const {
   return nullptr;
 }
 
+std::optional<bool> controlBoolValue(const ControlIR& control) {
+  switch (control.op) {
+    case ControlIR::Op::Plus:
+      return true;
+    case ControlIR::Op::Minus:
+      return false;
+    case ControlIR::Op::Assign:
+      if (control.number)
+        return *control.number != 0;
+      if (control.text == "true" || control.text == "1")
+        return true;
+      if (control.text == "false" || control.text == "0")
+        return false;
+      return std::nullopt;
+    case ControlIR::Op::None:
+      // `metahdl name;` does nothing (legacy warns and keeps the old value).
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 const ControlIR* ModuleIR::findControl(std::string_view name) const {
   const ControlIR* result = nullptr;
   for (const auto& control : controls) {
-    if (control.name == name)
+    // Bare statements are no-ops, so they must not shadow an earlier
+    // assignment (legacy `metahdl + portchk; metahdl portchk;` keeps checking).
+    if (control.name == name && control.op != ControlIR::Op::None)
       result = &control;
+  }
+  return result;
+}
+
+std::optional<bool> ModuleIR::boolControlAt(std::string_view name,
+                                            size_t order) const {
+  std::optional<bool> result;
+  for (const auto& control : controls) {
+    if (control.name != name || control.order > order)
+      continue;
+    // Bare statements and unparseable `=` values leave the state unchanged.
+    if (const std::optional<bool> value = controlBoolValue(control))
+      result = *value;
   }
   return result;
 }

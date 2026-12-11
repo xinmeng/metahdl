@@ -27,13 +27,17 @@ void collectGotos(const SyntaxNode& node,
 
 } // namespace
 
-std::vector<FsmInfo> checkFsms(const ModuleIR& ir, bool relaxed,
+std::vector<FsmInfo> checkFsms(const ModuleIR& ir,
                                std::vector<Diagnostic>& diagnostics) {
   std::vector<FsmInfo> result;
   for (const auto& block : ir.blocks) {
     if (block.kind != BlockIR::Kind::FSM || !block.syntax)
       continue;
     const auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
+
+    // `relaxedfsm` is an EVAR: controls apply from their source position
+    // onward, so resolve it as of this block and default to relaxed.
+    const bool relaxed = ir.boolControlAt("relaxedfsm", block.order).value_or(true);
 
     FsmInfo info;
     info.name = std::string(fsm.name.valueText());

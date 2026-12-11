@@ -1,6 +1,7 @@
 #include "mhdlc/infer/infer.hh"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <utility>
@@ -13,27 +14,12 @@ namespace {
 
 using namespace slang::syntax;
 
+/// Module-wide boolean control value: the last effective assignment wins.
+/// Bare statements (`metahdl name;`) are no-ops, so they leave the previous
+/// value (or @a defaultValue) in place, matching legacy behavior.
 bool controlFlag(const ModuleIR& ir, std::string_view name, bool defaultValue) {
-  const ControlIR* control = ir.findControl(name);
-  if (!control)
-    return defaultValue;
-  switch (control->op) {
-    case ControlIR::Op::Plus:
-      return true;
-    case ControlIR::Op::Minus:
-      return false;
-    case ControlIR::Op::Assign:
-      if (control->number)
-        return *control->number != 0;
-      if (control->text == "true" || control->text == "1")
-        return true;
-      if (control->text == "false" || control->text == "0")
-        return false;
-      return defaultValue;
-    case ControlIR::Op::None:
-      return defaultValue;
-  }
-  return defaultValue;
+  return ir.boolControlAt(name, std::numeric_limits<size_t>::max())
+      .value_or(defaultValue);
 }
 
 std::string locationText(slang::SourceLocation location) {
@@ -504,10 +490,21 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                            const ModuleDB& db) {
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
+
+  // `metahdl name;` is accepted by the parser but does nothing; report the
+  // legacy warning once per statement. The statement itself is a no-op for
+  // every control (portchk/relaxedfsm/clock/reset/...).
+  for (const auto& control : result.ir.controls) {
+    if (control.op == ControlIR::Op::None) {
+      result.diagnostics.push_back(Diagnostic::warning(
+          "mhdl::infer.control-noop",
+          "nothing is done for '" + control.name + "'", control.location));
+    }
+  }
+
   result.portCheck = controlFlag(result.ir, "portchk", false);
 
-  result.fsms = checkFsms(result.ir, controlFlag(result.ir, "relaxedfsm", true),
-                          result.diagnostics);
+  result.fsms = checkFsms(result.ir, result.diagnostics);
 
   const std::vector<ResolvedInstance> instances =
       resolveInstances(result.ir, db, result.diagnostics);

@@ -163,6 +163,18 @@ TEST_CASE("portchk reports missing ports as errors", "[metahdl-vars][driver]") {
   CHECK_FALSE(hasOutput(bad.root(), "bad.sv"));
 }
 
+TEST_CASE("bare portchk keeps an earlier + portchk assignment",
+          "[metahdl-vars][driver]") {
+  mhdlctest::TempTree tree{
+      {"mb/bare.mhdl",
+       "metahdl + portchk;\n"
+       "metahdl portchk;\n"
+       "input i;\n"
+       "output o;\n"}};
+  CHECK(mhdlc::runCompiler(makeOptions(tree.root(), "bare.mhdl")) == 1);
+  CHECK_FALSE(hasOutput(tree.root(), "bare.sv"));
+}
+
 TEST_CASE("exitonwarning escalates warnings in its source range",
           "[metahdl-vars][driver]") {
   mhdlctest::TempTree enabled{

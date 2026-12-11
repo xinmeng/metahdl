@@ -216,6 +216,14 @@ struct ControlIR {
   size_t order = 0;
 };
 
+/// Interprets @a control as a boolean assignment.
+///
+/// `metahdl + name;` / `metahdl - name;` and `metahdl name = true|false|1|0;`
+/// yield the assigned value. Bare statements (`metahdl name;`) and `=` values
+/// that are not boolean have no effect, so they yield nullopt (legacy
+/// "nothing is done" semantics).
+std::optional<bool> controlBoolValue(const ControlIR& control);
+
 /// Per-module intermediate representation built from the MetaHDL CST.
 struct ModuleIR {
   std::string name;
@@ -239,9 +247,18 @@ struct ModuleIR {
   const ParamIR* findParam(std::string_view name) const;
   const BlockIR* findBlock(const slang::syntax::MemberSyntax& member) const;
 
-  /// Returns the control with the given name, using the last assignment in
-  /// source order. Returns nullptr when the control was never mentioned.
+  /// Returns the last effective control with the given name in source order.
+  /// Bare statements (`metahdl name;`, Op::None) are no-ops and never
+  /// returned. Returns nullptr when the control never got an assignment.
   const ControlIR* findControl(std::string_view name) const;
+
+  /// Effective value of the boolean control @a name as of source @a order.
+  ///
+  /// Only assignments at or before @a order apply (EVAR semantics); bare
+  /// statements and non-boolean `=` values leave the previous value unchanged.
+  /// Returns nullopt when no effective assignment precedes @a order, so the
+  /// caller's default applies.
+  std::optional<bool> boolControlAt(std::string_view name, size_t order) const;
 };
 
 /// Maps an input/output/inout/ref token to a PortDir. Unknown tokens map to
