@@ -45,6 +45,7 @@ namespace mhdlc {
 enum class CaseModifier { Propagate, Macro, Eliminate };
 struct Options {
   std::vector<std::string> files;
+  std::vector<std::string> fileLists;      // -f
   std::vector<std::string> includePaths;   // -I
   std::vector<std::string> ipBases;        // -ib
   std::string mhdlBase;                    // -mb
@@ -221,13 +222,14 @@ TEST_CASE("parses mhdlc-compatible options") {
   const char* argv[] = {"slang-mhdlc", "-mb", "m", "-ib", "p1", "-ib", "p2",
                         "-I", "inc", "-o", "out", "-D", "WIDTH=8",
                         "-f", "files.lst", "-verilog", "top.mhdl"};
-  auto o = mhdlc::parseCommandLine(13, const_cast<char**>(argv));
+  auto o = mhdlc::parseCommandLine(17, const_cast<char**>(argv));
   REQUIRE(o.mhdlBase == "m");
   REQUIRE(o.ipBases == std::vector<std::string>{"p1", "p2"});
   REQUIRE(o.includePaths == std::vector<std::string>{"inc"});
   REQUIRE(o.outputBase == "out");
   REQUIRE(o.defines == std::vector<std::string>{"WIDTH=8"});
-  REQUIRE(o.files == std::vector<std::string>{"files.lst", "top.mhdl"});
+  REQUIRE(o.fileLists == std::vector<std::string>{"files.lst"});
+  REQUIRE(o.files == std::vector<std::string>{"top.mhdl"});
   REQUIRE(o.verilog);
 }
 
@@ -297,8 +299,10 @@ printf '%s\n' "$@" > "${FAKE_LOG}"
 exit 7
 EOF
 chmod +x "$TMP/python3"
+export PATH="$TMP:$PATH"
+export FAKE_LOG="$TMP/log"
 set +e
-FAKE_LOG="$TMP/log" "$BIN" design-analysis-mode --interactive --plain >/dev/null 2>&1
+"$BIN" design-analysis-mode --interactive --plain >/dev/null 2>&1
 rc=$?
 set -e
 test "$rc" -eq 7
@@ -505,7 +509,7 @@ git commit -m "docs(mhdlc): record M0 scaffold status"
 
 # Part B — M1 兼容 mhdlc
 
-> M1 起点：M0 全绿。M1 的所有 slang 修改都在 `src/slang/`，最终由 Task 36 统一 snapshot 进 vendor patch。
+> M1 起点：M0 全绿。M1 的所有 slang 修改都在 `src/slang/`，最终由 Task 37 统一 snapshot 进 vendor patch。
 
 ## W1 预处理器扩展
 
@@ -1024,7 +1028,47 @@ git add slang-mhdlc/mhdlc/tests
 git commit -m "test(mhdlc): add golden regression suite"
 ```
 
-### Task 36: vendor snapshot 与 M1 收尾
+### Task 36: 复杂 SV 例化集成测试（DWC PCIe pex16_DWC_pcie_ctl）
+
+**Files:**
+- Create: `slang-mhdlc/mhdlc/tests/dwc/README.md`
+- Create: `slang-mhdlc/mhdlc/tests/dwc/top_pcie.mhdl`
+- Create: `slang-mhdlc/mhdlc/tests/dwc/run_dwc_test.sh`
+- Create: `slang-mhdlc/mhdlc/tests/dwc/expected/`（接口摘要与生成代码快照）
+
+**外部依赖（不在仓库内）：**
+- DWC 源码：`/Users/zh0019/works/h/naqu/src/naqu/design/pcie/x16/i_DWC_pcie_ctl_X16/src`
+- filelist：`DWC_pcie_ctl.lst`（673 个文件）；顶层 `pex16_DWC_pcie_ctl`。
+- 测试以环境变量 `DWC_SRC` 提供源码目录；未设置或目录不存在时打印 `SKIP` 并以 0 退出（CI 友好）。
+
+**测试内容：**
+1. `top_pcie.mhdl` 同时覆盖 mhdl 语法、端口推断与代码生成：
+   - 以 prefix/suffix 或显式连接例化 `pex16_DWC_pcie_ctl`（先读其 module 头，
+     选 clock/reset 与少量 IO 端口做连接）；
+   - 含 `assign`、`ff-endff`、`fsm-endfsm` 各至少一例，且其端口由与
+     DWC 实例的连接反推（input/output 方向正确）；
+   - 对含 `struct`/`interface`/MDA/typedef 的端口，验证 interface 提取不崩溃
+     且宽度/类型原文保留（完整类型推断在 M2 扩展，M1 记录能力边界）。
+2. 运行：`slang-mhdlc -mb tests/dwc -ib "$DWC_SRC" -o <tmp> top_pcie.mhdl`。
+3. 验证：
+   - `pex16_DWC_pcie_ctl` 接口被提取（端口数 > 0、参数表非空，统计写入
+     `expected/` 快照并断言）；
+   - 生成的 SV 含展开后的 `.port(net)` 连接与推断端口声明；
+   - 用 slang 对生成文件做 parse（0 error）；若全库 elaborate 在 5 分钟内可完成，
+     则附加 `--ignore-unknown-modules --allow-hierarchical-const
+     --allow-use-before-declare` 做 elaborate 验证，否则记录 parse-only 及原因。
+4. 性能：记录接口提取与生成耗时到 README（不设硬门槛，偏离记录即可）。
+
+- [ ] **Step 1: 读 DWC 顶层 module 头，写 `top_pcie.mhdl` 与 runner。**
+- [ ] **Step 2: 运行（`DWC_SRC=... ctest -R dwc` 或直接脚本），冻结 `expected/`。**
+- [ ] **Step 3: Commit**
+
+```bash
+git add slang-mhdlc/mhdlc/tests/dwc
+git commit -m "test(mhdlc): integrate pex16_DWC_pcie_ctl complex-SV instantiation"
+```
+
+### Task 37: vendor snapshot 与 M1 收尾
 
 **Files:**
 - Modify: `slang-mhdlc/vendor/vendor.lock.json`、`slang-mhdlc/vendor/patches/slang/local.patch`（由脚本生成）
@@ -1058,6 +1102,6 @@ M1 验收后基于 spec 新写两份计划，不在本计划执行范围：
 
 ## 计划自审记录
 
-- Spec 覆盖：M0（§8 构建、§9 入口雏形）、M1（§4 前端、§5 推断、§6 生成、§7 诊断、§10 测试、§11 M1）均有任务映射；M2/M3 明确划入后续计划。
+- Spec 覆盖：M0（§8 构建、§9 入口雏形）、M1（§4 前端、§5 推断、§6 生成、§7 诊断、§10 测试、§11 M1）均有任务映射；M2/M3 明确划入后续计划。Task 36 覆盖用户要求的 DWC `pex16_DWC_pcie_ctl` 复杂例化与语法测试。
 - 无 TBD/TODO 占位；所有任务含文件、接口、测试与验收命令。
 - 接口一致性：`Options/ModuleInterface/InputResolver/ModuleDB` 在 Task 2–7 定义，后续任务只扩展字段；`inferModule/lowerToSystemVerilog/lowerToVerilog` 签名固定。
