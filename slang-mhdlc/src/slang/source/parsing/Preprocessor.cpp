@@ -325,7 +325,7 @@ Token Preprocessor::next() {
     return consume();
 }
 
-Token Preprocessor::nextProcessed() {
+Token Preprocessor::nextProcessedCore() {
     // The core preprocessing routine; this method pulls raw tokens from various text
     // files and converts them into a unified logical stream of sanitized tokens that
     // future stages like a parser can ingest without difficulty.
@@ -424,6 +424,10 @@ Token Preprocessor::handleDirectives(Token token) {
                 }
 
                 auto savedLast = std::exchange(lastConsumed, token);
+                if (isMetaHDLBuffer() && handleMetaHDLDirective(token, trivia)) {
+                    lastConsumed = savedLast;
+                    break;
+                }
                 switch (token.directiveKind()) {
                     case SyntaxKind::IncludeDirective:
                         trivia.push_back(handleIncludeDirective(token));
@@ -545,6 +549,14 @@ Token Preprocessor::handleDirectives(Token token) {
 }
 
 Token Preprocessor::nextRaw() {
+    // MetaHDL replay buffers (loop bodies, expanded directive values) take
+    // priority over everything else.
+    if (metaState) {
+        Token metaToken;
+        if (nextMetaHDLToken(metaToken))
+            return metaToken;
+    }
+
     // it's possible we have a token buffered from looking ahead when handling a directive
     if (currentToken)
         return std::exchange(currentToken, Token());

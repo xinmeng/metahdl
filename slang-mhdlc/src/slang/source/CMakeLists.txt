@@ -92,6 +92,7 @@ add_library(
   numeric/Time.cpp
   parsing/Lexer.cpp
   parsing/LexerFacts.cpp
+  parsing/MetaHDLDirectives.cpp
   parsing/NumberParser.cpp
   parsing/Parser.cpp
   parsing/Parser_expressions.cpp

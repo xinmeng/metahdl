@@ -197,8 +197,19 @@ private:
 
     // Internal methods to grab and handle the next token
     Token nextProcessed();
+    Token nextProcessedCore();
     Token nextRaw();
     bool popSource();
+
+    // MetaHDL (.mhdl) dialect support. All behavior is gated on the current
+    // buffer name and the implementation lives in MetaHDLDirectives.cpp.
+    class MetaHDLState;
+    MetaHDLState& metaHDLState();
+    bool isMetaHDLBuffer() const;
+    bool isMetaHDLAtLineStart(Token token) const;
+    bool handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& trivia);
+    bool nextMetaHDLToken(Token& token);
+    Token nextMetaProcessed();
 
     // directive handling methods
     Token handleDirectives(Token token);
@@ -498,6 +509,10 @@ private:
 
     // map from macro name to macro definition
     flat_hash_map<std::string_view, MacroDef> macros;
+
+    // State for the MetaHDL (.mhdl) preprocessor dialect; null until a .mhdl
+    // buffer is encountered.
+    std::shared_ptr<MetaHDLState> metaState;
 
     // list of expanded macro tokens to drain before continuing with active lexer
     SmallVector<Token> expandedTokens;
