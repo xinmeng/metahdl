@@ -152,6 +152,11 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
                                 instance.location});
   }
 
+  // M1 interface limitation: only explicit `.port(if_instance)` connections
+  // are supported. There is no same-name auto-matching for interface ports and
+  // no modport validation (M2); W3 leaves an unconnected interface port without
+  // a resolved interface instance, so it prints as `.port()`.
+  //
   // Legacy mhdlc prints connections in the alphabetical order of its port map,
   // independent of the module's declaration order.
   std::vector<const infer::InstanceConnection*> connections;
