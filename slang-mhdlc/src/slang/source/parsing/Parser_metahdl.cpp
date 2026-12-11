@@ -32,6 +32,14 @@ bool isMetaHDLInstanceItemStart(TokenKind kind) {
     }
 }
 
+/// Tokens that terminate a MetaHDL block or an enclosing standard SV construct.
+/// Error recovery must stop on these instead of consuming them as if they were
+/// block contents.
+bool isMetaHDLEndKeyword(TokenKind kind) {
+    return SyntaxFacts::isEndKeyword(kind) || kind == TokenKind::EndFFKeyword ||
+           kind == TokenKind::EndFSMKeyword || kind == TokenKind::EndRawCodeKeyword;
+}
+
 } // namespace
 
 MetaHDLFFItemSyntax& Parser::parseMetaHDLFFItem() {
@@ -68,8 +76,32 @@ MetaHDLFFStatementSyntax& Parser::parseMetaHDLFFStatement(AttrList attributes) {
     auto semi = expect(TokenKind::Semicolon);
 
     SmallVector<MetaHDLFFItemSyntax*, 4> items;
-    while (!peek(TokenKind::EndFFKeyword) && !peek(TokenKind::EndOfFile))
-        items.push_back(&parseMetaHDLFFItem());
+    bool errored = false;
+    while (!peek(TokenKind::EndFFKeyword) && !peek(TokenKind::EndOfFile)) {
+        // An end keyword here means our `endff` is missing; leave the token for
+        // the enclosing construct to handle.
+        if (isMetaHDLEndKeyword(peek().kind))
+            break;
+
+        SourceLocation loc = peek().location();
+        auto* item = &parseMetaHDLFFItem();
+
+        // The item parser can return without consuming anything (e.g. on a
+        // stray `)`); drop that empty item, diagnose and skip the offending
+        // token so we make progress towards the next item or `endff` instead
+        // of looping forever.
+        if (peek().location() == loc) {
+            if (!isMetaHDLEndKeyword(peek().kind) && !peek(TokenKind::EndOfFile)) {
+                skipToken(errored ? std::nullopt
+                                  : std::make_optional(diag::ExpectedStatement));
+            }
+            errored = true;
+        }
+        else {
+            items.push_back(item);
+            errored = false;
+        }
+    }
 
     auto endKeyword = expect(TokenKind::EndFFKeyword);
     return factory.metaHDLFFStatement(attributes, keyword, clock, clockComma, reset, semi,
@@ -111,11 +143,42 @@ MetaHDLFSMStatementSyntax& Parser::parseMetaHDLFSMStatement(AttrList attributes)
     // Statements that precede the state list form the combinational prologue
     // of the generated state machine (e.g. default assignments).
     SmallVector<StatementSyntax*, 4> statements;
+    bool errored = false;
     while (!peek(TokenKind::EndFSMKeyword) && !peek(TokenKind::EndOfFile)) {
+        // A state label starts the state list.
         if (peek(TokenKind::Identifier) && peek(1).kind == TokenKind::Colon)
             break;
 
-        statements.push_back(&parseStatement());
+        // An end keyword here means our `endfsm` is missing; leave the token
+        // for the enclosing construct to handle.
+        if (isMetaHDLEndKeyword(peek().kind))
+            break;
+
+        if (!isPossibleStatement(peek().kind)) {
+            // parseStatement would report and return without consuming, so
+            // skip the offending token here to make progress.
+            skipToken(errored ? std::nullopt : std::make_optional(diag::ExpectedStatement));
+            errored = true;
+            continue;
+        }
+
+        SourceLocation loc = peek().location();
+        auto* statement = &parseStatement();
+
+        // parseStatement reports and returns without consuming anything when it
+        // cannot parse a statement. Drop that empty statement and skip the
+        // offending token so we can recover at the state list or `endfsm`.
+        if (peek().location() == loc) {
+            if (!isMetaHDLEndKeyword(peek().kind) && !peek(TokenKind::EndOfFile)) {
+                skipToken(errored ? std::nullopt
+                                  : std::make_optional(diag::ExpectedStatement));
+            }
+            errored = true;
+        }
+        else {
+            statements.push_back(statement);
+            errored = false;
+        }
     }
 
     SmallVector<MetaHDLFSMStateSyntax*, 4> states;
@@ -124,6 +187,11 @@ MetaHDLFSMStatementSyntax& Parser::parseMetaHDLFSMStatement(AttrList attributes)
             states.push_back(&parseMetaHDLFSMState());
             continue;
         }
+
+        // An end keyword here means our `endfsm` is missing; leave the token
+        // for the enclosing construct to handle.
+        if (isMetaHDLEndKeyword(peek().kind))
+            break;
 
         // Anything else after the state list is unexpected; report and skip.
         addDiag(diag::ExpectedStatement, peek().range());

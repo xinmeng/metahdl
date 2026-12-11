@@ -313,6 +313,151 @@ TEST_CASE("MetaHDL goto is only allowed inside an fsm block", "[mhdl-parser][fsm
     CHECK(sv.diagnostics().empty());
 }
 
+TEST_CASE("MetaHDL ff recovers from a bad token in the item list", "[mhdl-parser][ff][malformed]") {
+    std::string text =
+        "ff;\n"
+        "  a_ff, a;\n"
+        "  )\n"
+        "  b_ff, b;\n"
+        "endff\n"
+        "assign x = 1'b1;\n";
+    ParseFixture f(text, "ff_bad_item.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    // The stray `)` is diagnosed and skipped; the next item still parses and
+    // the block recovers at `endff` instead of looping forever.
+    REQUIRE(f.hasDiag(slang::diag::ExpectedExpression));
+
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 2);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFFStatement);
+    auto& ff = module.members[0]->as<MetaHDLFFStatementSyntax>();
+    CHECK(!ff.endKeyword.isMissing());
+    REQUIRE(ff.items.size() == 2);
+    CHECK(ff.items[0]->target->as<IdentifierNameSyntax>().identifier.valueText() == "a_ff");
+    CHECK(ff.items[1]->target->as<IdentifierNameSyntax>().identifier.valueText() == "b_ff");
+    CHECK(module.members[1]->kind == SyntaxKind::ContinuousAssign);
+
+    // A bad token right before `endff` also terminates.
+    ParseFixture trailing("ff;\n  )\nendff\n", "ff_bad_item_only.mhdl");
+    auto& trailingCu = trailing.parseMetaHDL();
+    INFO(trailing.diagSummary());
+    CHECK(trailing.hasDiag(slang::diag::ExpectedExpression));
+    auto& trailingFf = trailingCu.members[0]
+                           ->as<MetaHDLModuleSyntax>()
+                           .members[0]
+                           ->as<MetaHDLFFStatementSyntax>();
+    CHECK(!trailingFf.endKeyword.isMissing());
+    CHECK(trailingFf.items.empty());
+}
+
+TEST_CASE("MetaHDL ff stops the item list at an outer end keyword",
+          "[mhdl-parser][ff][malformed]") {
+    ParseFixture f("ff;\n  end\n", "ff_missing_endff.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    // `end` belongs to an enclosing construct: it must not be swallowed as an
+    // item, and the missing `endff` is reported instead. The standard member
+    // loop then reports the dangling `end`.
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFFStatement);
+    auto& ff = module.members[0]->as<MetaHDLFFStatementSyntax>();
+    CHECK(ff.items.empty());
+    CHECK(ff.endKeyword.isMissing());
+    CHECK(f.hasDiag(slang::diag::ExpectedToken));
+    CHECK(f.hasDiag(slang::diag::UnexpectedEndDelim));
+
+    // The exact malformed shape from the review (`ff;\n end endff`) terminates.
+    ParseFixture both("ff;\n  end\nendff\n", "ff_end_then_endff.mhdl");
+    auto& bothCu = both.parseMetaHDL();
+    INFO(both.diagSummary());
+    CHECK(!both.diagnostics().empty());
+    auto& bothModule = bothCu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(bothModule.members.size() == 1);
+    CHECK(bothModule.members[0]->kind == SyntaxKind::MetaHDLFFStatement);
+}
+
+TEST_CASE("MetaHDL fsm recovers from a bad token in the prologue",
+          "[mhdl-parser][fsm][malformed]") {
+    std::string text =
+        "fsm f;\n"
+        "  )\n"
+        "ack = 1'b0;\n"
+        "IDLE: begin\n"
+        "  goto IDLE;\n"
+        "end\n"
+        "endfsm\n";
+    ParseFixture f(text, "fsm_bad_prologue.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    // The stray `)` is diagnosed and skipped; the remaining prologue statement
+    // and the state list still parse and the block recovers at `endfsm`.
+    CHECK(f.hasDiag(slang::diag::ExpectedStatement));
+
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFSMStatement);
+    auto& fsm = module.members[0]->as<MetaHDLFSMStatementSyntax>();
+    CHECK(!fsm.endKeyword.isMissing());
+    REQUIRE(fsm.statements.size() == 1);
+    CHECK(fsm.statements[0]->kind == SyntaxKind::ExpressionStatement);
+    REQUIRE(fsm.states.size() == 1);
+    CHECK(fsm.states[0]->label.valueText() == "IDLE");
+
+    // A bad token directly before `endfsm` also terminates.
+    ParseFixture bare("fsm f;\n  )\nendfsm\n", "fsm_bad_prologue_only.mhdl");
+    auto& bareCu = bare.parseMetaHDL();
+    INFO(bare.diagSummary());
+    CHECK(bare.hasDiag(slang::diag::ExpectedStatement));
+    auto& bareFsm = bareCu.members[0]
+                        ->as<MetaHDLModuleSyntax>()
+                        .members[0]
+                        ->as<MetaHDLFSMStatementSyntax>();
+    CHECK(!bareFsm.endKeyword.isMissing());
+    CHECK(bareFsm.statements.empty());
+    CHECK(bareFsm.states.empty());
+
+    // The malformed shape from the review (`fsm f;\n always_comb ...`) also
+    // terminates: the non-statement token is reported and skipped.
+    ParseFixture keyword(
+        "fsm f;\n"
+        "always_comb begin end\n"
+        "endfsm\n",
+        "fsm_bad_prologue_keyword.mhdl");
+    auto& keywordCu = keyword.parseMetaHDL();
+    INFO(keyword.diagSummary());
+    CHECK(keyword.hasDiag(slang::diag::ExpectedStatement));
+    auto& keywordFsm = keywordCu.members[0]
+                           ->as<MetaHDLModuleSyntax>()
+                           .members[0]
+                           ->as<MetaHDLFSMStatementSyntax>();
+    CHECK(!keywordFsm.endKeyword.isMissing());
+    CHECK(keywordFsm.states.empty());
+}
+
+TEST_CASE("MetaHDL fsm stops the prologue at an outer end keyword",
+          "[mhdl-parser][fsm][malformed]") {
+    ParseFixture f("fsm f;\n  end\n", "fsm_missing_endfsm.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    // `end` belongs to an enclosing construct: it must not be consumed as a
+    // prologue statement, and the missing `endfsm` is reported instead.
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::MetaHDLFSMStatement);
+    auto& fsm = module.members[0]->as<MetaHDLFSMStatementSyntax>();
+    CHECK(fsm.statements.empty());
+    CHECK(fsm.states.empty());
+    CHECK(fsm.endKeyword.isMissing());
+    CHECK(f.hasDiag(slang::diag::ExpectedToken));
+    CHECK(f.hasDiag(slang::diag::UnexpectedEndDelim));
+}
+
 TEST_CASE("MetaHDL control statements parse all forms", "[mhdl-parser][metahdl]") {
     std::string text =
         "metahdl portchk;\n"
@@ -505,6 +650,30 @@ TEST_CASE("MetaHDL instances parse implicit and extended connections", "[mhdl-pa
     CHECK(x1m.items.empty());
 
     CHECK(f.print(cu) == text);
+}
+
+TEST_CASE("MetaHDL bare module name with instance name parses as a declaration",
+          "[mhdl-parser][inst][fallback]") {
+    // Parser-level disambiguation is impossible: `moda u;` is indistinguishable
+    // from `Type var;` (`pair_t p;` in the mixed fixture must stay a
+    // declaration). W3 ModuleIR resolves a single-declarator data declaration
+    // whose type name matches a known module as an instance with default
+    // connections. This test pins the current parser fallback for that work.
+    ParseFixture f("moda u;\n", "inst_bare_name.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 1);
+    REQUIRE(module.members[0]->kind == SyntaxKind::DataDeclaration);
+
+    auto& decl = module.members[0]->as<DataDeclarationSyntax>();
+    REQUIRE(decl.type->kind == SyntaxKind::NamedType);
+    CHECK(decl.type->as<NamedTypeSyntax>().name->getFirstToken().valueText() == "moda");
+    REQUIRE(decl.declarators.size() == 1);
+    CHECK(decl.declarators[0]->name.valueText() == "u");
+    CHECK(f.print(cu) == "moda u;\n");
 }
 
 namespace {
