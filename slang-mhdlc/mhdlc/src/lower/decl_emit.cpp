@@ -53,7 +53,18 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt)
 
   std::string text(directionKeyword(info.dir));
   text += ' ';
-  text += info.typeText.empty() ? "logic" : info.typeText;
+  if (info.dir == mhdlc::PortDir::Inout) {
+    // SystemVerilog requires inout ports to be nets. `inout logic` would
+    // declare a variable and fail elaboration (InOutPortCannotBeVariable).
+    text += "wire";
+    if (!info.typeText.empty() && info.typeText != "wire") {
+      text += ' ';
+      text += info.typeText;
+    }
+  }
+  else {
+    text += info.typeText.empty() ? "logic" : info.typeText;
+  }
   std::string range = info.widthExpr;
   if (range.empty() && opt.forceWidthOutput)
     range = "0:0";

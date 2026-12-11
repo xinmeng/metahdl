@@ -4,6 +4,7 @@
 #include <string>
 
 #include "infer_test_util.hh"
+#include "lower_test_util.hh"
 #include "mhdlc/lower/lower.hh"
 
 namespace {
@@ -47,28 +48,38 @@ TEST_CASE("module skeleton emits grouped ports and declarations", "[lower][skele
       "\n"
       "endmodule\n";
   CHECK(sv == expected);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("ports are grouped by direction then sorted by name", "[lower][skeleton]") {
   const std::string sv = lowerText(
       "input z_in;\n"
+      "inout io;\n"
       "output a_out;\n"
-      "assign a_out = z_in;\n",
+      "assign a_out = z_in;\n"
+      "assign io = z_in ? 1'b1 : 1'bz;\n",
       "grouping");
 
   const std::string expected =
       "module grouping (\n"
       "   z_in,\n"
-      "   a_out\n"
+      "   a_out,\n"
+      "   io\n"
       ");\n"
       "\n"
       "   input logic z_in;\n"
       "   output logic a_out;\n"
+      "   inout wire io;\n"
       "\n"
       "   assign a_out = z_in;\n"
       "\n"
+      "   assign io = z_in ? 1'b1 : 1'bz;\n"
+      "\n"
       "endmodule\n";
   CHECK(sv == expected);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("declared internal and unused nets become logic declarations",
@@ -97,6 +108,8 @@ TEST_CASE("declared internal and unused nets become logic declarations",
   // Ports are not redeclared as logic (a duplicate variable declaration would
   // not elaborate).
   CHECK(sv.find("\n   logic [3:0] y;") == std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("forceWidthOutput attaches a range to every signal", "[lower][skeleton]") {
@@ -113,6 +126,8 @@ TEST_CASE("forceWidthOutput attaches a range to every signal", "[lower][skeleton
   CHECK(sv.find("input logic [0:0] i;") != std::string::npos);
   CHECK(sv.find("output logic [0:0] o;") != std::string::npos);
   CHECK(sv.find("logic [0:0] tmp;") != std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("parameters are emitted before declarations", "[lower][skeleton]") {
@@ -127,6 +142,8 @@ TEST_CASE("parameters are emitted before declarations", "[lower][skeleton]") {
   CHECK(sv.find("   parameter W = 8;\n   localparam D = 4;\n") != std::string::npos);
   CHECK(sv.find("input logic [W - 1:0] i;") != std::string::npos);
   CHECK(sv.find("output logic [W - 1:0] o;") != std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("lowerToVerilog is not implemented in W4a", "[lower][skeleton]") {

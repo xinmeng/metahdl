@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "infer_test_util.hh"
+#include "lower_test_util.hh"
 #include "mhdlc/lower/lower.hh"
 
 namespace {
@@ -92,6 +93,8 @@ module ffsample (
 endmodule
 )";
   CHECK(normalize(sv) == normalize(expected));
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("bare ff uses the default clock and reset", "[lower][ff]") {
@@ -116,6 +119,8 @@ always_ff @(posedge clock or negedge reset_n)
       q <= d;
    end
 )")) != std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("ff clock and reset follow metahdl controls by source position",
@@ -146,6 +151,8 @@ TEST_CASE("ff clock and reset follow metahdl controls by source position",
   CHECK(normalized.find("always_ff @(posedge clk_b or negedge rst_b)") !=
         std::string::npos);
   CHECK(sv.find("metahdl") == std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
 
 TEST_CASE("ff with an explicit clock still uses the effective reset", "[lower][ff]") {
@@ -164,4 +171,6 @@ TEST_CASE("ff with an explicit clock still uses the effective reset", "[lower][f
   CHECK(normalized.find("always_ff @(posedge clk_a or negedge reset_n)") !=
         std::string::npos);
   CHECK(sv.find("input logic reset_n;") != std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
 }
