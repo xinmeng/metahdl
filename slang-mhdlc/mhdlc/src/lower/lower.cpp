@@ -258,9 +258,20 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   const std::vector<DeclEntry> extraDecls;
   appendDeclarations(out, inferred, unit, opt, extraDecls);
 
+  size_t fallbackOrder = 0;
   for (const auto* member : unit.members) {
+    const size_t memberOrder = fallbackOrder++;
     if (!member || isSynthesizedMember(*member, inferred.ir))
       continue;
+
+    if (member->kind == slang::syntax::SyntaxKind::MetaHDLFFStatement) {
+      const infer::BlockIR* block = inferred.ir.findBlock(*member);
+      appendFfBlock(out,
+                    member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
+                    inferred.ir, block ? block->order : memberOrder);
+      appendBlankLine(out);
+      continue;
+    }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLRawCode) {
       appendRawCode(out, member->as<slang::syntax::MetaHDLRawCodeSyntax>());
