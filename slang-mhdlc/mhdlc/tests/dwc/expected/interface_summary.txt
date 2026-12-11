@@ -1,0 +1,19 @@
+module pex16_DWC_pcie_ctl
+ports 942
+params 1
+param INST = 0
+directions input=249 output=693 inout=0 interface=0 nonport=0
+port core_clk dir=input type=- width=1
+port sticky_rst_n dir=input type=- width=1
+port pwr_rst_n dir=input type=- width=1
+port core_rst_n dir=input type=- width=1
+port perst_n dir=input type=- width=1
+port device_type dir=input type=- width=3:0
+port app_xfer_pending dir=input type=- width=1
+port app_init_rst dir=input type=- width=1
+port app_req_entr_l1 dir=input type=- width=1
+port radm_idle dir=output type=- width=1
+port training_rst_n dir=output type=- width=1
+port en_aux_clk_g dir=output type=- width=1
+port tdata_dti_up dir=input type=- width=160-1:0
+port mac_phy_messagebus dir=output type=- width=16*8-1:0

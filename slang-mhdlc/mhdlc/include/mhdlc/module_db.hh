@@ -34,7 +34,11 @@ struct ModuleInterface {
 /// Lazily loads module interfaces through an InputResolver.
 class ModuleDB {
 public:
-  explicit ModuleDB(class InputResolver& resolver);
+  /// @a includePaths and @a defines are forwarded to the IP parser so sources
+  /// with `include / `ifdef dependencies parse like the located file itself.
+  explicit ModuleDB(class InputResolver& resolver,
+                    std::vector<std::string> includePaths = {},
+                    std::vector<std::string> defines = {});
 
   /// Returns the interface for @a name, parsing its source file on first use.
   /// Returns nullptr when no source file can be located, or when the located
@@ -50,6 +54,8 @@ public:
 
 private:
   class InputResolver& resolver_;
+  std::vector<std::string> includePaths_;
+  std::vector<std::string> defines_;
   std::unordered_map<std::string, ModuleInterface> cache_;
   std::unordered_set<std::string> notFound_;
   size_t parseCount_ = 0;

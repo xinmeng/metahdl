@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "slang/diagnostics/DiagnosticEngine.h"
+#include "slang/parsing/Preprocessor.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxTree.h"
 #include "slang/text/SourceManager.h"
@@ -51,8 +52,28 @@ std::string rawText(const SourceManager& sourceManager, SourceRange range) {
   return std::string(buffer.substr(begin, last - begin));
 }
 
+/// Concatenates the raw text of every token below @a node. Used when a syntax
+/// range spans preprocessor buffers (macro-expanded widths): there is no single
+/// source substring to copy, so the expanded token text is rebuilt instead.
+std::string tokenText(const SyntaxNode& node) {
+  std::string text;
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const SyntaxNode* child = node.childNode(i)) {
+      text += tokenText(*child);
+      continue;
+    }
+    const parsing::Token token = node.childToken(i);
+    if (!token.isMissing())
+      text += token.rawText();
+  }
+  return text;
+}
+
 std::string rawText(const SourceManager& sourceManager, const SyntaxNode& node) {
-  return rawText(sourceManager, node.sourceRange());
+  std::string text = rawText(sourceManager, node.sourceRange());
+  if (text.empty())
+    text = tokenText(node);
+  return text;
 }
 
 PortDir directionOf(const parsing::Token& token) {
@@ -375,9 +396,18 @@ ModuleInterface buildInterface(const SourceManager& sourceManager,
 
 } // namespace
 
-std::vector<ModuleInterface> parseIbInterfaces(const std::string& path) {
+std::vector<ModuleInterface> parseIbInterfaces(
+    const std::string& path, const std::vector<std::string>& includePaths,
+    const std::vector<std::string>& defines) {
   SourceManager sourceManager;
-  auto treeOrError = SyntaxTree::fromFile(path, sourceManager, Bag{});
+  Bag options;
+  parsing::PreprocessorOptions preprocessorOptions;
+  preprocessorOptions.predefines = defines;
+  for (const auto& include : includePaths)
+    preprocessorOptions.additionalIncludePaths.emplace_back(include);
+  options.set(preprocessorOptions);
+
+  auto treeOrError = SyntaxTree::fromFile(path, sourceManager, options);
   if (!treeOrError) {
     throw std::runtime_error("cannot read source file '" + path +
                              "': " + treeOrError.error().first.message());
@@ -403,8 +433,10 @@ std::vector<ModuleInterface> parseIbInterfaces(const std::string& path) {
   return result;
 }
 
-ModuleInterface parseIbInterface(const std::string& path, std::string_view moduleName) {
-  for (auto& interface : parseIbInterfaces(path)) {
+ModuleInterface parseIbInterface(const std::string& path, std::string_view moduleName,
+                                 const std::vector<std::string>& includePaths,
+                                 const std::vector<std::string>& defines) {
+  for (auto& interface : parseIbInterfaces(path, includePaths, defines)) {
     if (interface.name == moduleName)
       return std::move(interface);
   }

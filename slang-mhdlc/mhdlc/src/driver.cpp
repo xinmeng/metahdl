@@ -515,7 +515,7 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
   if (!loadedSystemVerilog_.contains(canonical)) {
     std::vector<ModuleInterface> interfaces;
     try {
-      interfaces = parseIbInterfaces(path);
+      interfaces = parseIbInterfaces(path, opt_.includePaths, opt_.defines);
     }
     catch (const std::exception& e) {
       // This is a source error, not a driver usage error: anchor it at the
@@ -760,7 +760,7 @@ int Compiler::run() {
 int runCompiler(const Options& opt) {
   InputResolver resolver(opt.mhdlBase, opt.ipBases, opt.includePaths, opt.fastDepend);
   resolver.scan();
-  ModuleDB moduleDb(resolver);
+  ModuleDB moduleDb(resolver, opt.includePaths, opt.defines);
   Compiler compiler(opt, resolver, moduleDb);
   return compiler.run();
 }

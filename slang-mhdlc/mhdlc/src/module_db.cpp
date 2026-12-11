@@ -16,7 +16,10 @@ bool isSystemVerilogPath(const std::string& path) {
 
 } // namespace
 
-ModuleDB::ModuleDB(InputResolver& resolver) : resolver_(resolver) {}
+ModuleDB::ModuleDB(InputResolver& resolver, std::vector<std::string> includePaths,
+                   std::vector<std::string> defines) :
+    resolver_(resolver), includePaths_(std::move(includePaths)),
+    defines_(std::move(defines)) {}
 
 const ModuleInterface* ModuleDB::find(std::string_view name) {
   const std::string key(name);
@@ -32,7 +35,7 @@ const ModuleInterface* ModuleDB::find(std::string_view name) {
     return nullptr;
   }
 
-  ModuleInterface iface = parseIbInterface(*path, key);
+  ModuleInterface iface = parseIbInterface(*path, key, includePaths_, defines_);
   ++parseCount_;
   auto [it, inserted] = cache_.emplace(iface.name, std::move(iface));
   (void)inserted;

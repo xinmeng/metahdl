@@ -4,6 +4,7 @@
 #include <string>
 
 #include "mhdlc/ib_parser.hh"
+#include "test_util.hh"
 
 namespace {
 
@@ -82,4 +83,52 @@ TEST_CASE("unknown module throws and unreadable file throws", "[ib-parser]") {
                     std::runtime_error);
   REQUIRE_THROWS_AS(mhdlc::parseIbInterfaces(fixture("does-not-exist.sv")),
                     std::runtime_error);
+}
+
+TEST_CASE("resolves includes through the caller's include paths", "[ib-parser]") {
+  mhdlctest::TempTree tree({
+      {"ip/inc/widths.svh", "`define WIDTH 16\n"},
+      {"ip/wrapped_ip.sv", "`include \"widths.svh\"\n"
+                           "module wrapped_ip (\n"
+                           "  input  logic [`WIDTH-1:0] din,\n"
+                           "  output logic [`WIDTH-1:0] dout\n"
+                           ");\n"
+                           "endmodule\n"},
+  });
+  const std::string ipFile = (tree.root() / "ip/wrapped_ip.sv").string();
+  // Without -I, DWC-style root-relative includes cannot be found.
+  REQUIRE_THROWS_AS(mhdlc::parseIbInterface(ipFile, "wrapped_ip"), std::runtime_error);
+
+  auto wrapped = mhdlc::parseIbInterface(ipFile, "wrapped_ip",
+                                         {(tree.root() / "ip/inc").string()});
+  REQUIRE(wrapped.ports.size() == 2);
+  REQUIRE(wrapped.ports[0].name == "din");
+  REQUIRE(wrapped.ports[0].dir == mhdlc::PortDir::Input);
+  REQUIRE(wrapped.ports[0].typeText == "logic");
+  // Macro-expanded ranges span preprocessor buffers; the extracted text is the
+  // expanded expression (16-1:0), not the macro usage (`WIDTH-1:0).
+  REQUIRE(wrapped.ports[0].widthExpr == "16-1:0");
+  REQUIRE(wrapped.ports[1].dir == mhdlc::PortDir::Output);
+}
+
+TEST_CASE("applies -D predefines to IP sources", "[ib-parser]") {
+  mhdlctest::TempTree tree({
+      {"ip/defined_ip.sv", "`ifdef HAVE_WIDTH\n"
+                           "module defined_ip (input logic [`DW-1:0] d);\n"
+                           "endmodule\n"
+                           "`else\n"
+                           "module defined_ip (input logic d);\n"
+                           "endmodule\n"
+                           "`endif\n"},
+  });
+  const std::string ipFile = (tree.root() / "ip/defined_ip.sv").string();
+
+  auto fallback = mhdlc::parseIbInterface(ipFile, "defined_ip");
+  REQUIRE(fallback.ports.size() == 1);
+  REQUIRE(fallback.ports[0].widthExpr.empty());
+
+  auto defined = mhdlc::parseIbInterface(ipFile, "defined_ip", {},
+                                         {"HAVE_WIDTH", "DW=8"});
+  REQUIRE(defined.ports.size() == 1);
+  REQUIRE(defined.ports[0].widthExpr == "8-1:0");
 }

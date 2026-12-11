@@ -34,12 +34,28 @@ add_test(NAME e2e-compile COMMAND mhdlc_tests "[e2e][compile]")
 add_executable(golden_elaborate golden_elaborate.cpp)
 target_link_libraries(golden_elaborate PRIVATE mhdlc_core)
 
+add_executable(dwc_ib_summary dwc/dwc_ib_summary.cpp)
+target_link_libraries(dwc_ib_summary PRIVATE mhdlc_core)
+
+add_executable(dwc_slang_elaborate dwc/dwc_slang_elaborate.cpp)
+target_link_libraries(dwc_slang_elaborate PRIVATE mhdlc_core)
+
 add_test(
   NAME golden
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/golden/run_golden.sh
           $<TARGET_FILE:slang-mhdlc> $<TARGET_FILE:golden_elaborate>
           ${CMAKE_CURRENT_SOURCE_DIR}/golden)
 set_tests_properties(golden PROPERTIES TIMEOUT 120)
+
+# Skipped (exit 0) when neither DWC_SRC nor the documented default source root
+# exists; run in full when the external DWC PCIe controller is available.
+add_test(
+  NAME dwc
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/dwc/run_dwc_test.sh
+          $<TARGET_FILE:slang-mhdlc> $<TARGET_FILE:dwc_ib_summary>
+          $<TARGET_FILE:golden_elaborate> $<TARGET_FILE:dwc_slang_elaborate>
+          ${CMAKE_CURRENT_SOURCE_DIR}/dwc)
+set_tests_properties(dwc PROPERTIES TIMEOUT 420)
 
 add_test(
   NAME analysis-dispatch

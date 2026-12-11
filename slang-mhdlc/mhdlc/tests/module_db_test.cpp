@@ -65,3 +65,40 @@ TEST_CASE("propagates ambiguous module errors", "[module-db]") {
   mhdlc::ModuleDB db(resolver);
   REQUIRE_THROWS_AS(db.find("dup"), mhdlc::UsageError);
 }
+
+TEST_CASE("passes include paths and defines to IP parsing", "[module-db]") {
+  mhdlctest::TempTree tree({
+      {"m/inc/defs.svh", "`define W 4\n"},
+      {"m/ip.v", "`include \"defs.svh\"\n"
+                 "module ip(input logic [`W-1:0] d);\n"
+                 "endmodule\n"},
+      {"m/define_only.v", "`ifdef HAVE_WIDTH\n"
+                          "module define_only(input logic [`DW-1:0] d);\n"
+                          "endmodule\n"
+                          "`else\n"
+                          "module define_only(input logic d);\n"
+                          "endmodule\n"
+                          "`endif\n"},
+  });
+  mhdlc::InputResolver resolver((tree.root() / "m").string(), {}, {}, false);
+  resolver.scan();
+
+  mhdlc::ModuleDB noInclude(resolver);
+  REQUIRE_THROWS_AS(noInclude.find("ip"), std::runtime_error);
+
+  mhdlc::ModuleDB withInclude(resolver, {(tree.root() / "m/inc").string()});
+  const auto* iface = withInclude.find("ip");
+  REQUIRE(iface != nullptr);
+  REQUIRE(iface->ports.size() == 1);
+  REQUIRE(iface->ports[0].widthExpr == "4-1:0");
+
+  mhdlc::ModuleDB withoutDefine(resolver);
+  const auto* undefined = withoutDefine.find("define_only");
+  REQUIRE(undefined != nullptr);
+  REQUIRE(undefined->ports[0].widthExpr.empty());
+
+  mhdlc::ModuleDB withDefine(resolver, {}, {"HAVE_WIDTH", "DW=7"});
+  const auto* defined = withDefine.find("define_only");
+  REQUIRE(defined != nullptr);
+  REQUIRE(defined->ports[0].widthExpr == "7-1:0");
+}
