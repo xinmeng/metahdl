@@ -42,6 +42,7 @@ TEST_CASE("unmodified members keep blank lines, comments and alignment",
       "input i;\n"
       "output logic o;\n"
       "output logic o2;\n"
+      "output logic o3;\n"
       "\n"
       "always_comb begin\n"
       "  // keep this comment\n"
@@ -49,7 +50,9 @@ TEST_CASE("unmodified members keep blank lines, comments and alignment",
       "  o = i; // inline\n"
       "end\n"
       "\n"
-      "assign o2 = i; // attach\n",
+      "assign o2 = i; // before control\n"
+      "metahdl message \"consumed\";\n"
+      "assign o3 = i; // attach\n",
       "fidelity");
 
   // A blank line inside an unmodified block survives: SyntaxPrinter is
@@ -62,11 +65,13 @@ TEST_CASE("unmodified members keep blank lines, comments and alignment",
                 "end\n") != std::string::npos);
   // Unmodified members are not re-indented: source column 0 is kept.
   CHECK(sv.find("   always_comb begin") == std::string::npos);
-  // A blank line between two members and the trailing comment of the last
-  // member (carried by the EOF token) both survive.
+  // A blank line between two members survives. The trailing comment before the
+  // consumed `metahdl` member and the comment after the last member (carried by
+  // the EOF token) both survive as well.
   CHECK(sv.find("end\n"
                 "\n"
-                "assign o2 = i; // attach\n") != std::string::npos);
+                "assign o2 = i; // before control\n"
+                "assign o3 = i; // attach\n") != std::string::npos);
 
   INFO(test::elaborationError(sv));
   CHECK(test::elaborationError(sv).empty());

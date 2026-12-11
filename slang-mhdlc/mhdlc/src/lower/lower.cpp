@@ -419,8 +419,16 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   bool firstChunk = true;
   for (const auto* member : unit.members) {
     const size_t memberOrder = fallbackOrder++;
-    if (!member || isSynthesizedMember(*member, inferred.ir))
+    if (!member)
       continue;
+    if (isSynthesizedMember(*member, inferred.ir)) {
+      // A trailing comment after the previous output chunk is carried by this
+      // consumed member's leading trivia. Attach it instead of dropping it
+      // (e.g. `assign a = b; // note` followed by a declaration or `metahdl`).
+      if (!firstChunk)
+        appendTrailingComment(out, sameLineTrailingComment(member->getFirstToken()));
+      continue;
+    }
 
     // Leading comment trivia of a replaced member (ff/fsm/instance/rawcode) is
     // carried into its synthesized output. The first chunk is normalized to the
