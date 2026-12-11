@@ -937,7 +937,7 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
 - 统一命令：`cmake -S mhdlc -B mhdlc/build ...` + `cmake --build mhdlc/build -j 8`
   → 成功；最终修复轮与残余修复轮完整重建，未产生新告警。
 - `ctest --test-dir mhdlc/build --output-on-failure` →
-  `100% tests passed out of 26`，约 5–6 s（本机 5.79 s），含 golden、dwc、
+  `100% tests passed out of 26`，本机 5.8–6.7 s，含 golden、dwc、
   analysis-dispatch、driver、e2e-basic。
 - `./mhdlc/build/tests/mhdlc_tests` →
   `All tests passed (1977 assertions in 241 test cases)`。
