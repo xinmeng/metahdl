@@ -146,6 +146,28 @@ TEST_CASE("parameters are emitted before declarations", "[lower][skeleton]") {
   CHECK(test::elaborationError(sv).empty());
 }
 
+TEST_CASE("unmodified body members and rawcode pass through", "[lower][skeleton]") {
+  const std::string sv = lowerText(
+      "input i;\n"
+      "output logic o;\n"
+      "rawcode\n"
+      "// kept verbatim\n"
+      "endrawcode\n"
+      "always_comb begin\n"
+      "  o = i;\n"
+      "end\n",
+      "body");
+
+  // rawcode contents are emitted without the rawcode/endrawcode delimiters.
+  CHECK(sv.find("// kept verbatim") != std::string::npos);
+  CHECK(sv.find("rawcode") == std::string::npos);
+  CHECK(sv.find("endrawcode") == std::string::npos);
+  // Unmodified procedural members are re-indented but otherwise preserved.
+  CHECK(sv.find("   always_comb begin\n     o = i;\n   end") != std::string::npos);
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
+}
+
 TEST_CASE("lowerToVerilog is not implemented in W4a", "[lower][skeleton]") {
   test::MetaHDLParser parser("input i;\nassign o = i;\n", "verilog.mhdl");
   test::InferFixture fixture;
