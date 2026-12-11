@@ -904,7 +904,7 @@ git commit -m "feat(mhdlc): check fsm reachability"
 - Create: `slang-mhdlc/mhdlc/src/lower/decl_emit.cpp`
 - Create: `slang-mhdlc/mhdlc/tests/lower_skeleton_test.cpp`
 
-**Interfaces:** 生成 `module <name> (<ports>);` + 参数 + 声明 + 原始 body（逐成员）；端口按名称排序、按方向分组（对齐 mhdlc 产物顺序：input→output→inout→interface 各自字母序）；`forceWidthOutput` 对所有信号输出宽度。
+**Interfaces:** 生成 `module <name> (<ports>);` + 参数 + 声明 + 原始 body（逐成员）；端口按名称全局字母序（2026-12-12 裁定：legacy 产物为单一全局名字排序，非方向分组；spec §6.1 优先）；`forceWidthOutput` 对所有信号输出宽度。
 
 - [ ] **Step 1: 失败测试**：两个输入一个输出；期望端口表文本。
 - [ ] **Step 2: 实现 + 测试通过 + Commit**
