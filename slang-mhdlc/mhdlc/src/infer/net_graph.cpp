@@ -216,7 +216,7 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
     resolved.interface = lookupModule(db, instance.moduleName);
     if (!resolved.interface) {
       diagnostics.push_back(Diagnostic::warning(
-          "mhdlc::infer.unknown-module",
+          "mhdl::infer.unknown-module",
           "module '" + instance.moduleName + "' is not in the module database; "
           "instance connections are not inferred",
           instance.location));
@@ -252,7 +252,7 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
                                  });
           if (it == resolved.connections.end()) {
             diagnostics.push_back(Diagnostic::error(
-                "mhdlc::infer.unknown-port",
+                "mhdl::infer.unknown-port",
                 "module '" + instance.moduleName + "' has no port '" + portName + "'",
                 named.portName.location()));
             continue;
@@ -932,7 +932,7 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
     else {
       // Declared but never used.
       result.diagnostics.push_back(Diagnostic::error(
-          "mhdlc::infer.unused-signal",
+          "mhdl::infer.unused-signal",
           "signal '" + name + "' has no driver and no load", decl ? decl->location
                                                                   : SourceLocation()));
       direction = PortDir::NonPort;
@@ -948,28 +948,28 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
       // input is not driven.
       if (direction == PortDir::Input && hasDriver) {
         result.diagnostics.push_back(Diagnostic::error(
-            "mhdlc::infer.portchk",
+            "mhdl::infer.portchk",
             "port '" + name + "' is declared input but is driven", decl->location));
       }
       if (direction == PortDir::Input && !hasSink) {
         result.diagnostics.push_back(Diagnostic::error(
-            "mhdlc::infer.portchk",
+            "mhdl::infer.portchk",
             "missing input '" + name + "' (no load)", decl->location));
       }
       if (direction == PortDir::Output && !hasDriver) {
         result.diagnostics.push_back(Diagnostic::error(
-            "mhdlc::infer.portchk",
+            "mhdl::infer.portchk",
             "missing output '" + name + "' (no driver)", decl->location));
       }
       if (direction == PortDir::Inout) {
         if (!hasDriver) {
           result.diagnostics.push_back(Diagnostic::error(
-              "mhdlc::infer.portchk",
+              "mhdl::infer.portchk",
               "missing driver for inout '" + name + "'", decl->location));
         }
         if (!hasSink) {
           result.diagnostics.push_back(Diagnostic::error(
-              "mhdlc::infer.portchk",
+              "mhdl::infer.portchk",
               "missing load for inout '" + name + "'", decl->location));
         }
       }
@@ -977,7 +977,7 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
     else {
       const char* kind = direction == PortDir::Input ? "input" : "output";
       result.diagnostics.push_back(Diagnostic::error(
-          "mhdlc::infer.portchk",
+          "mhdl::infer.portchk",
           std::string("new ") + kind + " '" + name + "'", decl ? decl->location
                                                                : SourceLocation()));
     }
@@ -992,7 +992,7 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
     }
     if (sites.size() > 1) {
       result.diagnostics.push_back(Diagnostic::warning(
-          "mhdlc::infer.multi-driver",
+          "mhdl::infer.multi-driver",
           "net '" + name + "' has " + std::to_string(sites.size()) + " drivers",
           node.drivers.empty() ? SourceLocation() : node.drivers.front()));
     }
@@ -1009,7 +1009,7 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
     else if (explicitInfo.count(name))
       location = explicitInfo[name]->location;
     result.diagnostics.push_back(Diagnostic::warning(
-        "mhdlc::infer.unused-output", "output '" + name + "' is not used", location));
+        "mhdl::infer.unused-output", "output '" + name + "' is not used", location));
   }
 
   sortDiagnostics(result.diagnostics);

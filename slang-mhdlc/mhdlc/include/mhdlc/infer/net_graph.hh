@@ -46,8 +46,8 @@ struct ResolvedInstance {
 };
 
 /// Resolves every instance connection rule of @a ir into concrete net names.
-/// Emits `mhdlc::infer.unknown-module` warnings for modules missing from the
-/// database and `mhdlc::infer.unknown-port` errors for bad explicit ports.
+/// Emits `mhdl::infer.unknown-module` warnings for modules missing from the
+/// database and `mhdl::infer.unknown-port` errors for bad explicit ports.
 std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const mhdlc::ModuleDB& db,
                                                std::vector<Diagnostic>& diagnostics);
 

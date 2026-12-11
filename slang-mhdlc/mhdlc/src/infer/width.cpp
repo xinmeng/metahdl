@@ -120,7 +120,7 @@ void addM2(std::vector<Diagnostic>* diagnostics, const SyntaxNode& node,
   if (!diagnostics)
     return;
   diagnostics->push_back(Diagnostic::warning(
-      "mhdlc::infer.m2-unsupported",
+      "mhdl::infer.m2-unsupported",
       std::string(feature) + " requires M2 inference; M1 keeps it unresolved",
       node.getFirstToken().location()));
 }

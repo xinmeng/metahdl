@@ -161,14 +161,14 @@ TEST_CASE("inferWidth reports M2 diagnostics for casts and aggregates",
     std::vector<Diagnostic> diagnostics;
     const WidthExpr width = inferWidth(parsed.expression(), fixture.scope(), diagnostics);
     CHECK(width.isUnknown());
-    CHECK(hasCode(diagnostics, "mhdlc::infer.m2-unsupported"));
+    CHECK(hasCode(diagnostics, "mhdl::infer.m2-unsupported"));
   }
   {
     ExpressionParser parsed("p.f");
     std::vector<Diagnostic> diagnostics;
     const WidthExpr width = inferWidth(parsed.expression(), fixture.scope(), diagnostics);
     CHECK(width.isUnknown());
-    CHECK(hasCode(diagnostics, "mhdlc::infer.m2-unsupported"));
+    CHECK(hasCode(diagnostics, "mhdl::infer.m2-unsupported"));
   }
 }
 

@@ -51,7 +51,7 @@ std::vector<FsmInfo> checkFsms(const ModuleIR& ir, bool relaxed,
       stateInfo.location = state->label.location();
       if (!names.insert(stateInfo.name).second) {
         diagnostics.push_back(Diagnostic::error(
-            "mhdlc::infer.fsm-duplicate-state",
+            "mhdl::infer.fsm-duplicate-state",
             "FSM '" + info.name + "' has duplicate state '" + stateInfo.name + "'",
             stateInfo.location));
         continue;
@@ -70,7 +70,7 @@ std::vector<FsmInfo> checkFsms(const ModuleIR& ir, bool relaxed,
         info.states[i].targets.push_back(target);
         if (!names.contains(target)) {
           diagnostics.push_back(Diagnostic::error(
-              "mhdlc::infer.fsm-unknown-goto",
+              "mhdl::infer.fsm-unknown-goto",
               "FSM '" + info.name + "' state '" + info.states[i].name +
                   "' jumps to unknown state '" + target + "'",
               gotoStatement->target.location()));
@@ -104,14 +104,14 @@ std::vector<FsmInfo> checkFsms(const ModuleIR& ir, bool relaxed,
       state.unreachable = !reachable.contains(state.name);
       if (state.dead) {
         diagnostics.push_back(Diagnostic(
-            severity, "mhdlc::infer.fsm-dead",
+            severity, "mhdl::infer.fsm-dead",
             "FSM '" + info.name + "' state '" + state.name +
                 "' has no outgoing transition",
             state.location));
       }
       if (state.unreachable) {
         diagnostics.push_back(Diagnostic(
-            severity, "mhdlc::infer.fsm-unreachable",
+            severity, "mhdl::infer.fsm-unreachable",
             "FSM '" + info.name + "' state '" + state.name +
                 "' is unreachable from the initial state",
             state.location));

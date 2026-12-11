@@ -67,7 +67,7 @@ TEST_CASE("oracle widths conflict with explicit declarations", "[infer][oracle]"
   CHECK(inferred.findSignal("o")->widthExplicit);
   REQUIRE(inferred.findSignal("a"));
   CHECK(inferred.findSignal("a")->width.constantValue() == 32);
-  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.width-conflict"));
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.width-conflict"));
   CHECK(inferred.stats.usedOracle);
 }
 

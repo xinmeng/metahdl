@@ -202,7 +202,7 @@ TEST_CASE("explicit directions override inference and nonport is internal",
   REQUIRE(inferred.findSignal("n"));
   CHECK(inferred.findSignal("n")->explicitDirection);
   // Without portchk an explicit direction never errors on conflicting usage.
-  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdlc::infer.portchk"));
+  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdl::infer.portchk"));
 }
 
 TEST_CASE("portchk reports driven inputs and new ports", "[infer][direction][portchk]") {
@@ -220,10 +220,10 @@ TEST_CASE("portchk reports driven inputs and new ports", "[infer][direction][por
   InferredModule conflictModule =
       inferModule(conflictUnit, "conflict", conflictFixture.db());
   CHECK(conflictModule.portCheck);
-  CHECK(hasCode(conflictModule.diagnostics, "mhdlc::infer.portchk"));
+  CHECK(hasCode(conflictModule.diagnostics, "mhdl::infer.portchk"));
   bool sawDrivenInput = false;
   for (const auto& diagnostic : conflictModule.diagnostics) {
-    if (diagnostic.code == "mhdlc::infer.portchk" &&
+    if (diagnostic.code == "mhdl::infer.portchk" &&
         diagnostic.message.find("declared input but is driven") != std::string::npos)
       sawDrivenInput = true;
   }
@@ -238,7 +238,7 @@ TEST_CASE("portchk reports driven inputs and new ports", "[infer][direction][por
   REQUIRE_FALSE(extra.hasErrors());
   InferFixture extraFixture;
   InferredModule extraModule = inferModule(extraUnit, "extra", extraFixture.db());
-  CHECK(countCode(extraModule.diagnostics, "mhdlc::infer.portchk") == 2);
+  CHECK(countCode(extraModule.diagnostics, "mhdl::infer.portchk") == 2);
 
   // `metahdl - portchk;` turns the check back off.
   MetaHDLParser disabled(
@@ -254,7 +254,7 @@ TEST_CASE("portchk reports driven inputs and new ports", "[infer][direction][por
   InferredModule disabledModule =
       inferModule(disabledUnit, "disabled", disabledFixture.db());
   CHECK_FALSE(disabledModule.portCheck);
-  CHECK_FALSE(hasCode(disabledModule.diagnostics, "mhdlc::infer.portchk"));
+  CHECK_FALSE(hasCode(disabledModule.diagnostics, "mhdl::infer.portchk"));
 }
 
 TEST_CASE("portchk reports missing output drivers", "[infer][direction][portchk]") {
@@ -270,7 +270,7 @@ TEST_CASE("portchk reports missing output drivers", "[infer][direction][portchk]
   InferredModule inferred = inferModule(unit, "missing", fixture.db());
   bool sawMissing = false;
   for (const auto& diagnostic : inferred.diagnostics) {
-    if (diagnostic.code == "mhdlc::infer.portchk" &&
+    if (diagnostic.code == "mhdl::infer.portchk" &&
         diagnostic.message.find("missing output") != std::string::npos)
       sawMissing = true;
   }
@@ -287,7 +287,7 @@ TEST_CASE("inference lints multi-driver nets and unused outputs", "[infer][direc
   REQUIRE_FALSE(multi.hasErrors());
   InferFixture multiFixture;
   InferredModule multiModule = inferModule(multiUnit, "multi", multiFixture.db());
-  CHECK(hasCode(multiModule.diagnostics, "mhdlc::infer.multi-driver"));
+  CHECK(hasCode(multiModule.diagnostics, "mhdl::infer.multi-driver"));
 
   MetaHDLParser unused("output lonely;\n", "lint_unused.mhdl");
   auto& unusedUnit = unused.module();
@@ -295,8 +295,8 @@ TEST_CASE("inference lints multi-driver nets and unused outputs", "[infer][direc
   REQUIRE_FALSE(unused.hasErrors());
   InferFixture unusedFixture;
   InferredModule unusedModule = inferModule(unusedUnit, "unused", unusedFixture.db());
-  CHECK(hasCode(unusedModule.diagnostics, "mhdlc::infer.unused-output"));
-  CHECK_FALSE(hasCode(unusedModule.diagnostics, "mhdlc::infer.unused-signal"));
+  CHECK(hasCode(unusedModule.diagnostics, "mhdl::infer.unused-output"));
+  CHECK_FALSE(hasCode(unusedModule.diagnostics, "mhdl::infer.unused-signal"));
 }
 
 TEST_CASE("an explicitly declared but entirely unused signal is an error",
@@ -308,7 +308,7 @@ TEST_CASE("an explicitly declared but entirely unused signal is an error",
 
   InferFixture fixture;
   InferredModule inferred = inferModule(unit, "unused_signal", fixture.db());
-  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.unused-signal"));
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.unused-signal"));
 }
 
 TEST_CASE("unknown instantiated modules produce a warning", "[infer][direction][instance]") {
@@ -319,6 +319,6 @@ TEST_CASE("unknown instantiated modules produce a warning", "[infer][direction][
 
   InferFixture fixture;
   InferredModule inferred = inferModule(unit, "unknown", fixture.db());
-  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.unknown-module"));
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.unknown-module"));
   CHECK(inferred.findSignal("a") == nullptr);
 }

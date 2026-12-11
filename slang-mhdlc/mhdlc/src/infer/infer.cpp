@@ -506,7 +506,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
               const std::string source =
                   constraint.source.empty() ? "an assignment" : constraint.source;
               result.diagnostics.push_back(Diagnostic::error(
-                  "mhdlc::infer.width-conflict",
+                  "mhdl::infer.width-conflict",
                   "explicit width of '" + name + "' is " +
                       std::to_string(it->second.value) + " bit(s) but " + source +
                       " needs " + std::to_string(rhs.value) + " bit(s)",
@@ -553,7 +553,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     if (!oracleResult.ok) {
       result.stats.oracleFailed = true;
       result.diagnostics.push_back(Diagnostic::warning(
-          "mhdlc::infer.oracle-failed",
+          "mhdl::infer.oracle-failed",
           "slang type oracle failed: " + oracleResult.error));
       break;
     }
@@ -599,7 +599,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       if (!reportedInstanceConflicts.insert(name).second)
         continue;
       result.diagnostics.push_back(Diagnostic::error(
-          "mhdlc::infer.instance-width-conflict",
+          "mhdl::infer.instance-width-conflict",
           "net '" + name + "' is connected to instance ports with widths " +
               it->second->fixed->toString() + " and " + constraint.fixed->toString(),
           constraint.location));

@@ -88,10 +88,10 @@ TEST_CASE("fsm checks flag dead and unreachable states", "[infer][fsm]") {
   CHECK(fsm.stateWidth.toString() == "4");
 
   const Diagnostic* unreachable = findCode(
-      inferred.diagnostics, "mhdlc::infer.fsm-unreachable");
+      inferred.diagnostics, "mhdl::infer.fsm-unreachable");
   REQUIRE(unreachable);
   CHECK(unreachable->severity == Severity::Warning);
-  const Diagnostic* dead = findCode(inferred.diagnostics, "mhdlc::infer.fsm-dead");
+  const Diagnostic* dead = findCode(inferred.diagnostics, "mhdl::infer.fsm-dead");
   REQUIRE(dead);
   CHECK(dead->severity == Severity::Warning);
   CHECK(dead->location.valid());
@@ -115,11 +115,11 @@ TEST_CASE("relaxedfsm false upgrades fsm findings to errors", "[infer][fsm]") {
 
   REQUIRE(inferred.fsms.size() == 1);
   CHECK_FALSE(inferred.fsms[0].relaxed);
-  const Diagnostic* dead = findCode(inferred.diagnostics, "mhdlc::infer.fsm-dead");
+  const Diagnostic* dead = findCode(inferred.diagnostics, "mhdl::infer.fsm-dead");
   REQUIRE(dead);
   CHECK(dead->severity == Severity::Error);
   const Diagnostic* unreachable =
-      findCode(inferred.diagnostics, "mhdlc::infer.fsm-unreachable");
+      findCode(inferred.diagnostics, "mhdl::infer.fsm-unreachable");
   REQUIRE(unreachable);
   CHECK(unreachable->severity == Severity::Error);
 }
@@ -141,7 +141,7 @@ TEST_CASE("unknown goto targets are errors", "[infer][fsm]") {
   INFO(diagnosticSummary(inferred.diagnostics));
 
   const Diagnostic* unknown =
-      findCode(inferred.diagnostics, "mhdlc::infer.fsm-unknown-goto");
+      findCode(inferred.diagnostics, "mhdl::infer.fsm-unknown-goto");
   REQUIRE(unknown);
   CHECK(unknown->severity == Severity::Error);
   REQUIRE(inferred.fsms.size() == 1);
@@ -166,7 +166,7 @@ TEST_CASE("duplicate fsm state labels are errors", "[infer][fsm]") {
   INFO(diagnosticSummary(inferred.diagnostics));
 
   const Diagnostic* duplicate =
-      findCode(inferred.diagnostics, "mhdlc::infer.fsm-duplicate-state");
+      findCode(inferred.diagnostics, "mhdl::infer.fsm-duplicate-state");
   REQUIRE(duplicate);
   CHECK(duplicate->severity == Severity::Error);
   REQUIRE(inferred.fsms.size() == 1);
@@ -190,6 +190,6 @@ TEST_CASE("fsm_nc runs the same graph checks", "[infer][fsm]") {
 
   REQUIRE(inferred.fsms.size() == 1);
   CHECK(inferred.fsms[0].nonSequential);
-  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.fsm-unreachable"));
-  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.fsm-dead"));
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.fsm-unreachable"));
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.fsm-dead"));
 }

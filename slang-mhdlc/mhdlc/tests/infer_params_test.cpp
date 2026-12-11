@@ -95,7 +95,7 @@ TEST_CASE("instance parameter overrides determine net widths", "[infer][params]"
   CHECK(inferred.findPort("x1_o1")->info.widthExpr == "SETA + SETB - 1:0");
   REQUIRE(inferred.findPort("x2_o1"));
   CHECK(inferred.findPort("x2_o1")->info.widthExpr == "10:0");
-  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdlc::infer.instance-width-conflict"));
+  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdl::infer.instance-width-conflict"));
 }
 
 TEST_CASE("instance port widths substitute overrides symbolically",
@@ -157,7 +157,7 @@ TEST_CASE("instance port widths substitute overrides symbolically",
   REQUIRE(x2O1);
   CHECK(instancePortWidth(*x2O1, x2).toString() == "SETA + 5");
 
-  CHECK_FALSE(hasCode(diagnostics, "mhdlc::infer.unknown-param"));
+  CHECK_FALSE(hasCode(diagnostics, "mhdl::infer.unknown-param"));
 }
 
 TEST_CASE("different instance overrides on one net conflict", "[infer][params]") {
@@ -173,7 +173,7 @@ TEST_CASE("different instance overrides on one net conflict", "[infer][params]")
   InferredModule inferred = inferModule(unit, "modd", fixture.db());
   INFO(diagnosticSummary(inferred.diagnostics));
 
-  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.instance-width-conflict"));
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.instance-width-conflict"));
   // The lattice only widens, so the wider instance wins.
   CHECK(signalWidth(inferred, "shared_i1").constantValue() == 3);
   CHECK(signalWidth(inferred, "shared_o1").constantValue() == 8);
@@ -187,5 +187,5 @@ TEST_CASE("unknown named parameter overrides are rejected", "[infer][params]") {
 
   InferFixture fixture;
   InferredModule inferred = inferModule(unit, "modd", fixture.db());
-  CHECK(hasCode(inferred.diagnostics, "mhdlc::infer.unknown-param"));
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.unknown-param"));
 }

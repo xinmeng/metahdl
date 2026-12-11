@@ -207,14 +207,14 @@ void bindOverride(ParamEnv& params, const mhdlc::ModuleInterface& interface,
   }
   if (index == interface.params.size()) {
     diagnostics.push_back(Diagnostic::error(
-        "mhdlc::infer.unknown-param",
+        "mhdl::infer.unknown-param",
         "module '" + interface.name + "' has no parameter '" + std::string(name) + "'",
         location));
     return;
   }
   if (overridden[index]) {
     diagnostics.push_back(Diagnostic::error(
-        "mhdlc::infer.duplicate-param",
+        "mhdl::infer.duplicate-param",
         "parameter '" + std::string(name) + "' of module '" + interface.name +
             "' is overridden more than once",
         location));
@@ -289,7 +289,7 @@ ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
         }
         if (positional >= interface.params.size()) {
           diagnostics.push_back(Diagnostic::error(
-              "mhdlc::infer.param-override",
+              "mhdl::infer.param-override",
               "too many positional parameter overrides for module '" +
                   interface.name + "'"));
           continue;
