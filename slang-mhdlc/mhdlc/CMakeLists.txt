@@ -18,7 +18,8 @@ add_library(mhdlc_core STATIC src/options.cpp src/analysis_dispatch.cpp
                                src/input_resolver.cpp src/ib_parser.cpp src/module_db.cpp
                                src/driver.cpp
                                src/infer/diagnostics.cpp src/infer/ir.cpp
-                               src/infer/net_graph.cpp src/infer/infer.cpp)
+                               src/infer/net_graph.cpp src/infer/infer.cpp
+                               src/infer/width.cpp)
 target_include_directories(mhdlc_core PUBLIC include)
 target_link_libraries(mhdlc_core PUBLIC slang::slang)
 

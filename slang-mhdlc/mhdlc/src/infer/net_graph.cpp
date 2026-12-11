@@ -281,7 +281,8 @@ namespace {
 /// lexical scopes; only module signals (declared or implicit) become nodes.
 class Walker {
 public:
-  Walker(const ModuleIR& ir, NetGraph& graph) : ir_(ir), graph_(graph) {}
+  Walker(const ModuleIR& ir, NetGraph& graph, const AssignmentCallback* onAssignment) :
+      ir_(ir), graph_(graph), onAssignment_(onAssignment) {}
 
   void run() {
     for (const auto& block : ir_.blocks)
@@ -350,6 +351,8 @@ private:
           if (!item)
             continue;
           writeTarget(*item->target, *ir_.moduleScope, block.syntax);
+          if (onAssignment_)
+            (*onAssignment_)(*item->target, *item->expr, *ir_.moduleScope);
           readExpression(*item->expr, *ir_.moduleScope);
           if (item->resetValue)
             readExpression(*item->resetValue, *ir_.moduleScope);
@@ -548,6 +551,8 @@ private:
       auto& binary = expr.as<BinaryExpressionSyntax>();
       if (isAssignmentKind(expr.kind)) {
         writeTarget(*binary.left, scope, site);
+        if (onAssignment_)
+          (*onAssignment_)(*binary.left, *binary.right, scope);
         if (isCompoundAssignmentKind(expr.kind))
           readExpression(*binary.left, scope);
         readExpression(*binary.right, scope);
@@ -564,10 +569,26 @@ private:
         operand = expr.as<PrefixUnaryExpressionSyntax>().operand;
       }
       writeTarget(*operand, scope, site);
+      if (onAssignment_)
+        (*onAssignment_)(*operand, *operand, scope);
       readExpression(*operand, scope);
       return;
     }
     readExpression(expr, scope);
+  }
+
+  void readSelector(const ElementSelectSyntax& select, const Scope& scope) {
+    if (!select.selector)
+      return;
+    const SelectorSyntax& selector = *select.selector;
+    if (selector.kind == SyntaxKind::BitSelect) {
+      readExpression(*selector.as<BitSelectSyntax>().expr, scope);
+    }
+    else if (RangeSelectSyntax::isKind(selector.kind)) {
+      auto& range = selector.as<RangeSelectSyntax>();
+      readExpression(*range.left, scope);
+      readExpression(*range.right, scope);
+    }
   }
 
   void writeTarget(const ExpressionSyntax& expr, const Scope& scope, const void* site) {
@@ -577,6 +598,24 @@ private:
         const NameClass kind = scope.resolve(name);
         if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
           graph_.addDriver(name, expr.getFirstToken().location(), site);
+        return;
+      }
+      case SyntaxKind::IdentifierSelectName: {
+        auto& name = expr.as<IdentifierSelectNameSyntax>();
+        const std::string text(name.identifier.valueText());
+        const NameClass kind = scope.resolve(text);
+        if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
+          graph_.addDriver(text, name.identifier.location(), site);
+        for (auto* select : name.selectors) {
+          if (select)
+            readSelector(*select, scope);
+        }
+        return;
+      }
+      case SyntaxKind::ScopedName: {
+        auto& scoped = expr.as<ScopedNameSyntax>();
+        if (scoped.separator.kind == parsing::TokenKind::Dot)
+          writeTarget(*scoped.left, scope, site);
         return;
       }
       case SyntaxKind::ElementSelectExpression: {
@@ -627,6 +666,25 @@ private:
         const NameClass kind = scope.resolve(name);
         if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
           graph_.addSink(name, expr.getFirstToken().location());
+        return;
+      }
+      case SyntaxKind::IdentifierSelectName: {
+        auto& name = expr.as<IdentifierSelectNameSyntax>();
+        const std::string text(name.identifier.valueText());
+        const NameClass kind = scope.resolve(text);
+        if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
+          graph_.addSink(text, name.identifier.location());
+        for (auto* select : name.selectors) {
+          if (select)
+            readSelector(*select, scope);
+        }
+        return;
+      }
+      case SyntaxKind::ScopedName: {
+        auto& scoped = expr.as<ScopedNameSyntax>();
+        // `struct.field` reads the base; `pkg::name` is not a signal read.
+        if (scoped.separator.kind == parsing::TokenKind::Dot)
+          readExpression(*scoped.left, scope);
         return;
       }
       case SyntaxKind::ParenthesizedExpression:
@@ -801,14 +859,15 @@ private:
 
   const ModuleIR& ir_;
   NetGraph& graph_;
+  const AssignmentCallback* onAssignment_ = nullptr;
   const std::vector<ResolvedInstance>* instances_ = nullptr;
 };
 
 } // namespace
 
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
-                     NetGraph& graph) {
-  Walker walker(ir, graph);
+                     NetGraph& graph, const AssignmentCallback* onAssignment) {
+  Walker walker(ir, graph, onAssignment);
   walker.setInstances(&instances);
   walker.run();
 }

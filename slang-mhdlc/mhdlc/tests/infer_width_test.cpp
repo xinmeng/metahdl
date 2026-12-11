@@ -1,0 +1,213 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "infer_test_util.hh"
+#include "mhdlc/infer/infer.hh"
+#include "mhdlc/infer/width.hh"
+
+using namespace mhdlc;
+using namespace mhdlc::infer;
+using namespace mhdlc::test;
+
+namespace {
+
+constexpr std::string_view kPreamble =
+    "parameter W = 8;\n"
+    "parameter P = N;\n"
+    "parameter [15:0] PW = 16'd5;\n"
+    "typedef struct packed { logic [3:0] f; } pair_t;\n"
+    "pair_t p;\n"
+    "logic [7:0] v;\n"
+    "logic [3:0] a;\n"
+    "logic [3:0] b;\n"
+    "logic [15:0] wide;\n"
+    "logic scalar;\n"
+    "function logic [3:0] nib(input logic [7:0] x);\n"
+    "  nib = x[3:0];\n"
+    "endfunction\n";
+
+class WidthFixture {
+public:
+  WidthFixture() : parser_(kPreamble, "widths.mhdl"), fixture_() {
+    ir_ = buildModuleIR(parser_.module(), "widths", fixture_.db());
+  }
+
+  const Scope& scope() const { return *ir_.moduleScope; }
+  ModuleIR& ir() { return ir_; }
+
+private:
+  MetaHDLParser parser_;
+  InferFixture fixture_;
+  ModuleIR ir_;
+};
+
+bool hasCode(const std::vector<Diagnostic>& diagnostics, std::string_view code) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.code == code)
+      return true;
+  }
+  return false;
+}
+
+} // namespace
+
+TEST_CASE("inferWidth follows the legacy expression width table", "[infer][width]") {
+  WidthFixture fixture;
+
+  struct Case {
+    std::string_view expression;
+    std::optional<int64_t> bits;
+    std::string_view text;
+  };
+  const std::vector<Case> cases = {
+      // Literals: unsized decimals / unsized based literals are 32 bits.
+      {"1", 32, ""},
+      {"32'hdead_beef", 32, ""},
+      {"8'hff", 8, ""},
+      {"8'd5", 8, ""},
+      {"'h5", 32, ""},
+      {"1'b1", 1, ""},
+      // Signal references and selects.
+      {"v", 8, ""},
+      {"scalar", 1, ""},
+      {"v[0]", 1, ""},
+      {"v[3]", 1, ""},
+      {"v[3:0]", 4, ""},
+      {"v[7:4]", 4, ""},
+      {"v[7 -: 4]", 4, ""},
+      {"v[3 +: 2]", 2, ""},
+      // Concatenation and replication.
+      {"{a, b}", 8, ""},
+      {"{a, b, 1'b1}", 9, ""},
+      {"{2{a}}", 8, ""},
+      {"{W{a}}", std::nullopt, "W * 4"},
+      // Arithmetic: max of the operands.
+      {"a + b", 4, ""},
+      {"a + 1'b1", 4, ""},
+      {"a + 1", 32, ""},
+      {"a - b", 4, ""},
+      {"a * b", 4, ""},
+      {"a / b", 4, ""},
+      {"a % b", 4, ""},
+      {"a ** b", 4, ""},
+      {"v[3:0] + a", 4, ""},
+      // Comparison and logical operators are 1 bit.
+      {"a == b", 1, ""},
+      {"a != b", 1, ""},
+      {"a < b", 1, ""},
+      {"a >= b", 1, ""},
+      {"a && b", 1, ""},
+      {"a || b", 1, ""},
+      // Bitwise operators are max; shifts keep the left width.
+      {"a & b", 4, ""},
+      {"a | wide", 16, ""},
+      {"a ^ b", 4, ""},
+      {"a << b", 4, ""},
+      {"wide >> a", 16, ""},
+      // Unary.
+      {"~a", 4, ""},
+      {"-a", 4, ""},
+      {"+a", 4, ""},
+      {"!a", 1, ""},
+      {"&a", 1, ""},
+      {"|a", 1, ""},
+      {"^a", 1, ""},
+      // Ternary takes the max of the branches.
+      {"a ? b : wide", 16, ""},
+      {"1'b0 ? a : wide", 16, ""},
+      {"(a)", 4, ""},
+      // Parameters: width of the default value / declared type.
+      {"W", 32, ""},
+      {"PW", 16, ""},
+      // Symbolic widths stay parameterized.
+      {"v[P-1:0]", std::nullopt, "P"},
+      {"v[P:0]", std::nullopt, "P + 1"},
+      {"$clog2(P)", std::nullopt, "$clog2(P)"},
+      // System and user functions.
+      {"$clog2(8)", 32, ""},
+      {"nib(a)", 4, ""},
+      {"unknown_func(a)", std::nullopt, ""},
+      {"undeclared", std::nullopt, ""},
+  };
+
+  for (const auto& testCase : cases) {
+    INFO(testCase.expression);
+    ExpressionParser parsed(testCase.expression);
+    std::vector<Diagnostic> diagnostics;
+    const WidthExpr width =
+        inferWidth(parsed.expression(), fixture.scope(), diagnostics);
+    if (testCase.bits) {
+      REQUIRE(width.constantValue().has_value());
+      CHECK(*width.constantValue() == *testCase.bits);
+    }
+    else {
+      CHECK_FALSE(width.constantValue().has_value());
+    }
+    if (!testCase.text.empty())
+      CHECK(width.toString() == testCase.text);
+  }
+}
+
+TEST_CASE("inferWidth reports M2 diagnostics for casts and aggregates",
+          "[infer][width][m2]") {
+  WidthFixture fixture;
+
+  {
+    ExpressionParser parsed("8'(a)");
+    std::vector<Diagnostic> diagnostics;
+    const WidthExpr width = inferWidth(parsed.expression(), fixture.scope(), diagnostics);
+    CHECK(width.isUnknown());
+    CHECK(hasCode(diagnostics, "mhdlc::infer.m2-unsupported"));
+  }
+  {
+    ExpressionParser parsed("p.f");
+    std::vector<Diagnostic> diagnostics;
+    const WidthExpr width = inferWidth(parsed.expression(), fixture.scope(), diagnostics);
+    CHECK(width.isUnknown());
+    CHECK(hasCode(diagnostics, "mhdlc::infer.m2-unsupported"));
+  }
+}
+
+TEST_CASE("module inference fills Phase A widths and ranges", "[infer][width][module]") {
+  MetaHDLParser parser(
+      "parameter W = 8;\n"
+      "parameter P = N;\n"
+      "input [7:0] i;\n"
+      "input [W-1:0] d;\n"
+      "input [P-1:0] e;\n"
+      "output [7 -: 4] o;\n"
+      "output [3 +: 2] q;\n"
+      "assign o2 = i;\n",
+      "widths_module.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "widths", fixture.db());
+
+  REQUIRE(inferred.findPort("i"));
+  CHECK(inferred.findPort("i")->info.widthExpr == "7:0");
+  REQUIRE(inferred.findPort("d"));
+  CHECK(inferred.findPort("d")->info.widthExpr == "W - 1:0");
+  REQUIRE(inferred.findPort("e"));
+  CHECK(inferred.findPort("e")->info.widthExpr == "P - 1:0");
+  REQUIRE(inferred.findPort("o"));
+  CHECK(inferred.findPort("o")->info.widthExpr == "3:0");
+  REQUIRE(inferred.findPort("q"));
+  CHECK(inferred.findPort("q")->info.widthExpr == "1:0");
+
+  REQUIRE(inferred.findSignal("i"));
+  CHECK(inferred.findSignal("i")->width.constantValue() == 8);
+  CHECK(inferred.findSignal("i")->widthExplicit);
+  REQUIRE(inferred.findSignal("d"));
+  CHECK(inferred.findSignal("d")->width.toString() == "W");
+  CHECK(inferred.findSignal("d")->widthExplicit);
+  REQUIRE(inferred.findSignal("o2"));
+  CHECK(inferred.findSignal("o2")->width.constantValue() == 8);
+  CHECK_FALSE(inferred.findSignal("o2")->widthExplicit);
+}

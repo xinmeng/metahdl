@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -93,8 +94,16 @@ private:
   std::map<std::string, Node> nodes_;
 };
 
+/// Callback invoked for every assignment discovered by the body walker.
+/// Used by width inference; the scope is the lexical scope of the assignment.
+using AssignmentCallback =
+    std::function<void(const slang::syntax::ExpressionSyntax& lhs,
+                       const slang::syntax::ExpressionSyntax& rhs, const Scope& scope)>;
+
 /// Walks @a ir and populates @a graph with sources and sinks.
+/// When @a onAssignment is provided it is invoked for every blocking,
+/// nonblocking and compound assignment (including ff item targets).
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
-                     NetGraph& graph);
+                     NetGraph& graph, const AssignmentCallback* onAssignment = nullptr);
 
 } // namespace mhdlc::infer

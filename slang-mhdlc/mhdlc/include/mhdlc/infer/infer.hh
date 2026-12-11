@@ -7,6 +7,7 @@
 #include "mhdlc/infer/diagnostics.hh"
 #include "mhdlc/infer/ir.hh"
 #include "mhdlc/infer/net_graph.hh"
+#include "mhdlc/infer/width.hh"
 #include "mhdlc/module_db.hh"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceLocation.h"
@@ -21,6 +22,10 @@ struct InferredSignal {
   /// drivers/sinks of this signal, sorted and deduplicated.
   std::vector<std::string> drivers;
   std::vector<std::string> sinks;
+  /// Width in bits (Phase A, later joined with the slang oracle).
+  WidthExpr width;
+  /// True when the width comes from an explicit declaration and is fixed.
+  bool widthExplicit = false;
   bool explicitDirection = false;
   bool isInterface = false;
   slang::SourceLocation location;

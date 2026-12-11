@@ -28,6 +28,8 @@ struct Diagnostic {
                             slang::SourceLocation location = {});
 
   bool isError() const { return severity == Severity::Error; }
+
+  bool operator==(const Diagnostic&) const = default;
 };
 
 /// Sorts diagnostics by source location, then code and message, so callers get
