@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "mhdlc/analysis_dispatch.hh"
 #include "mhdlc/options.hh"
 
 namespace {
@@ -27,6 +28,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
     return 2;
   }
+
+  if (opt.analysisMode)
+    return mhdlc::runDesignAnalysis(opt);
 
   if (opt.help) {
     std::fputs(mhdlc::usageText().c_str(), stdout);
