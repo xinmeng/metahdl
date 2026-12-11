@@ -163,6 +163,7 @@ bool isEmptyImplicitType(const DataTypeSyntax& type) {
 struct PortHeaderInfo {
   const DataTypeSyntax* dataType = nullptr;
   bool hasDirection = false;
+  bool hasVarKeyword = false;
   PortDir direction = PortDir::Input;
   bool isInterface = false;
   std::string interfaceName;
@@ -182,6 +183,7 @@ PortHeaderInfo analyzeHeader(const PortHeaderSyntax& header) {
     case SyntaxKind::VariablePortHeader: {
       auto& var = header.as<VariablePortHeaderSyntax>();
       info.hasDirection = static_cast<bool>(var.direction);
+      info.hasVarKeyword = static_cast<bool>(var.varKeyword);
       info.direction = directionOf(var.direction);
       info.dataType = var.dataType;
       break;
@@ -261,8 +263,9 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
       port.dir = currentDirection;
 
       const DataTypeSyntax& type = *header.dataType;
-      if (isEmptyImplicitType(type)) {
-        // Ports without a data type inherit the previous port's type.
+      if (isEmptyImplicitType(type) && !header.hasDirection && !header.hasVarKeyword) {
+        // A port inherits the previous port's kind and type only when direction,
+        // `var`, and the data type are all omitted; otherwise it is 1-bit logic.
         port.typeText = lastTypeText;
         port.widthExpr = lastWidth;
       }

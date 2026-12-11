@@ -36,6 +36,39 @@ TEST_CASE("extracts ANSI and non-ANSI interfaces", "[ib-parser]") {
   REQUIRE(legacy.params[0].defaultExpr == "4");
 }
 
+TEST_CASE("ANSI port inherits previous type only when fully omitted", "[ib-parser]") {
+  auto mixed = mhdlc::parseIbInterface(fixture("inherit_ip.sv"), "inherit_ip");
+  REQUIRE(mixed.ports.size() == 3);
+
+  REQUIRE(mixed.ports[0].name == "a");
+  REQUIRE(mixed.ports[0].dir == mhdlc::PortDir::Input);
+  REQUIRE(mixed.ports[0].typeText == "logic");
+  REQUIRE(mixed.ports[0].widthExpr == "7:0");
+
+  REQUIRE(mixed.ports[1].name == "b");
+  REQUIRE(mixed.ports[1].dir == mhdlc::PortDir::Input);
+  REQUIRE(mixed.ports[1].typeText.empty());
+  REQUIRE(mixed.ports[1].widthExpr.empty());
+
+  REQUIRE(mixed.ports[2].name == "c");
+  REQUIRE(mixed.ports[2].dir == mhdlc::PortDir::Output);
+  REQUIRE(mixed.ports[2].widthExpr.empty());
+
+  auto inherited = mhdlc::parseIbInterface(fixture("inherit_ip.sv"), "inherit_all_ip");
+  REQUIRE(inherited.ports.size() == 3);
+  REQUIRE(inherited.ports[1].name == "b");
+  REQUIRE(inherited.ports[1].dir == mhdlc::PortDir::Input);
+  REQUIRE(inherited.ports[1].typeText == "logic");
+  REQUIRE(inherited.ports[1].widthExpr == "7:0");
+
+  auto varPort = mhdlc::parseIbInterface(fixture("inherit_ip.sv"), "var_ip");
+  REQUIRE(varPort.ports.size() == 2);
+  REQUIRE(varPort.ports[1].name == "b");
+  REQUIRE(varPort.ports[1].dir == mhdlc::PortDir::Input);
+  REQUIRE(varPort.ports[1].typeText.empty());
+  REQUIRE(varPort.ports[1].widthExpr.empty());
+}
+
 TEST_CASE("extracts every module in a file", "[ib-parser]") {
   auto interfaces = mhdlc::parseIbInterfaces(fixture("basic_ip.sv"));
   REQUIRE(interfaces.size() == 2);
