@@ -200,9 +200,20 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
     out += rendered;
   }
 
-  const std::string casePrefix = caseModifierText("unique", ctx.caseModifier());
-  appendLine(out, kBodyIndent * 2,
-             casePrefix.empty() ? "case (1'b1)" : casePrefix + " case (1'b1)");
+  // The case-modifier policy is a Verilog-only option (legacy gates it on
+  // LEGACY_VERILOG_MODE); SystemVerilog output always keeps `unique`.
+  if (ctx.verilog() && ctx.caseModifier() == CaseModifier::Macro) {
+    out += macroCaseHeaderText(
+        "unique", "case", "1'b1",
+        std::string(static_cast<size_t>(kBodyIndent * 2), ' '));
+    out += '\n';
+  }
+  else {
+    const std::string casePrefix =
+        ctx.verilog() ? caseModifierText("unique", ctx.caseModifier()) : "unique";
+    appendLine(out, kBodyIndent * 2,
+               casePrefix.empty() ? "case (1'b1)" : casePrefix + " case (1'b1)");
+  }
   for (size_t i = 0; i < fsm.states.size(); ++i) {
     const auto* state = fsm.states[i];
     if (!state || !state->body)

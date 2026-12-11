@@ -32,7 +32,8 @@ std::string normalize(std::string_view text) {
   return out;
 }
 
-std::string lowerText(std::string_view text, std::string_view name) {
+std::string lowerText(std::string_view text, std::string_view name,
+                      Options options = {}) {
   test::MetaHDLParser parser(text, std::string(name) + ".mhdl");
   test::InferFixture fixture;
   auto& module = parser.module();
@@ -43,7 +44,7 @@ std::string lowerText(std::string_view text, std::string_view name) {
   // unused-output lint warnings (unloaded top-level outputs) are tolerated.
   INFO(test::diagnosticSummary(inferred.diagnostics));
   REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
-  return lower::lowerToSystemVerilog(module, inferred, Options{});
+  return lower::lowerToSystemVerilog(module, inferred, options);
 }
 
 } // namespace
@@ -233,4 +234,33 @@ TEST_CASE("fsm state order, encoding and declaration sorting", "[lower][fsm]") {
   CHECK(normalized.find("default: f_ns = 3'hX;") != std::string::npos);
   INFO(test::elaborationError(sv));
   CHECK(test::elaborationError(sv).empty());
+}
+
+TEST_CASE("case modifier options leave SystemVerilog fsm output unchanged",
+          "[lower][fsm]") {
+  // --macro-case-modifier / --eliminate-case-modifier are -verilog policies
+  // (legacy gates them on LEGACY_VERILOG_MODE); SV output always keeps
+  // `unique`.
+  const std::string source =
+      "input clk;\n"
+      "input rst_n;\n"
+      "input req;\n"
+      "output logic ack;\n"
+      "fsm f, clk, rst_n;\n"
+      "ack = 1'b0;\n"
+      "IDLE: begin\n"
+      "   if ( req ) goto IDLE;\n"
+      "end\n"
+      "endfsm\n";
+
+  const std::string propagated = lowerText(source, "fsmpolicy");
+  CHECK(propagated.find("unique case (1'b1)") != std::string::npos);
+
+  Options macro;
+  macro.caseModifier = CaseModifier::Macro;
+  CHECK(lowerText(source, "fsmpolicy", macro) == propagated);
+
+  Options eliminate;
+  eliminate.caseModifier = CaseModifier::Eliminate;
+  CHECK(lowerText(source, "fsmpolicy", eliminate) == propagated);
 }

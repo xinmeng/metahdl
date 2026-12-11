@@ -66,8 +66,9 @@ std::string syntaxText(const slang::syntax::SyntaxNode& node);
 /// SystemVerilog delegates to `syntaxText` (the W4a-W4b1 byte-identical path).
 /// Verilog-2001 prints the same tokens with the SV-only constructs translated:
 /// `always_comb`/`always_latch` -> `always @*`, `always_ff` -> `always`, local
-/// `logic` -> `reg` (dropped for function return types and subroutine ports)
-/// and `unique`/`priority` case modifiers per the case-modifier policy.
+/// `logic` -> `reg` (dropped for function return types and non-ANSI subroutine
+/// port headers) and `unique`/`priority` case modifiers per the case-modifier
+/// policy.
 std::string dialectText(const slang::syntax::SyntaxNode& node, const EmitContext& ctx);
 
 /// Like dialectText, but replaces every `goto T;` with `<nsName> = T;`
@@ -76,10 +77,31 @@ std::string dialectTextWithGoto(const slang::syntax::SyntaxNode& node,
                                 std::string_view nsName, const EmitContext& ctx);
 
 /// Applies the case-modifier policy to one `unique`/`priority` modifier:
-/// Propagate keeps it, Macro prefixes `` `NO_UNIQUE ``, Eliminate drops it.
-/// Returns the modifier phrase without a trailing space (empty for Eliminate);
-/// callers add the separation from the following `case` keyword.
+/// Propagate keeps it, Eliminate drops it. Returns the modifier phrase without
+/// a trailing space (empty for Eliminate); callers add the separation from the
+/// following `case` keyword. Macro mode has no one-line phrase: it wraps the
+/// whole case header in the legacy `` `ifdef USE_UNIQUE `` block, see
+/// macroCaseHeaderText.
 std::string caseModifierText(std::string_view modifier, CaseModifier policy);
+
+/// Legacy Macro-policy case header (mhdlc/src/Statement.hh, CStmtCASE::Print):
+///
+///     `ifdef USE_UNIQUE
+///     <indent><modifier> <caseKeyword> ( <expr> )
+///     `else
+///     <indent><caseKeyword> ( <expr> ) // sysnthesis parallel_case
+///     `endif
+///
+/// @a caseKeyword is `case`, `casez` or `casex` (legacy appends `z`/`x` to
+/// the keyword). The preprocessor directives start in column 0 and @a indent
+/// prefixes the two case lines, matching the legacy PUT_SPACE placement. The
+/// returned text ends with `` `endif `` and has no trailing newline, so the
+/// following token's leading trivia supplies the line break. The `sysnthesis`
+/// typo is preserved verbatim for output parity with the checked-in legacy
+/// source.
+std::string macroCaseHeaderText(std::string_view modifier,
+                                std::string_view caseKeyword,
+                                std::string_view expr, std::string_view indent);
 
 /// True when @a member is consumed by synthesized declarations/controls and
 /// must not be printed again (ports, nets, internal declarations and `metahdl`

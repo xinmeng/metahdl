@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -67,6 +68,41 @@ std::string verilogElaborationError(std::string_view text,
     full += "\n";
   full += text;
   return test::elaborationError(full, "lowered.v");
+}
+
+/// Lowers a fixture that Verilog-2001 must reject. The returned diagnostic
+/// proves that `lowerToVerilog` threw, i.e. that no output text was produced.
+std::optional<lower::Diagnostic> verilogUnsupported(std::string_view text,
+                                                    std::string_view name) {
+  test::MetaHDLParser parser(text, std::string(name) + ".mhdl");
+  test::InferFixture fixture;
+  auto& module = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+  auto inferred = infer::inferModule(module, std::string(name), fixture.db());
+  INFO(test::diagnosticSummary(inferred.diagnostics));
+  REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
+  try {
+    (void)lower::lowerToVerilog(module, inferred, Options{});
+  }
+  catch (const lower::LowerError& error) {
+    return error.diagnostic();
+  }
+  return std::nullopt;
+}
+
+/// Asserts that @a source is rejected with `mhdl::verilog-unsupported` at the
+/// first occurrence of @a offendingText.
+void checkVerilogUnsupported(std::string_view source, std::string_view name,
+                             std::string_view offendingText,
+                             std::string_view messagePart = {}) {
+  INFO(std::string(source));
+  const auto diagnostic = verilogUnsupported(source, name);
+  REQUIRE(diagnostic.has_value());
+  CHECK(diagnostic->code == "mhdl::verilog-unsupported");
+  CHECK(diagnostic->location.offset() == source.find(offendingText));
+  if (!messagePart.empty())
+    CHECK(diagnostic->message.find(messagePart) != std::string::npos);
 }
 
 } // namespace
@@ -317,7 +353,16 @@ TEST_CASE("case modifiers honor the three -verilog policies", "[lower][verilog]"
   macro.caseModifier = CaseModifier::Macro;
   const std::string macroText = lowerText(source, "casemodm", macro);
   INFO(macroText);
-  CHECK(macroText.find("`NO_UNIQUE unique case (sel)") != std::string::npos);
+  // Legacy CStmtCASE::Print form, including the checked-in "sysnthesis" typo.
+  CHECK(macroText.find("`ifdef USE_UNIQUE\n"
+                       "  unique case ( sel )\n"
+                       "`else\n"
+                       "  case ( sel ) // sysnthesis parallel_case\n"
+                       "`endif\n") != std::string::npos);
+  CHECK(macroText.find("`NO_UNIQUE") == std::string::npos);
+  // With USE_UNIQUE undefined the `else branch is plain Verilog-2001.
+  INFO(verilogElaborationError(macroText));
+  CHECK(verilogElaborationError(macroText).empty());
 
   Options eliminate;
   eliminate.caseModifier = CaseModifier::Eliminate;
@@ -345,7 +390,15 @@ TEST_CASE("priority case modifiers follow the same policy", "[lower][verilog]") 
   Options macro;
   macro.caseModifier = CaseModifier::Macro;
   const std::string macroText = lowerText(source, "priom", macro);
-  CHECK(macroText.find("`NO_UNIQUE priority case (sel)") != std::string::npos);
+  INFO(macroText);
+  CHECK(macroText.find("`ifdef USE_UNIQUE\n"
+                       "  priority case ( sel )\n"
+                       "`else\n"
+                       "  case ( sel ) // sysnthesis parallel_case\n"
+                       "`endif\n") != std::string::npos);
+  CHECK(macroText.find("`NO_UNIQUE") == std::string::npos);
+  INFO(verilogElaborationError(macroText));
+  CHECK(verilogElaborationError(macroText).empty());
 
   Options eliminate;
   eliminate.caseModifier = CaseModifier::Eliminate;
@@ -373,7 +426,15 @@ TEST_CASE("fsm case modifier obeys the policy", "[lower][verilog]") {
   Options macro;
   macro.caseModifier = CaseModifier::Macro;
   const std::string macroText = lowerText(source, "fsmcasemodm", macro);
-  CHECK(macroText.find("`NO_UNIQUE unique case (1'b1)") != std::string::npos);
+  INFO(macroText);
+  CHECK(macroText.find("`ifdef USE_UNIQUE\n"
+                       "      unique case ( 1'b1 )\n"
+                       "`else\n"
+                       "      case ( 1'b1 ) // sysnthesis parallel_case\n"
+                       "`endif\n") != std::string::npos);
+  CHECK(macroText.find("`NO_UNIQUE") == std::string::npos);
+  INFO(verilogElaborationError(macroText));
+  CHECK(verilogElaborationError(macroText).empty());
 
   Options eliminate;
   eliminate.caseModifier = CaseModifier::Eliminate;
@@ -577,4 +638,196 @@ TEST_CASE("a mixed procedural/continuous driver is a fatal verilog diagnostic",
     CHECK(error.diagnostic().code == "mhdl::verilog-unsupported");
     CHECK(std::string(error.what()).find("wire or reg") != std::string::npos);
   }
+}
+
+TEST_CASE("assume property is a fatal verilog diagnostic", "[lower][verilog]") {
+  checkVerilogUnsupported(
+      "input i;\n"
+      "output o;\n"
+      "always_comb begin\n"
+      "  o = i;\n"
+      "  assume property (i);\n"
+      "end\n",
+      "assumeproperty", "assume", "assume");
+}
+
+TEST_CASE("cover property is a fatal verilog diagnostic", "[lower][verilog]") {
+  checkVerilogUnsupported(
+      "input i;\n"
+      "output o;\n"
+      "always_comb begin\n"
+      "  o = i;\n"
+      "  cover property (i);\n"
+      "end\n",
+      "coverproperty", "cover", "cover");
+}
+
+TEST_CASE("immediate assume and cover are fatal verilog diagnostics",
+          "[lower][verilog]") {
+  const std::string prefix =
+      "input i;\n"
+      "output o;\n"
+      "always_comb begin\n"
+      "  o = i;\n"
+      "  ";
+  SECTION("assume") {
+    checkVerilogUnsupported(prefix + "assume (i);\nend\n", "immediateassume",
+                            "assume", "assume");
+  }
+  SECTION("cover") {
+    checkVerilogUnsupported(prefix + "cover (i);\nend\n", "immediatecover",
+                            "cover", "cover");
+  }
+}
+
+TEST_CASE("unique0 is a fatal verilog diagnostic", "[lower][verilog]") {
+  SECTION("case") {
+    checkVerilogUnsupported(
+        "input i;\n"
+        "output o;\n"
+        "always_comb begin\n"
+        "  unique0 case (i)\n"
+        "    1'b0: o = 1'b0;\n"
+        "    default: o = 1'b1;\n"
+        "  endcase\n"
+        "end\n",
+        "unique0case", "unique0", "case modifier");
+  }
+  SECTION("if") {
+    checkVerilogUnsupported(
+        "input i;\n"
+        "output o;\n"
+        "always_comb begin\n"
+        "  unique0 if (i) o = 1'b1;\n"
+        "  else o = 1'b0;\n"
+        "end\n",
+        "unique0if", "unique0", "if modifier");
+  }
+}
+
+TEST_CASE("case inside and case matches are fatal verilog diagnostics",
+          "[lower][verilog]") {
+  SECTION("inside") {
+    checkVerilogUnsupported(
+        "input i;\n"
+        "output o;\n"
+        "always_comb begin\n"
+        "  case (i) inside\n"
+        "    1'b0: o = 1'b0;\n"
+        "    default: o = 1'b1;\n"
+        "  endcase\n"
+        "end\n",
+        "caseinside", "inside", "inside");
+  }
+  SECTION("matches") {
+    checkVerilogUnsupported(
+        "input i;\n"
+        "output o;\n"
+        "always_comb begin\n"
+        "  case (i) matches\n"
+        "    1'b0: o = 1'b0;\n"
+        "    default: o = 1'b1;\n"
+        "  endcase\n"
+        "end\n",
+        "casematches", "matches", "matches");
+  }
+}
+
+TEST_CASE("break, continue and return are fatal verilog diagnostics",
+          "[lower][verilog]") {
+  const std::string prefix =
+      "input i;\n"
+      "output o;\n"
+      "always_comb begin\n"
+      "  forever begin\n"
+      "    ";
+  SECTION("break") {
+    checkVerilogUnsupported(prefix + "break;\n  end\n  o = i;\nend\n",
+                            "breakbad", "break", "break");
+  }
+  SECTION("continue") {
+    checkVerilogUnsupported(prefix + "continue;\n  end\n  o = i;\nend\n",
+                            "continuebad", "continue", "continue");
+  }
+  SECTION("return") {
+    checkVerilogUnsupported(
+        "input [7:0] i;\n"
+        "output [7:0] o;\n"
+        "function [7:0] f;\n"
+        "  input [7:0] x;\n"
+        "  f = x;\n"
+        "  return f;\n"
+        "endfunction\n"
+        "assign o = f(i);\n",
+        "returnbad", "return", "return");
+  }
+}
+
+TEST_CASE("an ANSI-style subroutine port list is a fatal verilog diagnostic",
+          "[lower][verilog]") {
+  SECTION("function input") {
+    checkVerilogUnsupported(
+        "input [7:0] i;\n"
+        "output [7:0] o;\n"
+        "function [7:0] f(input logic [7:0] x);\n"
+        "  f = x;\n"
+        "endfunction\n"
+        "assign o = f(i);\n",
+        "ansifunction", "input logic", "ANSI-style");
+  }
+  SECTION("task output") {
+    checkVerilogUnsupported(
+        "input a;\n"
+        "output b;\n"
+        "task t(output logic y);\n"
+        "  y = a;\n"
+        "endtask\n",
+        "ansitask", "output logic", "ANSI-style");
+  }
+}
+
+TEST_CASE("an SV-only parameter default is a fatal verilog diagnostic",
+          "[lower][verilog]") {
+  SECTION("'0") {
+    checkVerilogUnsupported(
+        "parameter [3:0] P = '0;\n"
+        "input i;\n"
+        "output o;\n"
+        "assign o = i;\n",
+        "paramzero", "'0", "unbased unsized literal");
+  }
+  SECTION("'1") {
+    checkVerilogUnsupported(
+        "parameter [3:0] P = '1;\n"
+        "input i;\n"
+        "output o;\n"
+        "assign o = i;\n",
+        "paramone", "'1", "unbased unsized literal");
+  }
+}
+
+TEST_CASE("a named-block declaration initializer is a fatal verilog diagnostic",
+          "[lower][verilog]") {
+  checkVerilogUnsupported(
+      "input i;\n"
+      "output o;\n"
+      "always_comb begin : blk\n"
+      "  logic tmp = 1'b0;\n"
+      "  tmp = i;\n"
+      "  o = tmp;\n"
+      "end\n",
+      "namedinitbad", "logic", "declaration initializer");
+}
+
+TEST_CASE("a for-init declaration is a fatal verilog diagnostic",
+          "[lower][verilog]") {
+  checkVerilogUnsupported(
+      "input i;\n"
+      "output o;\n"
+      "always_comb begin : blk\n"
+      "  for (logic j = 1'b0; j < 1'b1; j = j + 1'b1) begin\n"
+      "    o = j;\n"
+      "  end\n"
+      "end\n",
+      "forinitbad", "logic", "for loop initializer");
 }

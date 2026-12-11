@@ -57,9 +57,9 @@ options:
              This is the default behavior.
 
     --macro-case-modifier
-             'unique' and 'priority' case modifiers are enclosed in `NO_UNIQUE' macro in
-             generated verilog source code, which lets simulation or synthesis process to decide
-             the usage of the modifiers.
+             'unique' and 'priority' case statements are wrapped in an `ifdef USE_UNIQUE'
+             conditional-compilation block in generated verilog source code, which lets
+             simulation or synthesis process to decide the usage of the modifiers.
 
     --eliminate-case-modifier
              'unique' and 'priority' case modifiers are removed in generated verilog source code.

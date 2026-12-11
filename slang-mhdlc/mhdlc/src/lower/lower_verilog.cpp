@@ -83,6 +83,26 @@ bool isUnnamedBlockDeclaration(const SyntaxNode& node) {
   return parent->as<BlockStatementSyntax>().blockName == nullptr;
 }
 
+bool hasDeclaratorInitializer(const DataDeclarationSyntax& declaration) {
+  for (const auto* declarator : declaration.declarators) {
+    if (declarator && declarator->initializer)
+      return true;
+  }
+  return false;
+}
+
+/// True for a declaration that is a procedural item (inside a named/unnamed
+/// begin-end or directly in a function/task body). Module-level declarations
+/// are handled by validateVerilogDeclarations.
+bool isProceduralDeclaration(const SyntaxNode& node) {
+  const SyntaxNode* parent = node.parent;
+  if (!parent)
+    return false;
+  return BlockStatementSyntax::isKind(parent->kind) ||
+         parent->kind == SyntaxKind::FunctionDeclaration ||
+         parent->kind == SyntaxKind::TaskDeclaration;
+}
+
 /// Rejects SV-only syntax nested anywhere inside a member that would otherwise
 /// be printed as-is. Called for unmodified members and for the synthesized
 /// blocks' expressions, so nothing invalid reaches the output.
@@ -137,11 +157,18 @@ void scanVerilogSyntax(const SyntaxNode& node) {
     case SyntaxKind::AssertPropertyStatement:
     case SyntaxKind::ExpectPropertyStatement:
     case SyntaxKind::RestrictPropertyStatement:
+    case SyntaxKind::AssumePropertyStatement:
+    case SyntaxKind::CoverPropertyStatement:
+    case SyntaxKind::CoverSequenceStatement:
     case SyntaxKind::ImmediateAssertStatement:
+    case SyntaxKind::ImmediateAssumeStatement:
+    case SyntaxKind::ImmediateCoverStatement:
     case SyntaxKind::RandCaseStatement:
     case SyntaxKind::RandSequenceStatement:
     case SyntaxKind::ForeachLoopStatement:
     case SyntaxKind::DoWhileStatement:
+    case SyntaxKind::JumpStatement:
+    case SyntaxKind::ReturnStatement:
     case SyntaxKind::AssignmentPatternExpression:
     case SyntaxKind::SimpleAssignmentPattern:
     case SyntaxKind::StructuredAssignmentPattern:
@@ -183,21 +210,42 @@ void scanVerilogSyntax(const SyntaxNode& node) {
       auto& conditional = node.as<ConditionalStatementSyntax>();
       const auto modifier = conditional.uniqueOrPriority.kind;
       if (modifier == slang::parsing::TokenKind::UniqueKeyword ||
+          modifier == slang::parsing::TokenKind::Unique0Keyword ||
           modifier == slang::parsing::TokenKind::PriorityKeyword) {
-        unsupported("a 'unique'/'priority' if modifier has no Verilog-2001 spelling",
+        unsupported("a 'unique'/'unique0'/'priority' if modifier has no "
+                    "Verilog-2001 spelling",
                     conditional.uniqueOrPriority.location());
       }
       break;
     }
-    case SyntaxKind::FunctionPort: {
-      auto& port = node.as<FunctionPortSyntax>();
-      if (port.direction.kind == slang::parsing::TokenKind::OutputKeyword ||
-          port.direction.kind == slang::parsing::TokenKind::InOutKeyword) {
-        unsupported("a function output/inout port cannot be represented in Verilog-2001",
-                    port.direction.location());
+    case SyntaxKind::CaseStatement: {
+      auto& statement = node.as<CaseStatementSyntax>();
+      if (statement.uniqueOrPriority.kind ==
+          slang::parsing::TokenKind::Unique0Keyword) {
+        unsupported("a 'unique0' case modifier has no Verilog-2001 spelling",
+                    statement.uniqueOrPriority.location());
+      }
+      if (statement.matchesOrInside.kind == slang::parsing::TokenKind::InsideKeyword ||
+          statement.matchesOrInside.kind == slang::parsing::TokenKind::MatchesKeyword) {
+        unsupported("a 'case ... " +
+                        std::string(statement.matchesOrInside.valueText()) +
+                        "' statement has no Verilog-2001 spelling",
+                    statement.matchesOrInside.location());
       }
       break;
     }
+    case SyntaxKind::FunctionPort:
+      // A Verilog-2001 subroutine declares its ports in the body; an ANSI
+      // header port has no spelling in any direction.
+      unsupported("an ANSI-style subroutine port list has no Verilog-2001 "
+                  "spelling; declare the ports in the subroutine body",
+                  node.getFirstToken().location());
+    case SyntaxKind::ForVariableDeclaration:
+      // Verilog-2001 has no declaration (and therefore no initializer) in a
+      // for loop initializer; the loop variable must be declared before it.
+      unsupported("a declaration in a for loop initializer is not legal "
+                  "Verilog-2001; declare the loop variable before the loop",
+                  node.getFirstToken().location());
     case SyntaxKind::PortDeclaration: {
       // Non-ANSI subroutine ports are the only port declarations that survive
       // into the output (module port declarations are synthesized). A Verilog
@@ -226,10 +274,17 @@ void scanVerilogSyntax(const SyntaxNode& node) {
       break;
     }
     case SyntaxKind::DataDeclaration:
-      if (isUnnamedBlockDeclaration(node))
+      if (isUnnamedBlockDeclaration(node)) {
         unsupported("a declaration inside an unnamed procedural block is not legal "
                     "Verilog-2001; name the block",
                     node.getFirstToken().location());
+      }
+      if (isProceduralDeclaration(node) &&
+          hasDeclaratorInitializer(node.as<DataDeclarationSyntax>())) {
+        unsupported("a declaration initializer inside a procedural block is not "
+                    "legal Verilog-2001",
+                    node.getFirstToken().location());
+      }
       break;
     default:
       break;
@@ -292,8 +347,12 @@ void validateVerilogParameters(const MetaHDLModuleSyntax& unit) {
     if (!member || member->kind != SyntaxKind::ParameterDeclarationStatement)
       continue;
     auto& statement = member->as<ParameterDeclarationStatementSyntax>();
-    if (statement.parameter->kind != SyntaxKind::TypeParameterDeclaration)
+    if (statement.parameter->kind != SyntaxKind::TypeParameterDeclaration) {
+      // Values are re-printed from their default expressions; SV-only literals
+      // (`'0`/`'1`, casts, ...) or types would reach the output verbatim.
+      scanVerilogSyntax(*statement.parameter);
       continue;
+    }
     const auto& typeParams =
         statement.parameter->as<TypeParameterDeclarationSyntax>();
     slang::SourceLocation location = statement.parameter->getFirstToken().location();
@@ -456,20 +515,82 @@ void appendGotoReplacement(std::string& out, const MetaHDLGotoStatementSyntax& g
   out += ";";
 }
 
+/// Splits the leading trivia of @a token into the text that precedes the
+/// token's line (up to the last non-whitespace character) and the indentation
+/// that follows it.
+void splitLineIndent(const slang::parsing::Token& token, std::string& prefix,
+                     std::string& indent) {
+  std::string trivia;
+  for (const auto& item : token.trivia())
+    trivia += item.getRawText();
+  size_t begin = trivia.size();
+  while (begin > 0 && (trivia[begin - 1] == ' ' || trivia[begin - 1] == '\t'))
+    --begin;
+  prefix.assign(trivia, 0, begin);
+  indent.assign(trivia, begin, std::string::npos);
+}
+
+bool isCaseModifier(const slang::parsing::Token& token) {
+  return token.kind == slang::parsing::TokenKind::UniqueKeyword ||
+         token.kind == slang::parsing::TokenKind::PriorityKeyword;
+}
+
+/// Prints a case statement under the Macro policy. The whole header, including
+/// the modifier token and the case expression, is replaced by the legacy
+/// multi-line `ifdef block; the case items and `endcase` follow unchanged.
+void appendMacroCaseStatement(std::string& out, const CaseStatementSyntax& statement,
+                              const EmitContext& ctx, std::string_view nsName) {
+  const slang::parsing::Token modifier = statement.uniqueOrPriority;
+  std::string prefix;
+  std::string indent;
+  splitLineIndent(modifier, prefix, indent);
+  out += prefix;
+  out += macroCaseHeaderText(modifier.rawText(), statement.caseKeyword.rawText(),
+                             expressionText(*statement.expr), indent);
+
+  bool afterModifier = false;
+  bool headerDone = false;
+  for (uint32_t i = 0; i < statement.getChildCount(); ++i) {
+    if (const SyntaxNode* child = statement.childNode(i)) {
+      if (!afterModifier || headerDone)
+        appendNode(out, *child, ctx, TypeContext::Variable, nsName);
+      continue;
+    }
+    const slang::parsing::Token token = statement.childToken(i);
+    if (!afterModifier) {
+      if (token.kind == modifier.kind && token.location() == modifier.location())
+        afterModifier = true;
+      else
+        appendToken(out, token, ctx, TypeContext::Variable);
+      continue;
+    }
+    if (!headerDone) {
+      if (token.kind == slang::parsing::TokenKind::CloseParenthesis)
+        headerDone = true;
+      continue;
+    }
+    appendToken(out, token, ctx, TypeContext::Variable);
+  }
+}
+
 /// Prints a case statement, applying the configured modifier policy to its
 /// optional `unique`/`priority` token.
 void appendCaseStatement(std::string& out, const CaseStatementSyntax& statement,
                          const EmitContext& ctx, std::string_view nsName) {
   const slang::parsing::Token modifier = statement.uniqueOrPriority;
+  if (isCaseModifier(modifier) && ctx.caseModifier() == CaseModifier::Macro) {
+    appendMacroCaseStatement(out, statement, ctx, nsName);
+    return;
+  }
+
   for (uint32_t i = 0; i < statement.getChildCount(); ++i) {
     if (const SyntaxNode* child = statement.childNode(i)) {
       appendNode(out, *child, ctx, TypeContext::Variable, nsName);
       continue;
     }
     const slang::parsing::Token token = statement.childToken(i);
-    if ((modifier.kind == slang::parsing::TokenKind::UniqueKeyword ||
-         modifier.kind == slang::parsing::TokenKind::PriorityKeyword) &&
-        token.kind == modifier.kind && token.location() == modifier.location()) {
+    if (isCaseModifier(modifier) && token.kind == modifier.kind &&
+        token.location() == modifier.location()) {
       for (const auto& trivia : token.trivia())
         out += trivia.getRawText();
       out += caseModifierText(token.rawText(), ctx.caseModifier());
@@ -508,20 +629,6 @@ void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx
       }
       return;
     }
-    if (node.kind == SyntaxKind::FunctionPort) {
-      auto& port = node.as<FunctionPortSyntax>();
-      for (uint32_t i = 0; i < node.getChildCount(); ++i) {
-        if (const SyntaxNode* child = node.childNode(i)) {
-          appendNode(out, *child, ctx,
-                     child == port.dataType ? TypeContext::SubroutinePort
-                                            : typeContext,
-                     nsName);
-          continue;
-        }
-        appendToken(out, node.childToken(i), ctx, typeContext);
-      }
-      return;
-    }
     if (node.kind == SyntaxKind::PortDeclaration) {
       // Non-ANSI subroutine port: `logic`/`reg` have no Verilog-2001 spelling
       // in a task/function port declaration, so drop the variable keyword.
@@ -552,15 +659,36 @@ void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx
 } // namespace
 
 std::string caseModifierText(std::string_view modifier, CaseModifier policy) {
-  switch (policy) {
-    case CaseModifier::Propagate:
-      return std::string(modifier);
-    case CaseModifier::Macro:
-      return "`NO_UNIQUE " + std::string(modifier);
-    case CaseModifier::Eliminate:
-      return {};
-  }
-  return {};
+  // The Macro policy has no one-line phrase; callers handle it with
+  // macroCaseHeaderText before reaching this function.
+  if (policy == CaseModifier::Eliminate)
+    return {};
+  return std::string(modifier);
+}
+
+std::string macroCaseHeaderText(std::string_view modifier,
+                                std::string_view caseKeyword,
+                                std::string_view expr, std::string_view indent) {
+  std::string out;
+  // Legacy CStmtCASE::Print puts the directives in column 0 and indents only
+  // the two case lines. The "sysnthesis" typo is intentional: it is in the
+  // checked-in legacy source and must be reproduced for output parity.
+  out += "`ifdef USE_UNIQUE\n";
+  out += indent;
+  out += modifier;
+  out += " ";
+  out += caseKeyword;
+  out += " ( ";
+  out += expr;
+  out += " )\n";
+  out += "`else\n";
+  out += indent;
+  out += caseKeyword;
+  out += " ( ";
+  out += expr;
+  out += " ) // sysnthesis parallel_case\n";
+  out += "`endif";
+  return out;
 }
 
 std::string dialectText(const SyntaxNode& node, const EmitContext& ctx) {
