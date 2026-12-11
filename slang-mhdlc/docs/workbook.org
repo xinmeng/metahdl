@@ -828,3 +828,265 @@ ctest --test-dir mhdlc/build --output-on-failure
 
 - 计划 Part B：pp 扩展、`ff/fsm` 等方言语法、方向/宽度/参数推断、降级与 CST 保真输出、
   Verilog 模式、依赖调度与 portchk、IB body-skip 优化。
+
+** M1 完成项
+
+M0 内容保留在上方作为历史记录。M1 在 M0 共享接口不变的前提下交付 mhdlc
+兼容编译器模式：`.mhdl` 方言（预处理指令 + parser 产生式 + CST 节点）、
+方向/宽度/参数/FSM 推断、SV/Verilog 降级与 CST 保真打印、依赖调度与用户
+控制变量、golden 回归和 DWC 复杂 SV 集成。Task 37 只做 vendor 快照与本
+节记录，不改代码。
+
+| 工作流 | 任务 | 内容 | commit 区间 |
+|---|---|---|---|
+| W1 | 9–13 | 方言判定与 pp 扩展：`let`、`::` 拼接、`if/else/endif`、`for/endfor`、`while/endwhile`、`switch/case/default/breaksw/endswitch` | 1343a2b..22bdd08 |
+| W2 | 14–20 | 方言关键字与 CST 节点、隐式模块体、`ff/fsm/fsm_nc/goto/metahdl/nonport/rawcode` 产生式、例化连接规则、解析回归 | 22bdd08..327feb5 |
+| W3 | 21–26 | CST→IR 与作用域、net 图与方向、Phase A 宽度规则、slang 类型 oracle（Phase B）、参数追踪、FSM 可达性 | 327feb5..623ec34 |
+| W4a | 27–29 | 模块骨架/声明合成、`ff` 降级、`fsm/fsm_nc` 降级 | 623ec34..eb5abf2 |
+| W4b1 | 30–31 | 例化连接规则展开、未修改 CST 成员的保真打印 | eb5abf2..bbf65b9 |
+| W4b2 | 32 | Verilog-2001 输出、case modifier、SV-only 构造 fail-closed | bbf65b9..2c3b8f2 |
+| W5a | 33–34 | 端到端编译驱动、依赖调度、`-f/-l/-C/-CL/-L`、metahdl MVAR/EVAR、`message/exit` | 2c3b8f2..352a463 |
+| W5b1 | 35 | Golden 回归集（7 case，含手册示例）、replay-aware parser 修复 | 352a463..4a354e2 |
+| W5b2 | 36 | DWC `pex16_DWC_pcie_ctl` 复杂 SV 集成（942 端口 / 673 文件 elaborate） | 4a354e2..fe30f46 |
+| W5c | 37 | vendor 快照与 M1 收尾（本节） | 本提交 |
+
+*** 方言预处理（`src/slang/source/parsing/MetaHDLDirectives.cpp`）
+
+- 仅当当前 buffer 名后缀为 `.mhdl` 时启用；`.v/.sv` 保持上游 slang 语义。
+- 新增 `let` 数值变量、`::` 宏值拼接；`if/else/endif` 表达式条件；
+  `for/endfor`、`while/endwhile`；`switch/case/default/breaksw/endswitch`。
+- `let` 变量保存在 MetaHDL 变量表而不是 slang 宏表：宏名优先于变量，
+  未定义宏时才展开变量；数值表达式支持 `+ - * / % **`、比较/逻辑/位运算
+  以及 `LOG2/CEIL/FLOOR/ROUND/MAX/MIN/ODD/EVEN/ABS`。
+- 循环/分支体在预处理期重放 token；新增 `MetaHDL*` 诊断 7 条（pp 5 条、
+  parser 2 条），原有 diagnostic 编码不变。
+- `::` 只在左侧来自宏展开/前一次拼接时执行粘贴，保留 `.mhdl` 内
+  `pkg::type` 的标准 SV 语义。
+
+*** 方言 Parser（`src/slang/source/parsing/Parser_metahdl.cpp`）
+
+- `.mhdl` 文件整体作为隐式 module body，模块名默认取文件 basename，
+  `metahdl modname = ...` 可覆盖。
+- 新增 `ff-endff`、`fsm/fsm_nc-endfsm`、`goto`、`metahdl` 控制、
+  `nonport`、`rawcode-endrawcode` 产生式；mhdl 专用 SyntaxKind 由
+  `syntax.txt`/`tokenkinds.txt` 生成，其余复用标准 SV 语法节点。
+- 例化连接规则：默认同名、`x_ +`、`+ _22`、`"s/o/out/g"` 正则、
+  显式 `.port(net)` 混用；实例名可省略（默认 `x_<module>`）。
+- MetaHDL 关键字/指令仅按 buffer 后缀门控，标准 SV 解析路径不受影响。
+
+*** 推断（`mhdlc/src/infer/`）
+
+- CST→ModuleIR、作用域解析；net 图与端口方向推断；`nonport` 强制内部网。
+- 宽度推断采用路线 5.3：Phase A 规则表给出固定约束，Phase B 用 slang
+  elaboration 类型 oracle 回填 tentative 声明；符号宽度在格上迭代收敛。
+- 不支持的 struct/union/enum/MDA/cast 宽度报
+  `mhdl::infer.m2-unsupported`，保持未知宽度（不猜、不静默截断）。
+- 参数追踪：默认值、例化覆盖、依赖表达式与实例端口宽度约束。
+- FSM 可达性检查；`relaxedfsm` 按 FSM 块位置读取当时的 EVAR 值。
+- ff/fsm 的默认时钟/复位从 `metahdl clock/reset` EVAR 解析，并按位置
+  规则与降级阶段保持一致。
+
+*** 降级与输出（`mhdlc/src/lower/`）
+
+- 模块头/声明合成：旧产物排序优先（spec §6.1），端口和声明均为全局
+  字母序；`--force-width-output` 给端口/内部网补范围。
+- `ff`、`fsm/fsm_nc` 降级；例化连接规则展开为显式 `.port(net)`。
+- 未修改的 CST 成员用 slang SyntaxPrinter 原样打印，保留原注释、空行和
+  对齐；合成成员使用统一缩进。
+- `.sv` 输出与 `-verilog` Verilog-2001 输出；`--*-case-modifier` 三种
+  策略；SV-only 构造在 Verilog 模式按 legacy 宏块/报错 fail-closed。
+- 默认输出 `` `line `` 指令，映射回 `.mhdl` 源行，`-L` 关闭；`-CL`
+  输出独立的 `// <file>:<line>` 注释。
+
+*** 驱动与用户控制（`mhdlc/src/driver.cpp`、`src/driver/metahdl_vars.cpp`）
+
+- 端到端 `.mhdl` 流水线：预处理/解析 → 依赖递归 → 推断 → 降级 → 输出；
+  `-mb/-ib/-I/-D/-f` 输入解析，按文件名索引模块，canonical-path 缓存，
+  例化环检测与 `hierachydepth` 限制。
+- 输出目录镜像 `-mb` 结构，`.mhdl → .sv/.v`；`-C` 复制被引用的
+  `.v/.sv` 源文件；`-l` 写模块汇总；退出码 0/1/2。
+- MVAR/EVAR：`modname/outfile/portchk/hierachydepth`、
+  `clock/reset/relaxedfsm/exitonwarning/exitonlintwarning`；
+  `metahdl message` 写 stderr，`metahdl exit` 立即退出。
+- `metahdl parse` 识别并报未支持（`MetaHDLParseNotSupported`）。
+
+*** 测试
+
+- Catch2 单测 `mhdlc_tests`：覆盖 options、input-resolver、IB parser、
+  module-db、pp、parser、infer、lower、metahdl-vars、e2e-compile。
+- golden runner：真实二进制进程级运行 + 逐字节比对 + 缺失/多余产物检查 +
+  绝对路径检查 + 生成文件 slang parse/elaborate。
+- DWC runner：真实 254 KB 头文件接口提取、942 端口全连接生成、生成文件
+  parse、完整 DWC 库 elaborate 与定义解析守卫（含两个负向自检）。
+
+** M1 验证数据（Task 37 收尾，2026-12-12）
+
+- 统一命令：`cmake -S mhdlc -B mhdlc/build ...` + `cmake --build mhdlc/build -j 8`
+  → 成功；本次增量构建为 `ninja: no work to do`（源码与产物一致），
+  未产生新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure` →
+  `100% tests passed out of 26`，5.14 s，含 golden、dwc、analysis-dispatch、
+  driver、e2e-basic。
+- `./mhdlc/build/tests/mhdlc_tests` →
+  `All tests passed (1754 assertions in 220 test cases)`。
+- golden runner → `golden: 7 case(s) passed`：`ff`、`ff_verilog`、
+  `fsm_cmdrx`、`arbiter`、`moda_top`、`modc_wrap`、`fidelity`；每个用例
+  逐字节比对 `expected/<case>/`，并检查缺失/多余输出、绝对路径和
+  parse/elaborate。
+- DWC runner → `dwc: ok (942 DWC ports, 942 expanded connections, full
+  elaboration, definition resolved)`。接口快照：942 端口、1 参数、
+  input=249 / output=693 / inout=0 / interface=0；生成 `top_pcie.sv`
+  2891 行 / 101854 字节；`DWC_pcie_ctl.lst` 的 673 个文件以单一共享
+  预处理编译单元 elaborate，0 error（约 4800 warning，仅 warning）；
+  约 743 MiB 峰值 RSS、~0.93 s。Runner 在 300 s 超时/OOM 时回退
+  parse-only，本机未触发回退。
+- 现有 Python 回归（未改动 `slang_mhdlc_py`）：
+  `ctest --test-dir src/slang-netlist/build -R python-shell-tests` →
+  `Ran 67 tests ... OK`；`python3 -m unittest discover -s scripts/tests` →
+  `Ran 12 tests ... OK`（vendor.py）。
+- replay-aware parser 修复：`` `for `` 重放的循环体 token 共享源位置，
+  旧的“位置未前进即无进展”守卫会误报 `ExpectedStatement`；
+  `Parser_metahdl.cpp` 改为统计实际 token 消费，golden `arbiter` 恢复
+  手册原样的两段 `` `for `` 循环，输出与展开文本逐字节一致。
+- vendor 快照：`python3 scripts/vendor.py snapshot slang` →
+  tree `73618bbcc11d`（`mhdlc/local` 提交
+  `082beeef9bb4cec15ee79b4df982116e4646db61`），
+  `python3 scripts/vendor.py check slang` → `ok: slang`。
+  patch：25 files changed, 2841 insertions(+), 12 deletions(-)；
+  既有 5 个 slang-netlist 本地改动文件未变，M1 新增 20 个文件
+  （+2720/−9）。lock baseline：base
+  `0d63890389a03d4312bbce336a85778ea0163bfd`（slang 11.0.0+0），
+  新 localTree `73618bbcc11d1c38da109bb50c2b99207bc6ae61`。
+
+** M1 已知边界与偏离
+
+M1 验收按“生成代码可 parse+elaborate、接口/结构等价”判定，不要求文本与
+旧 mhdlc 一致；文本快照以新工具评审通过的输出为准。以下为有意延后到 M2
+或已记录的行为差异。
+
+*** 延后到 M2 的功能边界
+
+- **interface 自动互连**：只支持显式 `.port(if_instance)`；不支持同名自动
+  匹配和 modport 校验；未解析的 interface 默认连接打印为 `.port()`。
+- **struct/MDA**：宽度推断遇到 cast/struct/union/enum/MDA 报
+  `mhdl::infer.m2-unsupported` 并保持未知宽度；不生成网表规则、不做
+  接口自动互连。未声明 struct 的唯一 typedef 匹配、MDA 归一索引推断
+  留待 M2。
+- **generate**：generate 区域按原文透传，不逐成员降级；generate 内的
+  ff/fsm 不合成声明；Verilog 重写只在区域内做 `logic→reg`，没有 driver
+  信息；generate 内声明可能重复出现在顶层。generate 常量展开/参数符号化
+  属于 M2。
+- **`metahdl parse`**：parser 识别并报
+  `MetaHDLParseNotSupported`（"metahdl parse statement is not supported"），
+  verbatim 代码解析在 M2 实现。
+- **task/function 输出端口追踪**：W3 遍历子程序体，但不追踪 output 实参
+  对模块网表的写驱动；Verilog 模式可能把 task 写的网误判为 wire（SV 的
+  `output logic` 不受影响）。function 非 ANSI 端口还可能被额外推断成
+  模块端口（W3 待办）。
+- **force-width 语义**：`--force-width-output` 按计划字面实现，给所有
+  端口/内部网加范围（1 bit 也输出 `[0:0]`）；旧 mhdlc 只改写表达式引用
+  且跳过 1 bit。是否对齐 legacy 在 M2 决定。
+- **per-module 重排版开关**：M1 固定 CST 保真打印，无 per-module 重排版
+  开关。
+
+*** 与旧 mhdlc 的行为差异（有意保留）
+
+- 无尺寸算术按计划取 32 bit（旧工具 1 bit）；sink-only 信号仍为 1 bit。
+- FSM default 赋 `N'hX`（手册/计划要求；旧实现实际赋首状态）。
+- `ff clk;` 无复位值时也输出空复位分支；FSM 不输出 legacy 的
+  `RTL_ASSERTION_ON` 和 `// Sequential part of FSM` 注释。
+- 未命名实例为 `x_<module>`，冲突用 `_2/_3`（按已发射名字去重）；旧工具
+  使用每模块实例计数器后缀。
+- 例化参数覆盖只打印源码 CST 覆盖项（源码顺序），不重放默认/依赖参数。
+- 正则替换结果为空或数字开头时按“未连接”打印 `.port()`；旧工具把数字
+  结果变成字面量。缺少 legacy `match_not_null`，可空匹配行为不同。
+- 端口/声明全局字母序；声明不再按方向分组。
+- `-C` 复制原始 `.v/.sv` 字节（旧工具复制 PP token 流）；`-mb` 文件保持
+  镜像目录，IP 文件放输出根；PP 触及的 include 文件不复制。
+- `rawcode` 原样输出（显式 legacy 语义）；内部 SV 语法由用户负责。
+- 模块发现按文件名 stem（`<module>.mhdl/.sv/.v`）；`modname` 与文件名
+  不一致时父模块仍按源码名例化，需后续里程碑给出用户诊断。
+- 两个模块输出路径冲突时后者覆盖，无诊断。
+- `-E`、`--preserve-postpp-file`、`--no-sanity-check`、`+dump2D+`、`-d`
+  目前只做 CLI 兼容解析，M1 无对应行为；`-L/-CL/-C/-F/-l` 已生效。
+
+*** CST 保真缺口
+
+- 合成端口/参数声明上的注释、被消费声明上方的注释不会搬到声明区。
+- `ff` 成员的注释会重复（golden 已冻结该行为）。
+- 块注释保留源缩进；合成块内注释按合成块风格重排；块注释对齐为待办
+  minor。
+- 保留范围：未修改 body 成员、输出块首尾注释、ff/fsm/例化/rawcode
+  成员；不保证声明区注释。
+
+*** 预处理 / 解析限制
+
+- 方言由当前 buffer 后缀决定：`.mhdl` include 的 `.vh/.svh` 不启用
+  MetaHDL 指令；宏体多行文本中的 MetaHDL 指令不识别。
+- 循环/switch 区域收集是词法的：禁用的 `ifdef` 分支里的
+  `` `endfor ``/`` `case `` 仍按结构处理；条件 `breaksw` 当普通文本。
+- `let` 变量是 Preprocessor 全局状态，跨文件保留；同一 Preprocessor 中
+  后续 `.mhdl` 可见前值。
+- `moda u;`（无参数/连接）在语法上按声明解析，依赖 IR 阶段把“类型名为
+  已知模块的单声明符”还原为例化；`modc #(P) u;` 和带括号形式无歧义。
+- IB 解析把 `localparam` 与 `parameter` 同列 `ParamInfo`（无 kind 字段）。
+- IB `widthExpr` 对宏宽度返回预处理后的文本（如 `160-1:0`、`16*8-1:0`），
+  宽度正确但丢失原宏名；`-I/-D` 已接入 IB parser。
+- 其他 W3 deferred minor：声明初始化器、subroutine 局部参数/foreach
+  作用域、per-port elaboration 性能、FSM 可达性根选择等未覆盖。
+- DWC 级 elaboration 峰值约 743 MiB；脚本在 300 s 超时/OOM 时回退
+  parse-only，因此完整 elaboration 不保证在所有 CI 机器上发生。
+
+*** 测试覆盖边界
+
+- golden/DWC runner 以退出码 0 且无 error 为通过，不比较 warning 文本
+  （unused-output、CaseRedundantDefault、PortWidthTruncate 等预期存在）。
+- DWC 快照绑定 6.10a-lu03 的端口名/宽度；升级需重新冻结，不能盲目更新。
+- DWC 断言覆盖接口快照、生成行、942 连接数和定义解析；不校验每个端口的
+  方向/宽度（slang 对宽度失配只给 warning，方向翻转也可能 elaborate
+  通过）。
+
+** M1 关键命令与入口
+
+#+begin_src bash
+cd /Users/zh0019/.data/works/m/metahdl/src/wt/slang_mhdlc/slang-mhdlc
+
+# 统一构建 + 全量测试（计划 Global Constraints）
+cmake -S mhdlc -B mhdlc/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DSLANG_INCLUDE_TOOLS=OFF -DSLANG_INCLUDE_TESTS=OFF \
+  -DSLANG_INCLUDE_PYLIB=OFF -DSLANG_INCLUDE_INSTALL=OFF \
+  -DSLANG_USE_MIMALLOC=OFF \
+  -DFETCHCONTENT_SOURCE_DIR_FMT="$PWD/src/fmt" \
+  -DFETCHCONTENT_SOURCE_DIR_BOOST_REGEX="$PWD/src/boost_regex" \
+  -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS="$PWD/src/tomlplusplus"
+cmake --build mhdlc/build -j 8
+ctest --test-dir mhdlc/build --output-on-failure
+
+# 单测 / golden / DWC
+./mhdlc/build/tests/mhdlc_tests
+bash mhdlc/tests/golden/run_golden.sh \
+  ./mhdlc/build/slang-mhdlc ./mhdlc/build/tests/golden_elaborate mhdlc/tests/golden
+DWC_SRC=<i_DWC_pcie_ctl_X16/src> bash mhdlc/tests/dwc/run_dwc_test.sh \
+  ./mhdlc/build/slang-mhdlc ./mhdlc/build/tests/dwc_ib_summary \
+  ./mhdlc/build/tests/golden_elaborate ./mhdlc/build/tests/dwc_slang_elaborate \
+  mhdlc/tests/dwc
+
+# design-analysis 回归（Python 包未改动）
+ctest --test-dir src/slang-netlist/build -R python-shell-tests --output-on-failure
+
+# vendor 快照与校验
+python3 scripts/vendor.py snapshot slang
+python3 scripts/vendor.py check slang
+#+end_src
+
+入口与文档：
+
+- CLI：`mhdlc/build/slang-mhdlc`（`-h`、`--version`、`design-analysis-mode`）。
+- 规格：`docs/specs/2026-12-11-slang-mhdlc-rewrite-design.md`。
+- 计划：`docs/plans/2026-12-11-slang-mhdlc-rewrite.md`（M0 Task 1–8，
+  M1 Task 9–37）。
+- 测试清单：`mhdlc/tests/CMakeLists.txt`；golden 清单：
+  `mhdlc/tests/golden/cases.conf`；DWC 说明：`mhdlc/tests/dwc/README.md`。
+- vendored 方言改动：`src/slang/source/parsing/MetaHDLDirectives.cpp`、
+  `Parser_metahdl.cpp`；快照见 `vendor/patches/slang/local.patch`。

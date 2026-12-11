@@ -120,6 +120,477 @@ index 0f9cff2a3..fecc13013 100644
  
  /// @brief A top-level class that handles argument parsing, option preparation,
  /// and invoking various parts of the slang compilation process.
+diff --git a/include/slang/parsing/Lexer.h b/include/slang/parsing/Lexer.h
+index 68dab3145..bc304e52d 100644
+--- a/include/slang/parsing/Lexer.h
++++ b/include/slang/parsing/Lexer.h
+@@ -81,6 +81,10 @@ struct SLANG_EXPORT LexerOptions {
+     /// If true, the preprocessor will allow trailing spaces after the continuation character
+     /// in macro definitions.
+     bool allowMacroTrailingSpace = false;
++
++    /// If true, lex the buffer in the MetaHDL dialect, where additional keywords
++    /// (ff, fsm, goto, ...) are recognized. This is set for `.mhdl` source buffers.
++    bool metaHDLDialect = false;
+ };
+ 
+ /// Possible encodings for encrypted text used in a pragma protect region.
+@@ -162,6 +166,7 @@ private:
+           Diagnostics& diagnostics, SourceManager& sourceManager, LexerOptions options);
+ 
+     Token lexToken(KeywordVersion keywordVersion);
++    Token lexMetaHDLRawCodeText();
+     Token lexEscapeSequence(bool isMacroName);
+     Token lexNumericLiteral();
+     Token lexDollarSign();
+@@ -235,6 +240,10 @@ private:
+     // Used when parsing library map file paths that may contain /* glob patterns.
+     bool filePathMode = false;
+ 
++    // When true, the text following a MetaHDL `rawcode` keyword is captured
++    // verbatim (up to `endrawcode`) as a single MetaHDLRawText token.
++    bool metaHDLRawCodeMode = false;
++
+     // temporary storage for building arrays of trivia
+     SmallVector<Trivia, 32> triviaBuffer;
+ 
+diff --git a/include/slang/parsing/LexerFacts.h b/include/slang/parsing/LexerFacts.h
+index a64d08ca0..dff95346c 100644
+--- a/include/slang/parsing/LexerFacts.h
++++ b/include/slang/parsing/LexerFacts.h
+@@ -45,6 +45,9 @@ public:
+     static const flat_hash_map<std::string_view, TokenKind>* getKeywordTable(
+         KeywordVersion version);
+ 
++    /// Returns the keyword kind for a MetaHDL dialect keyword, if @a text names one.
++    static std::optional<TokenKind> getMetaHDLKeywordKind(std::string_view text);
++
+     static syntax::SyntaxKind getDirectiveKind(std::string_view directive,
+                                                bool enableLegacyProtect);
+     static std::string_view getDirectiveText(syntax::SyntaxKind kind);
+diff --git a/include/slang/parsing/MetaHDLDirectives.h b/include/slang/parsing/MetaHDLDirectives.h
+new file mode 100644
+index 000000000..b3058c827
+--- /dev/null
++++ b/include/slang/parsing/MetaHDLDirectives.h
+@@ -0,0 +1,33 @@
++//------------------------------------------------------------------------------
++//! @file MetaHDLDirectives.h
++//! @brief MetaHDL (.mhdl) preprocessor directive support
++//
++// SPDX-FileCopyrightText: Michael Popoloski
++// SPDX-License-Identifier: MIT
++//------------------------------------------------------------------------------
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "slang/util/FlatMap.h"
++
++namespace slang::parsing {
++
++/// A mapping from macro / MetaHDL variable names to their replacement text.
++using MacroMap = flat_hash_map<std::string_view, std::string>;
++
++/// Evaluates a MetaHDL numeric expression, returning the value truncated toward zero.
++/// The expression may reference macros and MetaHDL variables via @a macros.
++/// On error, returns std::nullopt and, if @a err is provided, stores a description.
++std::optional<int64_t> evalMetaHDLNumber(std::string_view expr, const MacroMap& macros,
++                                         std::string* err = nullptr);
++
++/// Evaluates a MetaHDL numeric expression, keeping the fractional part.
++/// @see evalMetaHDLNumber for the expression syntax.
++std::optional<double> evalMetaHDLReal(std::string_view expr, const MacroMap& macros,
++                                      std::string* err = nullptr);
++
++} // namespace slang::parsing
+diff --git a/include/slang/parsing/Parser.h b/include/slang/parsing/Parser.h
+index e2f1ed2c4..e552ff092 100644
+--- a/include/slang/parsing/Parser.h
++++ b/include/slang/parsing/Parser.h
+@@ -135,6 +135,10 @@ struct SLANG_EXPORT ParserOptions {
+ 
+     /// The version of the SystemVerilog language to use.
+     LanguageVersion languageVersion = LanguageVersion::Default;
++
++    /// If true, parse MetaHDL (.mhdl) dialect constructs in addition to
++    /// standard SystemVerilog. Callers enable this for `.mhdl` source files.
++    bool metaHDLMode = false;
+ };
+ 
+ /// Implements a full syntax parser for SystemVerilog.
+@@ -145,6 +149,10 @@ public:
+     /// Parse a whole compilation unit.
+     syntax::CompilationUnitSyntax& parseCompilationUnit();
+ 
++    /// Parse a MetaHDL (.mhdl) compilation unit: the file contents are an implicit
++    /// module body, without a module/endmodule header.
++    syntax::CompilationUnitSyntax& parseMetaHDLCompilationUnit();
++
+     /// Parse a library map file.
+     syntax::LibraryMapSyntax& parseLibraryMap();
+ 
+@@ -256,6 +264,19 @@ private:
+     syntax::ParameterPortListSyntax* parseParameterPortList();
+     syntax::MemberSyntax& parseModule(AttrList attributes, syntax::SyntaxKind parentKind, bool& anyLocalModules);
+     syntax::AnonymousProgramSyntax& parseAnonymousProgram(AttrList attributes);
++
++    // ---- MetaHDL (.mhdl) dialect parsing routines ----
++    syntax::MetaHDLFFStatementSyntax& parseMetaHDLFFStatement(AttrList attributes);
++    syntax::MetaHDLFFItemSyntax& parseMetaHDLFFItem();
++    syntax::MetaHDLFSMStatementSyntax& parseMetaHDLFSMStatement(AttrList attributes);
++    syntax::MetaHDLFSMStateSyntax& parseMetaHDLFSMState();
++    syntax::MetaHDLGotoStatementSyntax& parseMetaHDLGotoStatement(
++        syntax::NamedLabelSyntax* label, AttrList attributes);
++    syntax::MemberSyntax& parseMetaHDLControlStatement(AttrList attributes);
++    syntax::MetaHDLRawCodeSyntax& parseMetaHDLRawCode(AttrList attributes);
++    syntax::MetaHDLNonPortDeclarationSyntax& parseMetaHDLNonPortDeclaration(AttrList attributes);
++    syntax::MetaHDLInstanceSyntax& parseMetaHDLInstance(AttrList attributes);
++    syntax::MetaHDLInstanceItemSyntax& parseMetaHDLInstanceItem();
+     syntax::MemberSyntax& parseModportSubroutinePortList(AttrList attributes);
+     syntax::MemberSyntax& parseModportPort();
+     syntax::ModportItemSyntax& parseModportItem();
+@@ -418,6 +439,7 @@ private:
+     bool isVariableDeclaration();
+     bool isLocalVariableDeclaration();
+     bool isHierarchyInstantiation(bool requireName);
++    bool isMetaHDLInstantiation();
+     bool isNonAnsiPort();
+     bool isPlainPortName();
+     bool isConditionalExpression();
+@@ -508,6 +530,9 @@ private:
+     // The kind of definition currently being parsed, which could be a module,
+     // interface, program, etc.
+     syntax::SyntaxKind currentDefinitionKind = syntax::SyntaxKind::Unknown;
++
++    // Nesting depth of MetaHDL fsm bodies; `goto` is only legal while nonzero.
++    uint32_t metaHDLFSMDepth = 0;
+ };
+ 
+ template<bool (*IsEnd)(TokenKind)>
+diff --git a/include/slang/parsing/ParserBase.h b/include/slang/parsing/ParserBase.h
+index 347ffd4c3..a97d77b91 100644
+--- a/include/slang/parsing/ParserBase.h
++++ b/include/slang/parsing/ParserBase.h
+@@ -45,6 +45,12 @@ protected:
+     Token getLastConsumed() const;
+     bool haveDiagAtCurrentLoc();
+ 
++    /// The total number of tokens consumed from the token stream so far. This is
++    /// monotonic and advances for every consumed token, including tokens replayed
++    /// by the preprocessor that reuse the original source locations, so it can be
++    /// used to detect that a parse operation made progress.
++    uint64_t getConsumedTokenCount() const { return window.consumedTokenCount; }
++
+     const std::pair<Token, Token>& getLastPoppedDelims() const { return lastPoppedDelims; }
+ 
+     Preprocessor& getPP() { return window.tokenSource; }
+@@ -75,6 +81,9 @@ protected:
+         // the last token we consumed
+         Token lastConsumed;
+ 
++        // total number of tokens consumed so far; only ever incremented
++        uint64_t consumedTokenCount = 0;
++
+         // the current offset within the lookahead buffer
+         size_t currentOffset = 0;
+         size_t count = 0;
+diff --git a/include/slang/parsing/Preprocessor.h b/include/slang/parsing/Preprocessor.h
+index 88d571c1a..db2344a74 100644
+--- a/include/slang/parsing/Preprocessor.h
++++ b/include/slang/parsing/Preprocessor.h
+@@ -197,9 +197,44 @@ private:
+ 
+     // Internal methods to grab and handle the next token
+     Token nextProcessed();
++    Token nextProcessedCore();
+     Token nextRaw();
+     bool popSource();
+ 
++    // MetaHDL (.mhdl) dialect support. All behavior is gated on the current
++    // buffer name and the implementation lives in MetaHDLDirectives.cpp.
++    class MetaHDLState;
++    enum class MetaHDLCondTerm { EndIf, Else, ElsIf, Missing };
++    MetaHDLState& metaHDLState();
++    bool isMetaHDLBuffer() const;
++    bool isMetaHDLBufferName(BufferID buffer) const;
++    bool isMetaHDLAtLineStart(Token token) const;
++    bool isMetaHDLDirectiveName(std::string_view name) const;
++    bool isMetaHDLIfDirective(Token token) const;
++    bool handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& trivia);
++    bool expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia);
++    bool handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia);
++    bool handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia);
++    bool handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia);
++    bool handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& trivia);
++    bool handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& trivia);
++    MetaHDLCondTerm collectMetaHDLCondBranch(SmallVector<Token>& tokens, Token& terminator,
++                                             bool allowElse);
++    bool collectMetaHDLLoopBody(SmallVector<Token>& tokens, std::string_view keyword,
++                                std::string_view endKeyword, Token directive);
++    bool advanceMetaHDLLoop(size_t frameIndex);
++    void setMetaHDLVariable(std::string_view name, double value, SourceLocation definitionLoc);
++    void pushMetaHDLBlockFrame(SmallVector<Token>&& body, Token directive);
++    bool readMetaHDLLine(SmallVector<Token>& tokens);
++    void addMetaHDLTrivia(SmallVectorBase<Trivia>& trivia, std::span<const Token> tokens);
++    std::optional<std::string> lookupMetaHDLValue(std::string_view name);
++    std::optional<double> evalMetaHDLTokens(std::span<const Token> tokens, std::string* err);
++    Token createMetaHDLNumberToken(std::string_view text, double value, SourceLocation location,
++                                   const TriviaView& trivia);
++    bool nextMetaHDLToken(Token& token);
++    bool nextMetaHDLPushedToken(Token& token);
++    Token nextMetaProcessed();
++
+     // directive handling methods
+     Token handleDirectives(Token token);
+     Trivia handleIncludeDirective(Token directive);
+@@ -499,6 +534,15 @@ private:
+     // map from macro name to macro definition
+     flat_hash_map<std::string_view, MacroDef> macros;
+ 
++    // State for the MetaHDL (.mhdl) preprocessor dialect; null until a .mhdl
++    // buffer is encountered.
++    std::shared_ptr<MetaHDLState> metaState;
++
++    // Cache of the most recent dialect query; avoids re-checking the buffer
++    // name for every token in large .sv files.
++    mutable BufferID metaBufferCache;
++    mutable bool metaBufferCacheResult = false;
++
+     // list of expanded macro tokens to drain before continuing with active lexer
+     SmallVector<Token> expandedTokens;
+ 
+diff --git a/scripts/diagnostics.txt b/scripts/diagnostics.txt
+index b2b84e869..6ebd35b67 100644
+--- a/scripts/diagnostics.txt
++++ b/scripts/diagnostics.txt
+@@ -115,6 +115,11 @@ warning unknown-protect-option UnknownProtectOption "unknown protect {} option '
+ warning invalid-pragma-number InvalidPragmaNumber "expected a 32-bit integer value for pragma option"
+ warning invalid-pragma-viewport InvalidPragmaViewport "pragma protect viewport requires options to be specified in the form (object = <string>, access = <string>)"
+ warning protected-envelope ProtectedEnvelope "protected envelopes cannot be decrypted and will be skipped entirely"
++error MetaHDLExpectedExpression "expected expression after `{} directive"
++error MetaHDLInvalidExpression "invalid MetaHDL expression: {}"
++error MetaHDLUnbalancedDirective "unexpected `{} directive"
++error MetaHDLMissingEndDirective "missing `{} directive"
++error MetaHDLLoopLimit "MetaHDL loop iteration limit of {} exceeded"
+ 
+ subsystem Parser
+ error ExpectedIdentifier "expected identifier"
+@@ -331,6 +336,8 @@ warning misplaced-trailing-separator MisplacedTrailingSeparator "misplaced trail
+ warning qualifiers-on-out-of-block QualifiersOnOutOfBlock "qualifiers are not allowed on out-of-block method definitions"
+ warning initializer-required InitializerRequired "initializer expression required"
+ warning package-import-in-class PackageImportInClass "package import not allowed in class declaration"
++error MetaHDLGotoOutsideFSM "goto statement can only be used in fsm block"
++error MetaHDLParseNotSupported "metahdl parse statement is not supported"
+ note NoteToMatchThis "to match this '{}'"
+ note NoteLastBlockStarted "last complete block started here"
+ note NoteLastBlockEnded "and ended here"
+diff --git a/scripts/syntax.txt b/scripts/syntax.txt
+index 4f1fbb325..e90befddc 100644
+--- a/scripts/syntax.txt
++++ b/scripts/syntax.txt
+@@ -2166,6 +2166,113 @@ CheckerDataDeclaration base=Member
+ token rand
+ DataDeclaration data
+ 
++// ----- METAHDL (.mhdl) DIALECT -----
++
++MetaHDLModule base=Member
++list<Member> members
++
++MetaHDLFFItem
++Expression target
++token comma
++Expression expr
++token resetComma
++Expression? resetValue
++token semi
++
++MetaHDLFFStatement base=Member
++token keyword
++token clock
++token clockComma
++token reset
++token semi
++list<MetaHDLFFItem> items
++token endKeyword
++
++MetaHDLFSMState
++token label
++token colon
++Statement body
++
++MetaHDLFSMStatement base=Member multiKind=true
++token keyword
++token name
++token nameComma
++token clock
++token clockComma
++token reset
++token semi
++list<Statement> statements
++list<MetaHDLFSMState> states
++token endKeyword
++
++kindmap<MetaHDLFSMStatement>
++MetaHDLFSMStatement MetaHDLFSMNCStatement
++
++MetaHDLGotoStatement base=Statement
++token keyword
++token target
++token semi
++
++MetaHDLControlStatement base=Member
++token keyword
++token op
++token name
++token equals
++Expression? value
++token semi
++
++MetaHDLMessageStatement base=Member
++token keyword
++token message
++token text
++token semi
++
++MetaHDLExitStatement base=Member
++token keyword
++token exitKeyword
++token semi
++
++MetaHDLParseStatement base=Member
++token keyword
++token parseKeyword
++token command
++token semi
++
++MetaHDLRawCode base=Member
++token keyword
++tokenlist content
++token endKeyword
++
++MetaHDLNonPortDeclaration base=Member
++token keyword
++token name
++token semi
++
++MetaHDLInstanceItem final=false
++empty
++
++MetaHDLInstanceConnection base=MetaHDLInstanceItem
++token dot
++token portName
++token openParen
++Expression? expr
++token closeParen
++
++MetaHDLConnectionRule base=MetaHDLInstanceItem
++token prefix
++token plus
++token suffix
++token regex
++
++MetaHDLInstance base=Member
++token moduleName
++ParameterValueAssignment? parameters
++token instanceName
++token openParen
++separated_list<MetaHDLInstanceItem> items
++token closeParen
++token semi
++
+ // ----- TOP LEVEL -----
+ 
+ CompilationUnit
+diff --git a/scripts/tokenkinds.txt b/scripts/tokenkinds.txt
+index 0d20e924c..aa380ce0b 100644
+--- a/scripts/tokenkinds.txt
++++ b/scripts/tokenkinds.txt
+@@ -146,6 +146,8 @@ EndCheckerKeyword
+ EndClassKeyword
+ EndClockingKeyword
+ EndConfigKeyword
++EndFFKeyword
++EndFSMKeyword
+ EndFunctionKeyword
+ EndGenerateKeyword
+ EndGroupKeyword
+@@ -155,6 +157,7 @@ EndPackageKeyword
+ EndPrimitiveKeyword
+ EndProgramKeyword
+ EndPropertyKeyword
++EndRawCodeKeyword
+ EndSpecifyKeyword
+ EndSequenceKeyword
+ EndTableKeyword
+@@ -166,6 +169,9 @@ ExpectKeyword
+ ExportKeyword
+ ExtendsKeyword
+ ExternKeyword
++FFKeyword
++FSMKeyword
++FSMNCKeyword
+ FinalKeyword
+ FirstMatchKeyword
+ ForKeyword
+@@ -178,6 +184,7 @@ FunctionKeyword
+ GenerateKeyword
+ GenVarKeyword
+ GlobalKeyword
++GotoKeyword
+ HighZ0Keyword
+ HighZ1Keyword
+ IfKeyword
+@@ -214,6 +221,7 @@ LongIntKeyword
+ MacromoduleKeyword
+ MatchesKeyword
+ MediumKeyword
++MetaHDLKeyword
+ ModPortKeyword
+ ModuleKeyword
+ NandKeyword
+@@ -224,6 +232,7 @@ NextTimeKeyword
+ NmosKeyword
+ NorKeyword
+ NoShowCancelledKeyword
++NonPortKeyword
+ NotKeyword
+ NotIf0Keyword
+ NotIf1Keyword
+@@ -251,6 +260,7 @@ RandKeyword
+ RandCKeyword
+ RandCaseKeyword
+ RandSequenceKeyword
++RawCodeKeyword
+ RcmosKeyword
+ RealKeyword
+ RealTimeKeyword
+@@ -350,3 +360,4 @@ MacroEscapedQuote
+ MacroPaste
+ EmptyMacroArgument
+ LineContinuation
++MetaHDLRawText
+diff --git a/source/CMakeLists.txt b/source/CMakeLists.txt
+index f51b7be84..5188b433c 100644
+--- a/source/CMakeLists.txt
++++ b/source/CMakeLists.txt
+@@ -92,10 +92,12 @@ add_library(
+   numeric/Time.cpp
+   parsing/Lexer.cpp
+   parsing/LexerFacts.cpp
++  parsing/MetaHDLDirectives.cpp
+   parsing/NumberParser.cpp
+   parsing/Parser.cpp
+   parsing/Parser_expressions.cpp
+   parsing/Parser_members.cpp
++  parsing/Parser_metahdl.cpp
+   parsing/Parser_statements.cpp
+   parsing/ParserBase.cpp
+   parsing/ParserMetadata.cpp
 diff --git a/source/driver/Driver.cpp b/source/driver/Driver.cpp
 index 0194cd0a2..8e48e552b 100644
 --- a/source/driver/Driver.cpp
@@ -210,6 +681,2760 @@ index 0194cd0a2..8e48e552b 100644
          output.print(token);
          if (token.kind == TokenKind::EndOfFile)
              break;
+diff --git a/source/parsing/Lexer.cpp b/source/parsing/Lexer.cpp
+index a91519cb4..33b7efa40 100644
+--- a/source/parsing/Lexer.cpp
++++ b/source/parsing/Lexer.cpp
+@@ -240,6 +240,16 @@ Token Lexer::lex() {
+ 
+ Token Lexer::lex(KeywordVersion keywordVersion) {
+     triviaBuffer.clear();
++
++    // In a MetaHDL rawcode block everything up to `endrawcode` is captured
++    // verbatim, without any trivia scanning, so that it can be reproduced
++    // exactly when printing the syntax tree back out.
++    if (options.metaHDLDialect && metaHDLRawCodeMode) {
++        metaHDLRawCodeMode = false;
++        mark();
++        return lexMetaHDLRawCodeText();
++    }
++
+     lexTrivia<false>();
+ 
+     // lex the next token
+@@ -258,6 +268,23 @@ Token Lexer::lex(KeywordVersion keywordVersion) {
+     return token;
+ }
+ 
++Token Lexer::lexMetaHDLRawCodeText() {
++    // Capture everything up to (but not including) the terminating `endrawcode`
++    // keyword. If it's missing, take the rest of the buffer; the parser will
++    // report the missing terminator.
++    static constexpr std::string_view endKeyword = "endrawcode";
++
++    const char* end = sourceEnd - 1;
++    std::string_view remaining(sourceBuffer, size_t(end - sourceBuffer));
++    size_t offset = remaining.find(endKeyword);
++    if (offset == std::string_view::npos)
++        sourceBuffer = end;
++    else
++        sourceBuffer += offset;
++
++    return create(TokenKind::MetaHDLRawText);
++}
++
+ bool Lexer::isNextTokenOnSameLine() {
+     auto guard = ScopeGuard([this, currBuff = sourceBuffer] { sourceBuffer = currBuff; });
+ 
+@@ -612,6 +639,16 @@ Token Lexer::lexToken(KeywordVersion keywordVersion) {
+             if (auto it = table->find(lexeme()); it != table->end())
+                 return create(it->second);
+ 
++            // In the MetaHDL dialect additional contextual keywords are recognized.
++            if (options.metaHDLDialect) {
++                if (auto kind = LF::getMetaHDLKeywordKind(lexeme())) {
++                    if (*kind == TokenKind::RawCodeKeyword)
++                        metaHDLRawCodeMode = true;
++
++                    return create(*kind);
++                }
++            }
++
+             return create(TokenKind::Identifier);
+         }
+         case '[':
+diff --git a/source/parsing/LexerFacts.cpp b/source/parsing/LexerFacts.cpp
+index ca791d0eb..2f2050b22 100644
+--- a/source/parsing/LexerFacts.cpp
++++ b/source/parsing/LexerFacts.cpp
+@@ -392,6 +392,21 @@ const static flat_hash_map<std::string_view, TokenKind> allKeywords[9] =
+     NEWKEYWORDS_1800_2012
+ } };
+ 
++// MetaHDL dialect keywords. These are not part of any SystemVerilog keyword
++// table; they are only recognized when lexing a .mhdl source buffer.
++const static flat_hash_map<std::string_view, TokenKind> metaHDLKeywords = {
++    {"endff", TokenKind::EndFFKeyword},
++    {"endfsm", TokenKind::EndFSMKeyword},
++    {"endrawcode", TokenKind::EndRawCodeKeyword},
++    {"ff", TokenKind::FFKeyword},
++    {"fsm", TokenKind::FSMKeyword},
++    {"fsm_nc", TokenKind::FSMNCKeyword},
++    {"goto", TokenKind::GotoKeyword},
++    {"metahdl", TokenKind::MetaHDLKeyword},
++    {"nonport", TokenKind::NonPortKeyword},
++    {"rawcode", TokenKind::RawCodeKeyword},
++};
++
+ // clang-format on
+ bool LexerFacts::isKeyword(TokenKind kind) {
+     switch (kind) {
+@@ -644,6 +659,17 @@ bool LexerFacts::isKeyword(TokenKind kind) {
+         case TokenKind::WOrKeyword:
+         case TokenKind::XnorKeyword:
+         case TokenKind::XorKeyword:
++        // MetaHDL dialect keywords
++        case TokenKind::EndFFKeyword:
++        case TokenKind::EndFSMKeyword:
++        case TokenKind::EndRawCodeKeyword:
++        case TokenKind::FFKeyword:
++        case TokenKind::FSMKeyword:
++        case TokenKind::FSMNCKeyword:
++        case TokenKind::GotoKeyword:
++        case TokenKind::MetaHDLKeyword:
++        case TokenKind::NonPortKeyword:
++        case TokenKind::RawCodeKeyword:
+             return true;
+         default:
+             return false;
+@@ -686,6 +712,12 @@ const flat_hash_map<std::string_view, TokenKind>* LexerFacts::getKeywordTable(
+     return &allKeywords[(uint8_t)version];
+ }
+ 
++std::optional<TokenKind> LexerFacts::getMetaHDLKeywordKind(std::string_view text) {
++    if (auto it = metaHDLKeywords.find(text); it != metaHDLKeywords.end())
++        return it->second;
++    return std::nullopt;
++}
++
+ // clang-format off
+ std::string_view LexerFacts::getDirectiveText(SyntaxKind kind) {
+     switch (kind) {
+@@ -855,6 +887,8 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
+         case TokenKind::EndClassKeyword: return "endclass";
+         case TokenKind::EndClockingKeyword: return "endclocking";
+         case TokenKind::EndConfigKeyword: return "endconfig";
++        case TokenKind::EndFFKeyword: return "endff";
++        case TokenKind::EndFSMKeyword: return "endfsm";
+         case TokenKind::EndFunctionKeyword: return "endfunction";
+         case TokenKind::EndGenerateKeyword: return "endgenerate";
+         case TokenKind::EndGroupKeyword: return "endgroup";
+@@ -864,6 +898,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
+         case TokenKind::EndPrimitiveKeyword: return "endprimitive";
+         case TokenKind::EndProgramKeyword: return "endprogram";
+         case TokenKind::EndPropertyKeyword: return "endproperty";
++        case TokenKind::EndRawCodeKeyword: return "endrawcode";
+         case TokenKind::EndSpecifyKeyword: return "endspecify";
+         case TokenKind::EndSequenceKeyword: return "endsequence";
+         case TokenKind::EndTableKeyword: return "endtable";
+@@ -875,6 +910,9 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
+         case TokenKind::ExportKeyword: return "export";
+         case TokenKind::ExtendsKeyword: return "extends";
+         case TokenKind::ExternKeyword: return "extern";
++        case TokenKind::FFKeyword: return "ff";
++        case TokenKind::FSMKeyword: return "fsm";
++        case TokenKind::FSMNCKeyword: return "fsm_nc";
+         case TokenKind::FinalKeyword: return "final";
+         case TokenKind::FirstMatchKeyword: return "first_match";
+         case TokenKind::ForKeyword: return "for";
+@@ -887,6 +925,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
+         case TokenKind::GenerateKeyword: return "generate";
+         case TokenKind::GenVarKeyword: return "genvar";
+         case TokenKind::GlobalKeyword: return "global";
++        case TokenKind::GotoKeyword: return "goto";
+         case TokenKind::HighZ0Keyword: return "highz0";
+         case TokenKind::HighZ1Keyword: return "highz1";
+         case TokenKind::IfKeyword: return "if";
+@@ -923,6 +962,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
+         case TokenKind::MacromoduleKeyword: return "macromodule";
+         case TokenKind::MatchesKeyword: return "matches";
+         case TokenKind::MediumKeyword: return "medium";
++        case TokenKind::MetaHDLKeyword: return "metahdl";
+         case TokenKind::ModPortKeyword: return "modport";
+         case TokenKind::ModuleKeyword: return "module";
+         case TokenKind::NandKeyword: return "nand";
+@@ -933,6 +973,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
+         case TokenKind::NmosKeyword: return "nmos";
+         case TokenKind::NorKeyword: return "nor";
+         case TokenKind::NoShowCancelledKeyword: return "noshowcancelled";
++        case TokenKind::NonPortKeyword: return "nonport";
+         case TokenKind::NotKeyword: return "not";
+         case TokenKind::NotIf0Keyword: return "notif0";
+         case TokenKind::NotIf1Keyword: return "notif1";
+@@ -960,6 +1001,7 @@ std::string_view LexerFacts::getTokenKindText(TokenKind kind) {
+         case TokenKind::RandCKeyword: return "randc";
+         case TokenKind::RandCaseKeyword: return "randcase";
+         case TokenKind::RandSequenceKeyword: return "randsequence";
++        case TokenKind::RawCodeKeyword: return "rawcode";
+         case TokenKind::RcmosKeyword: return "rcmos";
+         case TokenKind::RealKeyword: return "real";
+         case TokenKind::RealTimeKeyword: return "realtime";
+diff --git a/source/parsing/MetaHDLDirectives.cpp b/source/parsing/MetaHDLDirectives.cpp
+new file mode 100644
+index 000000000..7ef631f3e
+--- /dev/null
++++ b/source/parsing/MetaHDLDirectives.cpp
+@@ -0,0 +1,1872 @@
++//------------------------------------------------------------------------------
++// MetaHDLDirectives.cpp
++// MetaHDL (.mhdl) preprocessor directive support
++//
++// SPDX-FileCopyrightText: Michael Popoloski
++// SPDX-License-Identifier: MIT
++//------------------------------------------------------------------------------
++#include "slang/parsing/MetaHDLDirectives.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdio>
++#include <cstdio>
++#include <cstring>
++#include <functional>
++#include <string>
++#include <vector>
++
++#include "slang/diagnostics/PreprocessorDiags.h"
++#include "slang/numeric/SVInt.h"
++#include "slang/parsing/LexerFacts.h"
++#include "slang/parsing/Preprocessor.h"
++#include "slang/syntax/AllSyntax.h"
++#include "slang/text/SourceManager.h"
++#include "slang/util/BumpAllocator.h"
++
++namespace slang::parsing {
++
++using namespace syntax;
++
++namespace {
++
++constexpr double MetaHDLDelta = 0.0001;
++constexpr int64_t MetaHDLLoopLimit = 1000000;
++constexpr int MaxExpansionDepth = 16;
++
++//------------------------------------------------------------------------------
++// Numeric helpers, mirroring the legacy mhdlc vpp/Mfunc.cc semantics.
++//------------------------------------------------------------------------------
++
++double roundHalfUp(double value) {
++    return std::floor(value + 0.5);
++}
++
++int toInt(double value) {
++    return (int)roundHalfUp(value);
++}
++
++bool isIntegerValue(double value) {
++    return std::abs(roundHalfUp(value) - value) <= MetaHDLDelta;
++}
++
++/// Formats a value the way mhdlc's print_double() does: integral values print
++/// without a fractional part, everything else with six fractional digits.
++std::string formatMetaHDLNumber(double value) {
++    if (isIntegerValue(value)) {
++        char buf[32];
++        snprintf(buf, sizeof(buf), "%lld", (long long)roundHalfUp(value));
++        return buf;
++    }
++
++    bool negative = value < 0.0;
++    double magnitude = std::fabs(value);
++    double integral = std::floor(magnitude);
++
++    char buf[64];
++    size_t index = 0;
++    if (negative)
++        buf[index++] = '-';
++
++    char digits[32];
++    size_t digitCount = 0;
++    auto whole = (unsigned long long)integral;
++    if (whole == 0) {
++        digits[digitCount++] = '0';
++    }
++    else {
++        while (whole > 0) {
++            digits[digitCount++] = (char)('0' + (whole % 10));
++            whole /= 10;
++        }
++    }
++    while (digitCount > 0)
++        buf[index++] = digits[--digitCount];
++
++    buf[index++] = '.';
++
++    // Match double2ascii(): add DELTA/1000 before extracting six digits.
++    double rem = magnitude - integral + MetaHDLDelta / 1000.0;
++    for (int i = 0; i < 6; i++) {
++        int digit = (int)(rem * 10.0);
++        if (digit > 9)
++            digit = 9;
++        buf[index++] = (char)('0' + digit);
++        rem = rem * 10.0 - digit;
++    }
++    buf[index] = '\0';
++    return buf;
++}
++
++//------------------------------------------------------------------------------
++// Expression evaluation
++//------------------------------------------------------------------------------
++
++using ValueLookup = std::function<std::optional<std::string>(std::string_view)>;
++
++class ExprParser {
++public:
++    ExprParser(std::string_view text, const ValueLookup& lookup, int depth, std::string& err) :
++        text(text), lookup(lookup), depth(depth), err(err) {}
++
++    std::optional<double> parse() {
++        auto value = parseExpression(1);
++        if (!value)
++            return std::nullopt;
++        skipSpace();
++        if (pos != text.size())
++            return fail("unexpected text in expression");
++        return value;
++    }
++
++private:
++    std::optional<double> fail(std::string_view message) {
++        if (err.empty())
++            err = std::string(message);
++        return std::nullopt;
++    }
++
++    void skipSpace() {
++        while (pos < text.size()) {
++            char c = text[pos];
++            if (std::isspace((unsigned char)c) || c == '`')
++                pos++;
++            else
++                break;
++        }
++    }
++
++    bool consume(char c) {
++        skipSpace();
++        if (pos < text.size() && text[pos] == c) {
++            pos++;
++            return true;
++        }
++        return false;
++    }
++
++    bool startsWith(std::string_view s) {
++        skipSpace();
++        return text.substr(pos).starts_with(s);
++    }
++
++    std::optional<double> parseExpression(int minPrecedence) {
++        auto left = parseUnary();
++        if (!left)
++            return std::nullopt;
++
++        while (true) {
++            skipSpace();
++            if (pos >= text.size())
++                break;
++
++            std::string_view op;
++            int precedence = 0;
++            if (startsWith("**")) {
++                op = "**";
++                precedence = 8;
++            }
++            else if (startsWith("<<")) {
++                op = "<<";
++                precedence = 9;
++            }
++            else if (startsWith(">>")) {
++                op = ">>";
++                precedence = 9;
++            }
++            else if (startsWith("<=")) {
++                op = "<=";
++                precedence = 2;
++            }
++            else if (startsWith(">=")) {
++                op = ">=";
++                precedence = 2;
++            }
++            else if (startsWith("==")) {
++                op = "==";
++                precedence = 2;
++            }
++            else if (startsWith("!=")) {
++                op = "!=";
++                precedence = 2;
++            }
++            else if (startsWith("&&")) {
++                op = "&&";
++                precedence = 4;
++            }
++            else if (startsWith("||")) {
++                op = "||";
++                precedence = 3;
++            }
++            else {
++                switch (text[pos]) {
++                    case '+':
++                    case '-':
++                        op = text.substr(pos, 1);
++                        precedence = 6;
++                        break;
++                    case '*':
++                    case '/':
++                    case '%':
++                        op = text.substr(pos, 1);
++                        precedence = 7;
++                        break;
++                    case '|':
++                    case '&':
++                    case '^':
++                        op = text.substr(pos, 1);
++                        precedence = 10;
++                        break;
++                    case '<':
++                    case '>':
++                        op = text.substr(pos, 1);
++                        precedence = 1;
++                        break;
++                    default:
++                        break;
++                }
++            }
++
++            if (precedence == 0 || precedence < minPrecedence)
++                break;
++
++            pos += op.size();
++            auto right = parseExpression(precedence + 1);
++            if (!right)
++                return std::nullopt;
++
++            auto result = applyBinary(op, *left, *right);
++            if (!result)
++                return std::nullopt;
++            left = *result;
++        }
++
++        return left;
++    }
++
++    std::optional<double> parseUnary() {
++        skipSpace();
++        if (pos < text.size()) {
++            char c = text[pos];
++            if (c == '+' || c == '-' || c == '!' || c == '~') {
++                pos++;
++                auto value = parsePrimary();
++                if (!value)
++                    return std::nullopt;
++
++                switch (c) {
++                    case '+':
++                        return *value;
++                    case '-':
++                        return -*value;
++                    case '!':
++                        return toInt(*value) == 0 ? 1.0 : 0.0;
++                    case '~':
++                        return (double)(~toInt(*value));
++                }
++            }
++        }
++        return parsePrimary();
++    }
++
++    std::optional<double> parsePrimary() {
++        skipSpace();
++        if (pos >= text.size())
++            return fail("expected expression");
++
++        char c = text[pos];
++        if (c == '(') {
++            pos++;
++            auto value = parseExpression(1);
++            if (!value)
++                return std::nullopt;
++            if (!consume(')'))
++                return fail("expected ')'");
++            return value;
++        }
++
++        if (std::isdigit((unsigned char)c))
++            return parseNumber();
++
++        if (std::isalpha((unsigned char)c) || c == '_' || c == '$') {
++            std::string name = parseIdentifier();
++            if (peekChar() == '(' && isFunctionName(name)) {
++                consume('(');
++                return parseFunction(name);
++            }
++            return resolveValue(name);
++        }
++
++        return fail("unexpected character in expression");
++    }
++
++    char peekChar() {
++        skipSpace();
++        return pos < text.size() ? text[pos] : '\0';
++    }
++
++    std::string parseIdentifier() {
++        size_t start = pos;
++        pos++;
++        while (pos < text.size()) {
++            char c = text[pos];
++            if (std::isalnum((unsigned char)c) || c == '_' || c == '$')
++                pos++;
++            else
++                break;
++        }
++        return std::string(text.substr(start, pos - start));
++    }
++
++    std::optional<double> parseNumber() {
++        size_t start = pos;
++        while (pos < text.size() && (std::isdigit((unsigned char)text[pos]) || text[pos] == '_'))
++            pos++;
++
++        if (pos < text.size() && text[pos] == '.' && pos + 1 < text.size() &&
++            std::isdigit((unsigned char)text[pos + 1])) {
++            pos++;
++            while (pos < text.size() &&
++                   (std::isdigit((unsigned char)text[pos]) || text[pos] == '_')) {
++                pos++;
++            }
++        }
++
++        std::string digits(text.substr(start, pos - start));
++        digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
++
++        char* end = nullptr;
++        double value = std::strtod(digits.c_str(), &end);
++        if (!end || *end != '\0')
++            return fail("invalid numeric literal");
++        return value;
++    }
++
++    static bool isFunctionName(std::string_view name) {
++        return name == "LOG2" || name == "CEIL" || name == "FLOOR" || name == "ROUND" ||
++               name == "MAX" || name == "MIN" || name == "ODD" || name == "EVEN" || name == "ABS";
++    }
++
++    std::optional<double> parseFunction(const std::string& name) {
++        std::vector<double> args;
++        while (true) {
++            auto arg = parseExpression(1);
++            if (!arg)
++                return std::nullopt;
++            args.push_back(*arg);
++
++            if (consume(','))
++                continue;
++            break;
++        }
++        if (!consume(')'))
++            return fail("expected ')' after function arguments");
++
++        size_t expected = (name == "MAX" || name == "MIN") ? 2 : 1;
++        if (args.size() != expected)
++            return fail("wrong number of arguments for " + name);
++
++        double a = args[0];
++        if (name == "LOG2") {
++            if (a <= 0.0)
++                return fail("log2 of value <= 0");
++            return std::log(a) / std::log(2.0);
++        }
++        if (name == "CEIL")
++            return std::ceil(a);
++        if (name == "FLOOR")
++            return std::floor(a);
++        if (name == "ROUND")
++            return roundHalfUp(a);
++        if (name == "ABS")
++            return std::fabs(a);
++        if (name == "EVEN") {
++            if ((int)a == 0)
++                return 1.0;
++            int i1 = (int)(a / 2.0);
++            int i2 = (int)((a - 1.0) / 2.0);
++            return i1 == i2 ? 0.0 : 1.0;
++        }
++        if (name == "ODD") {
++            if ((int)a == 0)
++                return 0.0;
++            int i1 = (int)(a / 2.0);
++            int i2 = (int)((a - 1.0) / 2.0);
++            return i1 == i2 ? 1.0 : 0.0;
++        }
++        if (name == "MAX")
++            return a > args[1] ? a : args[1];
++        if (name == "MIN")
++            return a < args[1] ? a : args[1];
++        return fail("unknown function " + name);
++    }
++
++    std::optional<double> resolveValue(const std::string& name) {
++        auto replacement = lookup(name);
++        if (!replacement)
++            return fail("`" + name + "' is not defined");
++        if (depth >= MaxExpansionDepth)
++            return fail("macro expansion is too deep");
++        ExprParser nested(*replacement, lookup, depth + 1, err);
++        return nested.parse();
++    }
++
++    std::optional<double> applyBinary(std::string_view op, double left, double right) {
++        if (op == "+")
++            return left + right;
++        if (op == "-")
++            return left - right;
++        if (op == "*")
++            return left * right;
++        if (op == "/") {
++            if (right == 0.0)
++                return fail("division by zero");
++            return left / right;
++        }
++        if (op == "%") {
++            int divisor = toInt(right);
++            if (divisor == 0)
++                return fail("modulo by zero");
++            return (double)(toInt(left) % divisor);
++        }
++        if (op == "**")
++            return std::pow(left, right);
++        if (op == "&&")
++            return (toInt(left) && toInt(right)) ? 1.0 : 0.0;
++        if (op == "||")
++            return (toInt(left) || toInt(right)) ? 1.0 : 0.0;
++        if (op == "&")
++            return (double)(toInt(left) & toInt(right));
++        if (op == "|")
++            return (double)(toInt(left) | toInt(right));
++        if (op == "^")
++            return (double)(toInt(left) ^ toInt(right));
++        if (op == "<<")
++            return (double)(toInt(left) << toInt(right));
++        if (op == ">>")
++            return (double)(toInt(left) >> toInt(right));
++
++        auto compare = [&](auto pred) -> double {
++            if (isIntegerValue(left) && isIntegerValue(right))
++                return pred(toInt(left), toInt(right)) ? 1.0 : 0.0;
++            return pred(left, right) ? 1.0 : 0.0;
++        };
++
++        if (op == "<")
++            return compare([](auto a, auto b) { return a < b; });
++        if (op == ">")
++            return compare([](auto a, auto b) { return a > b; });
++        if (op == "<=")
++            return compare([](auto a, auto b) { return a <= b; });
++        if (op == ">=")
++            return compare([](auto a, auto b) { return a >= b; });
++        if (op == "==")
++            return compare([](auto a, auto b) { return a == b; });
++        if (op == "!=")
++            return compare([](auto a, auto b) { return a != b; });
++
++        return fail("unknown operator " + std::string(op));
++    }
++
++    std::string_view text;
++    const ValueLookup& lookup;
++    int depth;
++    std::string& err;
++    size_t pos = 0;
++};
++
++std::optional<double> evaluateExpression(std::string_view text, const ValueLookup& lookup,
++                                         std::string* err) {
++    std::string localErr;
++    ExprParser parser(text, lookup, 0, localErr);
++    auto result = parser.parse();
++    if (!result && err)
++        *err = localErr;
++    return result;
++}
++
++bool isPasteCandidate(Token token) {
++    switch (token.kind) {
++        case TokenKind::Identifier:
++        case TokenKind::SystemIdentifier:
++        case TokenKind::IntegerLiteral:
++        case TokenKind::RealLiteral:
++        case TokenKind::TimeLiteral:
++        case TokenKind::UnbasedUnsizedLiteral:
++            return true;
++        default:
++            return LexerFacts::isKeyword(token.kind);
++    }
++}
++
++bool isMetaHDLIfKeyword(Token token) {
++    return token.kind == TokenKind::Directive &&
++           token.directiveKind() == SyntaxKind::MacroUsage && token.valueText() == "`if";
++}
++
++/// Extracts the contents of a parenthesized directive header from a single line.
++bool extractParenthesized(std::span<const Token> line, SmallVector<Token>& inner,
++                          std::string& err) {
++    size_t index = 0;
++    if (index >= line.size() || line[index].kind != TokenKind::OpenParenthesis) {
++        err = "expected '('";
++        return false;
++    }
++
++    int depth = 0;
++    for (index++; index < line.size(); index++) {
++        Token token = line[index];
++        if (token.kind == TokenKind::OpenParenthesis) {
++            depth++;
++        }
++        else if (token.kind == TokenKind::CloseParenthesis) {
++            if (depth == 0)
++                return true;
++            depth--;
++        }
++        inner.push_back(token);
++    }
++
++    err = "missing ')'";
++    return false;
++}
++
++/// Splits the `for header at top-level semicolons into init / cond / step.
++bool splitForHeader(std::span<const Token> header, SmallVector<Token>& init,
++                    SmallVector<Token>& condition, SmallVector<Token>& step, std::string& err) {
++    int depth = 0;
++    SmallVector<Token>* current = &init;
++    for (Token token : header) {
++        switch (token.kind) {
++            case TokenKind::OpenParenthesis:
++                depth++;
++                break;
++            case TokenKind::CloseParenthesis:
++                depth--;
++                break;
++            case TokenKind::Semicolon:
++                if (depth == 0) {
++                    if (current == &init)
++                        current = &condition;
++                    else if (current == &condition)
++                        current = &step;
++                    else {
++                        err = "too many ';' in for header";
++                        return false;
++                    }
++                    continue;
++                }
++                break;
++            default:
++                break;
++        }
++        current->push_back(token);
++    }
++
++    if (current != &step) {
++        err = "expected 'init; cond; step' in for header";
++        return false;
++    }
++    return true;
++}
++
++struct FileExtent {
++    SourceLocation start;
++    SourceLocation end;
++    bool fromMacro = false;
++    bool valid = false;
++};
++
++} // namespace
++
++//------------------------------------------------------------------------------
++// Public expression API
++//------------------------------------------------------------------------------
++
++std::optional<int64_t> evalMetaHDLNumber(std::string_view expr, const MacroMap& macros,
++                                         std::string* err) {
++    ValueLookup lookup = [&macros](std::string_view name) -> std::optional<std::string> {
++        auto it = macros.find(name);
++        if (it == macros.end())
++            return std::nullopt;
++        return it->second;
++    };
++
++    auto value = evaluateExpression(expr, lookup, err);
++    if (!value)
++        return std::nullopt;
++    return (int64_t)*value;
++}
++
++std::optional<double> evalMetaHDLReal(std::string_view expr, const MacroMap& macros,
++                                      std::string* err) {
++    ValueLookup lookup = [&macros](std::string_view name) -> std::optional<std::string> {
++        auto it = macros.find(name);
++        if (it == macros.end())
++            return std::nullopt;
++        return it->second;
++    };
++
++    return evaluateExpression(expr, lookup, err);
++}
++
++//------------------------------------------------------------------------------
++// State
++//------------------------------------------------------------------------------
++
++class Preprocessor::MetaHDLState {
++public:
++    struct Variable {
++        double value = 0.0;
++        std::string text;
++        SourceLocation definitionLoc;
++    };
++
++    // Tokens read ahead from the raw stream that must be handed back.
++    SmallVector<Token> rawPushback;
++    size_t rawPushbackIndex = 0;
++
++    void pushBack(Token token) {
++        if (rawPushbackIndex >= rawPushback.size()) {
++            rawPushback.clear();
++            rawPushbackIndex = 0;
++        }
++        rawPushback.push_back(token);
++    }
++
++    std::optional<Token> popBack() {
++        if (rawPushbackIndex >= rawPushback.size())
++            return std::nullopt;
++        return rawPushback[rawPushbackIndex++];
++    }
++
++    // Expanded values produced by MetaHDL variables, waiting to be replayed.
++    SmallVector<Token> expanded;
++    size_t expandedIndex = 0;
++
++    void pushExpanded(Token token) {
++        if (expandedIndex >= expanded.size()) {
++            expanded.clear();
++            expandedIndex = 0;
++        }
++        expanded.push_back(token);
++    }
++
++    std::optional<Token> popExpanded() {
++        if (expandedIndex >= expanded.size())
++            return std::nullopt;
++        return expanded[expandedIndex++];
++    }
++
++    // MetaHDL numeric variables (`let and loop induction variables).
++    flat_hash_map<std::string, Variable> variables;
++
++    // Guard against recursive entry into nextMetaProcessed(); directive
++    // parsing pulls tokens through peek()/consume(), which must see the raw
++    // stream rather than the paste lookahead.
++    bool inProcessed = false;
++
++    // Replay frames for directive bodies. Frames are stacked: the innermost
++    // frame is drained first, then popped and the outer frame continues.
++    struct Frame {
++        enum class Kind { Block, For, While, Switch };
++        enum class StepKind { None, Increment, Decrement, AddAssign, SubAssign, Assign };
++
++        Kind kind = Kind::Block;
++        SmallVector<Token> body;
++        size_t index = 0;
++        Token directive;
++
++        // Lexer stack depth of the file that contained the directive. The frame
++        // is paused while a deeper source (an `include from the replayed body)
++        // is being lexed so that source's text stays in place.
++        size_t lexerDepth = 0;
++
++        // Loop state.
++        std::string endDirective;
++        std::string variableName;
++        SmallVector<Token> condition;
++        SmallVector<Token> stepExpression;
++        StepKind stepKind = StepKind::None;
++        uint64_t iterations = 0;
++    };
++
++    SmallVector<Frame> frames;
++
++    // One-token lookahead used to implement the `:: paste operator and legacy
++    // implicit concatenation of macro expansions.
++    bool hasLag = false;
++    Token lagToken;
++    SourceLocation lagStart;
++    SourceLocation lagEnd;
++    bool lagPasteable = false;
++
++    SmallVector<Token> outQueue;
++    size_t outIndex = 0;
++
++    SmallVector<Token> lookahead;
++    size_t lookaheadIndex = 0;
++
++    bool hasPendingOutput() const {
++        return hasLag || outIndex < outQueue.size() || lookaheadIndex < lookahead.size();
++    }
++
++    void clearLag() {
++        hasLag = false;
++        lagToken = Token();
++        lagStart = SourceLocation();
++        lagEnd = SourceLocation();
++        lagPasteable = false;
++    }
++};
++
++Preprocessor::MetaHDLState& Preprocessor::metaHDLState() {
++    if (!metaState)
++        metaState = std::make_shared<MetaHDLState>();
++    return *metaState;
++}
++
++//------------------------------------------------------------------------------
++// Dialect detection
++//------------------------------------------------------------------------------
++
++bool Preprocessor::isMetaHDLBuffer() const {
++    if (lexerStack.empty())
++        return false;
++
++    BufferID buffer = lexerStack.back()->getBufferId();
++    if (!buffer)
++        return false;
++
++    if (metaBufferCache == buffer)
++        return metaBufferCacheResult;
++
++    bool result = isMetaHDLBufferName(buffer);
++    metaBufferCache = buffer;
++    metaBufferCacheResult = result;
++    return result;
++}
++
++bool Preprocessor::isMetaHDLBufferName(BufferID buffer) const {
++    if (!buffer)
++        return false;
++
++    bool result = false;
++    auto& path = sourceManager.getFullPath(buffer);
++    if (!path.empty())
++        result = path.string().ends_with(".mhdl");
++
++    if (!result) {
++        // In-memory buffers only carry a synthesized path; allow the dialect
++        // to be selected by the display name supplied via pushSource().
++        std::string_view rawName = sourceManager.getRawFileName(buffer);
++        if (rawName.empty() || rawName.front() == '<') {
++            std::string_view name = sourceManager.getFileName(SourceLocation(buffer, 0));
++            result = name.ends_with(".mhdl");
++        }
++    }
++
++    return result;
++}
++
++bool Preprocessor::isMetaHDLAtLineStart(Token token) const {
++    if (!token.isOnSameLine())
++        return true;
++
++    if (!sourceManager.isFileLoc(token.location()))
++        return false;
++
++    std::string_view text = sourceManager.getSourceText(token.location().buffer());
++    size_t offset = token.location().offset();
++    if (offset > text.size())
++        return false;
++
++    while (offset > 0) {
++        char c = text[offset - 1];
++        if (c == '\n' || c == '\r')
++            break;
++        if (c != ' ' && c != '\t')
++            return false;
++        offset--;
++    }
++    return true;
++}
++
++//------------------------------------------------------------------------------
++// Token stream plumbing
++//------------------------------------------------------------------------------
++
++Token Preprocessor::nextProcessed() {
++    if (!isMetaHDLBuffer() && (!metaState || !metaState->hasPendingOutput()))
++        return nextProcessedCore();
++
++    auto& state = metaHDLState();
++    if (state.inProcessed)
++        return nextProcessedCore();
++
++    state.inProcessed = true;
++    Token result = nextMetaProcessed();
++    state.inProcessed = false;
++    return result;
++}
++
++bool Preprocessor::nextMetaHDLPushedToken(Token& token) {
++    auto& state = metaHDLState();
++
++    if (auto expandedToken = state.popExpanded()) {
++        token = *expandedToken;
++        return true;
++    }
++
++    if (auto pushed = state.popBack()) {
++        token = *pushed;
++        return true;
++    }
++
++    return false;
++}
++
++bool Preprocessor::nextMetaHDLToken(Token& token) {
++    auto& state = metaHDLState();
++
++    // A frame is paused while a deeper source (an `include pushed from the
++    // replayed body) is active, so that the included text stays in place.
++    if (!state.frames.empty() && state.frames.back().lexerDepth < lexerStack.size())
++        return false;
++
++    while (!state.frames.empty()) {
++        auto& frame = state.frames.back();
++        if (frame.index < frame.body.size()) {
++            token = frame.body[frame.index++];
++            return true;
++        }
++
++        if (frame.kind == MetaHDLState::Frame::Kind::Block ||
++            frame.kind == MetaHDLState::Frame::Kind::Switch) {
++            state.frames.pop_back();
++            continue;
++        }
++
++        if (!advanceMetaHDLLoop(state.frames.size() - 1)) {
++            state.frames.pop_back();
++            continue;
++        }
++    }
++
++    return false;
++}
++
++Token Preprocessor::nextMetaProcessed() {
++    auto& state = metaHDLState();
++
++    auto takeToken = [&]() -> Token {
++        if (state.lookaheadIndex < state.lookahead.size())
++            return state.lookahead[state.lookaheadIndex++];
++        state.lookahead.clear();
++        state.lookaheadIndex = 0;
++        return nextProcessedCore();
++    };
++
++    auto fileExtentOf = [&](Token token) -> FileExtent {
++        FileExtent extent;
++        if (sourceManager.isMacroLoc(token.location())) {
++            SourceRange range = sourceManager.getExpansionRange(token.location());
++            int depth = 0;
++            while (range.start().valid() && sourceManager.isMacroLoc(range.start()) &&
++                   depth++ < MaxExpansionDepth) {
++                range = sourceManager.getExpansionRange(range.start());
++            }
++            extent.start = range.start();
++            extent.end = range.end();
++            extent.fromMacro = true;
++            extent.valid = true;
++            return extent;
++        }
++
++        if (sourceManager.isFileLoc(token.location())) {
++            extent.start = token.location();
++            extent.end = token.location() + token.rawText().size();
++            extent.fromMacro = false;
++            extent.valid = true;
++        }
++        return extent;
++    };
++
++    while (true) {
++        if (state.outIndex < state.outQueue.size()) {
++            Token result = state.outQueue[state.outIndex++];
++            if (state.outIndex == state.outQueue.size()) {
++                state.outQueue.clear();
++                state.outIndex = 0;
++            }
++            return result;
++        }
++
++        Token token = takeToken();
++        if (!state.hasLag) {
++            if (isPasteCandidate(token)) {
++                state.lagToken = token;
++                auto extent = fileExtentOf(token);
++                state.lagStart = extent.start;
++                state.lagEnd = extent.end;
++                state.lagPasteable = extent.fromMacro;
++                state.hasLag = true;
++                continue;
++            }
++            return token;
++        }
++
++        if (token.kind == TokenKind::DoubleColon && state.lagPasteable) {
++            Token right = takeToken();
++            auto rightExtent = fileExtentOf(right);
++            if (isPasteCandidate(right) && rightExtent.valid) {
++                SmallVector<Token> results;
++                if (Lexer::concatenateTokens(alloc, sourceManager, lexerOptions, state.lagToken,
++                                             right, results)) {
++                    for (size_t i = 0; i + 1 < results.size(); i++)
++                        state.outQueue.push_back(results[i]);
++
++                    state.lagToken = results.back();
++                    state.lagEnd = rightExtent.end;
++                    state.lagPasteable = true;
++                    continue;
++                }
++            }
++
++            // Can't paste; emit the left token and let the `:: through.
++            Token result = state.lagToken;
++            state.clearLag();
++            state.lookahead.push_back(token);
++            state.lookahead.push_back(right);
++            return result;
++        }
++
++        auto extent = fileExtentOf(token);
++        if (extent.valid && state.lagEnd.valid() && state.lagEnd.buffer() == extent.start.buffer() &&
++            state.lagEnd == extent.start && (state.lagPasteable || extent.fromMacro) &&
++            isPasteCandidate(token)) {
++            SmallVector<Token> results;
++            if (Lexer::concatenateTokens(alloc, sourceManager, lexerOptions, state.lagToken, token,
++                                         results)) {
++                for (size_t i = 0; i + 1 < results.size(); i++)
++                    state.outQueue.push_back(results[i]);
++
++                state.lagToken = results.back();
++                state.lagEnd = extent.end;
++                state.lagPasteable = true;
++                continue;
++            }
++        }
++
++        Token result = state.lagToken;
++        state.clearLag();
++        state.lookahead.push_back(token);
++        return result;
++    }
++}
++
++//------------------------------------------------------------------------------
++// Helpers for directive implementations
++//------------------------------------------------------------------------------
++
++bool Preprocessor::isMetaHDLIfDirective(Token token) const {
++    return token.kind == TokenKind::Directive &&
++           token.directiveKind() == SyntaxKind::MacroUsage && token.valueText() == "`if" &&
++           isMetaHDLAtLineStart(token);
++}
++
++bool Preprocessor::isMetaHDLDirectiveName(std::string_view name) const {
++    return name == "let" || name == "if" || name == "for" || name == "endfor" ||
++           name == "while" || name == "endwhile" || name == "switch" || name == "case" ||
++           name == "default" || name == "breaksw" || name == "endswitch";
++}
++
++std::optional<std::string> Preprocessor::lookupMetaHDLValue(std::string_view name) {
++    // Legacy mhdlc looks up `define macros before MetaHDL variables.
++    auto it = macros.find(name);
++    if (it != macros.end() && it->second.syntax) {
++        const DefineDirectiveSyntax* directive = it->second.syntax;
++        const auto& body = directive->body;
++        if (body.size() == 1) {
++            Token bodyToken = body[0];
++            if (bodyToken.kind == TokenKind::IntegerLiteral)
++                return formatMetaHDLNumber(bodyToken.intValue().toDouble());
++            if (bodyToken.kind == TokenKind::RealLiteral)
++                return formatMetaHDLNumber(bodyToken.realValue());
++        }
++
++        std::string text;
++        for (Token bodyToken : body) {
++            if (!text.empty())
++                text.push_back(' ');
++            text.append(bodyToken.rawText());
++        }
++        return text;
++    }
++
++    auto& state = metaHDLState();
++    auto variable = state.variables.find(std::string(name));
++    if (variable != state.variables.end())
++        return variable->second.text;
++
++    return std::nullopt;
++}
++
++std::optional<double> Preprocessor::evalMetaHDLTokens(std::span<const Token> tokens,
++                                                      std::string* err) {
++    std::string text;
++    for (const Token& token : tokens) {
++        if (!text.empty())
++            text.push_back(' ');
++        text.append(token.rawText());
++    }
++
++    ValueLookup lookup = [this](std::string_view name) { return lookupMetaHDLValue(name); };
++    return evaluateExpression(text, lookup, err);
++}
++
++Token Preprocessor::createMetaHDLNumberToken(std::string_view rawText, double value,
++                                             SourceLocation location, const TriviaView& trivia) {
++    char* mem = (char*)alloc.allocate(rawText.size(), 1);
++    memcpy(mem, rawText.data(), rawText.size());
++    std::string_view text(mem, rawText.size());
++
++    if (rawText.find('.') != std::string_view::npos) {
++        return Token(alloc, TokenKind::RealLiteral, trivia, text, location, value, false,
++                     std::nullopt);
++    }
++
++    auto intValue = (uint64_t)(int64_t)value;
++    return Token(alloc, TokenKind::IntegerLiteral, trivia, text, location,
++                 SVInt(64, intValue, true));
++}
++
++bool Preprocessor::readMetaHDLLine(SmallVector<Token>& tokens) {
++    auto& state = metaHDLState();
++    Token next = nextRaw();
++    while (next.kind != TokenKind::EndOfFile) {
++        if (!next.isOnSameLine()) {
++            state.pushBack(next);
++            break;
++        }
++        tokens.push_back(next);
++        next = nextRaw();
++    }
++
++    if (next.kind == TokenKind::EndOfFile)
++        state.pushBack(next);
++
++    return !tokens.empty();
++}
++
++void Preprocessor::addMetaHDLTrivia(SmallVectorBase<Trivia>& trivia,
++                                    std::span<const Token> tokens) {
++    if (!tokens.empty())
++        trivia.push_back(Trivia(TriviaKind::SkippedTokens, tokens));
++}
++
++//------------------------------------------------------------------------------
++// Directive handling
++//------------------------------------------------------------------------------
++
++bool Preprocessor::handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& trivia) {
++    if (token.kind != TokenKind::Directive || token.directiveKind() != SyntaxKind::MacroUsage)
++        return false;
++
++    auto& state = metaHDLState();
++
++    std::string_view text = token.valueText();
++    if (text.empty() || text[0] != '`')
++        return false;
++
++    std::string_view name = text.substr(1);
++
++    if (!isMetaHDLDirectiveName(name) || !isMetaHDLAtLineStart(token))
++        return expandMetaHDLValue(token, trivia);
++
++    if (name == "let")
++        return handleMetaHDLLet(token, trivia);
++
++    if (name == "if")
++        return handleMetaHDLIf(token, trivia);
++
++    if (name == "for")
++        return handleMetaHDLFor(token, trivia);
++
++    if (name == "while")
++        return handleMetaHDLWhile(token, trivia);
++
++    if (name == "switch")
++        return handleMetaHDLSwitch(token, trivia);
++
++    if (name == "case" || name == "default" || name == "breaksw") {
++        SmallVector<Token> line;
++        line.push_back(token);
++        readMetaHDLLine(line);
++        addMetaHDLTrivia(trivia, line.copy(alloc));
++
++        // handleMetaHDLSwitch keeps label / `breaksw tokens that are nested in
++        // an open conditional inside the replayed case code, because slicing
++        // them out would truncate the conditional. Such a token is ordinary
++        // text by the time it is replayed; consume it without a diagnostic.
++        // The switch selection has already been decided, so a conditional
++        // `breaksw does not stop fallthrough into later cases (see the W1
++        // fix round 1 report for the vpp deviation).
++        bool inSwitch = false;
++        for (auto it = state.frames.rbegin(); it != state.frames.rend(); ++it) {
++            if (it->kind == MetaHDLState::Frame::Kind::Switch) {
++                inSwitch = true;
++                break;
++            }
++        }
++
++        if (!inSwitch)
++            addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
++        return true;
++    }
++
++    if (name == "endfor" || name == "endwhile") {
++        SmallVector<Token> endTokens;
++        endTokens.push_back(token);
++        addMetaHDLTrivia(trivia, endTokens.copy(alloc));
++
++        if (!state.frames.empty()) {
++            auto& frame = state.frames.back();
++            bool matches = (frame.kind == MetaHDLState::Frame::Kind::For && name == "endfor") ||
++                           (frame.kind == MetaHDLState::Frame::Kind::While &&
++                            name == "endwhile");
++            if (matches && frame.index >= frame.body.size()) {
++                if (!advanceMetaHDLLoop(state.frames.size() - 1))
++                    state.frames.pop_back();
++                return true;
++            }
++        }
++
++        addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
++        return true;
++    }
++
++    if (name == "endswitch") {
++        SmallVector<Token> line;
++        line.push_back(token);
++        readMetaHDLLine(line);
++        addMetaHDLTrivia(trivia, line.copy(alloc));
++        addDiag(diag::MetaHDLUnbalancedDirective, token.range()) << name;
++        return true;
++    }
++
++    // Directives implemented by later tasks still need to be consumed so that
++    // .mhdl buffers don't report them as unknown directives.
++    SmallVector<Token> line;
++    line.push_back(token);
++    readMetaHDLLine(line);
++    addMetaHDLTrivia(trivia, line.copy(alloc));
++    return true;
++}
++
++Preprocessor::MetaHDLCondTerm
++Preprocessor::collectMetaHDLCondBranch(SmallVector<Token>& tokens, Token& terminator,
++                                       bool allowElse) {
++    auto& state = metaHDLState();
++    int depth = 0;
++
++    while (true) {
++        Token next = nextRaw();
++        if (next.kind == TokenKind::EndOfFile) {
++            state.pushBack(next);
++            terminator = next;
++            return MetaHDLCondTerm::Missing;
++        }
++
++        bool isElse = false;
++        bool isElsIf = false;
++        if (next.kind == TokenKind::Directive) {
++            switch (next.directiveKind()) {
++                case SyntaxKind::IfDefDirective:
++                case SyntaxKind::IfNDefDirective:
++                    depth++;
++                    break;
++                case SyntaxKind::EndIfDirective:
++                    if (depth > 0)
++                        depth--;
++                    else {
++                        terminator = next;
++                        return MetaHDLCondTerm::EndIf;
++                    }
++                    break;
++                case SyntaxKind::ElseDirective:
++                    isElse = depth == 0;
++                    break;
++                case SyntaxKind::ElsIfDirective:
++                    isElsIf = depth == 0;
++                    break;
++                case SyntaxKind::MacroUsage:
++                    if (isMetaHDLIfKeyword(next) && isMetaHDLAtLineStart(next))
++                        depth++;
++                    break;
++                default:
++                    break;
++            }
++        }
++
++        if (isElse || isElsIf) {
++            terminator = next;
++            if (!allowElse) {
++                addDiag(diag::MetaHDLUnbalancedDirective, next.range())
++                    << (isElse ? std::string_view("else") : std::string_view("elsif"));
++                continue;
++            }
++            return isElse ? MetaHDLCondTerm::Else : MetaHDLCondTerm::ElsIf;
++        }
++
++        tokens.push_back(next);
++    }
++}
++
++bool Preprocessor::handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia) {
++    SmallVector<Token> expression;
++    readMetaHDLLine(expression);
++
++    SmallVector<Token> header;
++    header.push_back(token);
++    header.append_range(expression);
++    addMetaHDLTrivia(trivia, header.copy(alloc));
++
++    bool taken = false;
++    if (expression.empty()) {
++        addDiag(diag::MetaHDLExpectedExpression, token.range()) << std::string_view("if");
++    }
++    else {
++        std::string err;
++        auto value = evalMetaHDLTokens(expression, &err);
++        if (!value)
++            addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++        else
++            taken = (int)*value != 0;
++    }
++
++    auto pushBlock = [this, &token](SmallVector<Token>&& body) {
++        pushMetaHDLBlockFrame(std::move(body), token);
++    };
++
++    auto addTerminatorTrivia = [this, &trivia](Token terminator) {
++        if (!terminator)
++            return;
++        SmallVector<Token> tokens;
++        tokens.push_back(terminator);
++        addMetaHDLTrivia(trivia, tokens.copy(alloc));
++    };
++
++    SmallVector<Token> branch;
++    Token terminator;
++    auto term = collectMetaHDLCondBranch(branch, terminator, true);
++    if (term == MetaHDLCondTerm::Missing) {
++        addDiag(diag::MetaHDLMissingEndDirective, token.range()) << std::string_view("endif");
++        return true;
++    }
++
++    if (term == MetaHDLCondTerm::ElsIf) {
++        addDiag(diag::MetaHDLUnbalancedDirective, terminator.range())
++            << std::string_view("elsif");
++
++        SmallVector<Token> ignored;
++        Token ignoredTerminator;
++        auto ignoredResult = collectMetaHDLCondBranch(ignored, ignoredTerminator, false);
++        if (ignoredResult == MetaHDLCondTerm::Missing) {
++            addDiag(diag::MetaHDLMissingEndDirective, token.range()) << std::string_view("endif");
++        }
++        else {
++            addTerminatorTrivia(ignoredTerminator);
++        }
++        return true;
++    }
++
++    addTerminatorTrivia(terminator);
++
++    // Collect any else branch before pushing a frame: frames are consumed by
++    // nextRaw(), so pushing early would steal tokens from the raw stream.
++    SmallVector<Token> selected;
++    if (taken)
++        selected = std::move(branch);
++
++    if (term == MetaHDLCondTerm::Else) {
++        SmallVector<Token> elseBranch;
++        Token elseTerminator;
++        auto elseResult = collectMetaHDLCondBranch(elseBranch, elseTerminator, false);
++        if (elseResult == MetaHDLCondTerm::Missing) {
++            addDiag(diag::MetaHDLMissingEndDirective, token.range()) << std::string_view("endif");
++            return true;
++        }
++
++        addTerminatorTrivia(elseTerminator);
++        if (!taken)
++            selected = std::move(elseBranch);
++    }
++
++    if (!selected.empty())
++        pushBlock(std::move(selected));
++
++    return true;
++}
++
++void Preprocessor::pushMetaHDLBlockFrame(SmallVector<Token>&& body, Token directive) {
++    if (body.empty())
++        return;
++
++    auto& state = metaHDLState();
++    MetaHDLState::Frame frame;
++    frame.kind = MetaHDLState::Frame::Kind::Block;
++    frame.body = std::move(body);
++    frame.directive = directive;
++    frame.lexerDepth = lexerStack.size();
++    state.frames.push_back(std::move(frame));
++}
++
++void Preprocessor::setMetaHDLVariable(std::string_view name, double value,
++                                      SourceLocation definitionLoc) {
++    auto& state = metaHDLState();
++
++    MetaHDLState::Variable variable;
++    variable.text = formatMetaHDLNumber(value);
++    variable.value = std::strtod(variable.text.c_str(), nullptr);
++    variable.definitionLoc = definitionLoc;
++    state.variables[std::string(name)] = std::move(variable);
++}
++
++bool Preprocessor::collectMetaHDLLoopBody(SmallVector<Token>& tokens, std::string_view keyword,
++                                          std::string_view endKeyword, Token directive) {
++    auto& state = metaHDLState();
++    std::string openDirective = "`" + std::string(keyword);
++    std::string closeDirective = "`" + std::string(endKeyword);
++
++    int depth = 0;
++    while (true) {
++        Token next = nextRaw();
++        if (next.kind == TokenKind::EndOfFile) {
++            state.pushBack(next);
++            addDiag(diag::MetaHDLMissingEndDirective, directive.range()) << endKeyword;
++            return false;
++        }
++
++        if (next.kind == TokenKind::Directive && next.directiveKind() == SyntaxKind::MacroUsage &&
++            isMetaHDLAtLineStart(next)) {
++            std::string_view text = next.valueText();
++            if (text == openDirective) {
++                depth++;
++            }
++            else if (text == closeDirective) {
++                if (depth == 0) {
++                    // Keep the terminator in the body so that directive line
++                    // reads stop at the iteration boundary instead of pulling
++                    // tokens from the next iteration.
++                    tokens.push_back(next);
++                    return true;
++                }
++                depth--;
++            }
++        }
++
++        tokens.push_back(next);
++    }
++}
++
++bool Preprocessor::advanceMetaHDLLoop(size_t frameIndex) {
++    auto& state = metaHDLState();
++    auto& frame = state.frames[frameIndex];
++
++    std::string err;
++    if (frame.kind == MetaHDLState::Frame::Kind::For) {
++        auto variable = state.variables.find(frame.variableName);
++        double value = variable == state.variables.end() ? 0.0 : variable->second.value;
++        SourceLocation definitionLoc = variable == state.variables.end()
++                                           ? frame.directive.location()
++                                           : variable->second.definitionLoc;
++
++        using StepKind = MetaHDLState::Frame::StepKind;
++        switch (frame.stepKind) {
++            case StepKind::Increment:
++                value += 1.0;
++                break;
++            case StepKind::Decrement:
++                value -= 1.0;
++                break;
++            case StepKind::AddAssign:
++            case StepKind::SubAssign:
++            case StepKind::Assign: {
++                auto stepValue = evalMetaHDLTokens(frame.stepExpression, &err);
++                if (!stepValue) {
++                    addDiag(diag::MetaHDLInvalidExpression, frame.directive.range()) << err;
++                    return false;
++                }
++                if (frame.stepKind == StepKind::AddAssign)
++                    value += *stepValue;
++                else if (frame.stepKind == StepKind::SubAssign)
++                    value -= *stepValue;
++                else
++                    value = *stepValue;
++                break;
++            }
++            case StepKind::None:
++                break;
++        }
++
++        setMetaHDLVariable(frame.variableName, value, definitionLoc);
++    }
++
++    auto condition = evalMetaHDLTokens(frame.condition, &err);
++    if (!condition) {
++        addDiag(diag::MetaHDLInvalidExpression, frame.directive.range()) << err;
++        return false;
++    }
++    if ((int)*condition == 0)
++        return false;
++
++    if (++frame.iterations > (uint64_t)MetaHDLLoopLimit) {
++        addDiag(diag::MetaHDLLoopLimit, frame.directive.range()) << (int64_t)MetaHDLLoopLimit;
++        return false;
++    }
++
++    frame.index = 0;
++    return true;
++}
++
++bool Preprocessor::handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia) {
++    auto& state = metaHDLState();
++
++    SmallVector<Token> line;
++    readMetaHDLLine(line);
++
++    SmallVector<Token> headerTrivia;
++    headerTrivia.push_back(token);
++    headerTrivia.append_range(line);
++    addMetaHDLTrivia(trivia, headerTrivia.copy(alloc));
++
++    std::string err;
++    SmallVector<Token> inner;
++    bool headerOk = extractParenthesized(line, inner, err);
++    if (!headerOk)
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++
++    SmallVector<Token> init;
++    SmallVector<Token> condition;
++    SmallVector<Token> step;
++    if (headerOk && !splitForHeader(inner, init, condition, step, err)) {
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++        headerOk = false;
++    }
++
++    std::string variableName;
++    SmallVector<Token> initExpression;
++    bool initOk = false;
++    if (headerOk && init.size() >= 2 && init[0].kind == TokenKind::Identifier &&
++        init[1].kind == TokenKind::Equals) {
++        variableName = std::string(init[0].rawText());
++        initExpression.append_range(std::span<const Token>(init).subspan(2));
++        initOk = true;
++    }
++    else if (headerOk) {
++        addDiag(diag::MetaHDLInvalidExpression, token.range())
++            << std::string_view("expected 'identifier = expression' as the for initializer");
++        headerOk = false;
++    }
++
++    // Parse the step before consuming the loop body so all validation happens
++    // while the raw stream is still positioned where we expect.
++    using StepKind = MetaHDLState::Frame::StepKind;
++    StepKind stepKind = StepKind::None;
++    SmallVector<Token> stepExpression;
++    if (headerOk) {
++        if (step.size() >= 2 && step[0].kind == TokenKind::Identifier) {
++            switch (step[1].kind) {
++                case TokenKind::DoublePlus:
++                    stepKind = StepKind::Increment;
++                    break;
++                case TokenKind::DoubleMinus:
++                    stepKind = StepKind::Decrement;
++                    break;
++                case TokenKind::PlusEqual:
++                    stepKind = StepKind::AddAssign;
++                    break;
++                case TokenKind::MinusEqual:
++                    stepKind = StepKind::SubAssign;
++                    break;
++                case TokenKind::Equals:
++                    stepKind = StepKind::Assign;
++                    break;
++                default:
++                    break;
++            }
++        }
++
++        if (stepKind == StepKind::None) {
++            addDiag(diag::MetaHDLInvalidExpression, token.range())
++                << std::string_view("unsupported for loop step");
++            headerOk = false;
++        }
++        else if (stepKind == StepKind::AddAssign || stepKind == StepKind::SubAssign ||
++                 stepKind == StepKind::Assign) {
++            stepExpression.append_range(std::span<const Token>(step).subspan(2));
++        }
++    }
++
++    SmallVector<Token> body;
++    bool bodyOk = collectMetaHDLLoopBody(body, "for", "endfor", token);
++    if (!bodyOk)
++        return true;
++
++    if (!headerOk || !initOk)
++        return true;
++
++    auto initValue = evalMetaHDLTokens(initExpression, &err);
++    if (!initValue) {
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++        return true;
++    }
++
++    setMetaHDLVariable(variableName, *initValue, init[0].location());
++
++    auto conditionValue = evalMetaHDLTokens(condition, &err);
++    if (!conditionValue) {
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++        return true;
++    }
++    if ((int)*conditionValue == 0)
++        return true;
++
++    MetaHDLState::Frame frame;
++    frame.kind = MetaHDLState::Frame::Kind::For;
++    frame.body = std::move(body);
++    frame.directive = token;
++    frame.endDirective = "`endfor";
++    frame.variableName = std::move(variableName);
++    frame.condition = std::move(condition);
++    frame.stepExpression = std::move(stepExpression);
++    frame.stepKind = stepKind;
++    frame.iterations = 1;
++    frame.lexerDepth = lexerStack.size();
++    state.frames.push_back(std::move(frame));
++    return true;
++}
++
++bool Preprocessor::handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& trivia) {
++    auto& state = metaHDLState();
++
++    SmallVector<Token> line;
++    readMetaHDLLine(line);
++
++    SmallVector<Token> headerTrivia;
++    headerTrivia.push_back(token);
++    headerTrivia.append_range(line);
++    addMetaHDLTrivia(trivia, headerTrivia.copy(alloc));
++
++    std::string err;
++    SmallVector<Token> condition;
++    bool headerOk = extractParenthesized(line, condition, err);
++    if (!headerOk)
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++
++    SmallVector<Token> body;
++    bool bodyOk = collectMetaHDLLoopBody(body, "while", "endwhile", token);
++    if (!bodyOk)
++        return true;
++
++    if (!headerOk)
++        return true;
++
++    auto conditionValue = evalMetaHDLTokens(condition, &err);
++    if (!conditionValue) {
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++        return true;
++    }
++    if ((int)*conditionValue == 0)
++        return true;
++
++    MetaHDLState::Frame frame;
++    frame.kind = MetaHDLState::Frame::Kind::While;
++    frame.body = std::move(body);
++    frame.directive = token;
++    frame.endDirective = "`endwhile";
++    frame.condition = std::move(condition);
++    frame.iterations = 1;
++    frame.lexerDepth = lexerStack.size();
++    state.frames.push_back(std::move(frame));
++    return true;
++}
++
++bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& trivia) {
++    SmallVector<Token> line;
++    readMetaHDLLine(line);
++
++    SmallVector<Token> headerTrivia;
++    headerTrivia.push_back(token);
++    headerTrivia.append_range(line);
++    addMetaHDLTrivia(trivia, headerTrivia.copy(alloc));
++
++    std::string err;
++    SmallVector<Token> expression;
++    bool headerOk = extractParenthesized(line, expression, err);
++    if (!headerOk)
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++
++    SmallVector<Token> body;
++    bool bodyOk = collectMetaHDLLoopBody(body, "switch", "endswitch", token);
++    if (!bodyOk)
++        return true;
++
++    // The collector keeps the matching `endswitch token at the end.
++    if (!body.empty() && body.back().kind == TokenKind::Directive &&
++        body.back().valueText() == "`endswitch") {
++        body.pop_back();
++    }
++
++    if (!headerOk)
++        return true;
++
++    auto value = evalMetaHDLTokens(expression, &err);
++    if (!value) {
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++        return true;
++    }
++    int switchValue = (int)*value;
++
++    struct SwitchItem {
++        enum class Kind { Case, Default, Break, Code };
++
++        Kind kind = Kind::Code;
++        SmallVector<Token> tokens;
++    };
++
++    SmallVector<SwitchItem> items;
++    SmallVector<Token> code;
++    auto flushCode = [&items, &code]() {
++        if (code.empty())
++            return;
++        SwitchItem item;
++        item.kind = SwitchItem::Kind::Code;
++        item.tokens = std::move(code);
++        items.push_back(std::move(item));
++        code.clear();
++    };
++
++    int depth = 0;
++    // Nesting of open conditional constructs (MetaHDL `if and slang
++    // `ifdef/`ifndef) inside the switch body. A `case/`default/`breaksw inside
++    // an open conditional is not a switch structure token; slicing it out would
++    // truncate the conditional and the replayed `if would then read past
++    // `endswitch looking for its `endif.
++    int condDepth = 0;
++    for (size_t i = 0; i < body.size(); i++) {
++        Token current = body[i];
++        if (current.kind == TokenKind::Directive) {
++            switch (current.directiveKind()) {
++                case SyntaxKind::IfDefDirective:
++                case SyntaxKind::IfNDefDirective:
++                    condDepth++;
++                    break;
++                case SyntaxKind::EndIfDirective:
++                    if (condDepth > 0)
++                        condDepth--;
++                    break;
++                default:
++                    break;
++            }
++        }
++        if (current.kind == TokenKind::Directive &&
++            current.directiveKind() == SyntaxKind::MacroUsage && isMetaHDLAtLineStart(current)) {
++            std::string_view text = current.valueText();
++            if (text == "`if") {
++                condDepth++;
++                code.push_back(current);
++                continue;
++            }
++            if (text == "`switch") {
++                depth++;
++                code.push_back(current);
++                continue;
++            }
++            if (text == "`endswitch") {
++                if (depth > 0)
++                    depth--;
++                code.push_back(current);
++                continue;
++            }
++            if (depth == 0 && condDepth == 0) {
++                if (text == "`case") {
++                    flushCode();
++                    SwitchItem item;
++                    item.kind = SwitchItem::Kind::Case;
++                    // Collect the tokens on the same line as the label.
++                    size_t j = i + 1;
++                    while (j < body.size() && body[j].isOnSameLine()) {
++                        item.tokens.push_back(body[j]);
++                        j++;
++                    }
++                    i = j - 1;
++                    if (!item.tokens.empty() && item.tokens.back().kind == TokenKind::Colon)
++                        item.tokens.pop_back();
++                    items.push_back(std::move(item));
++                    continue;
++                }
++                if (text == "`default") {
++                    flushCode();
++                    SwitchItem item;
++                    item.kind = SwitchItem::Kind::Default;
++                    items.push_back(std::move(item));
++                    // Skip the rest of the label line.
++                    while (i + 1 < body.size() && body[i + 1].isOnSameLine())
++                        i++;
++                    continue;
++                }
++                if (text == "`breaksw") {
++                    flushCode();
++                    SwitchItem item;
++                    item.kind = SwitchItem::Kind::Break;
++                    items.push_back(std::move(item));
++                    while (i + 1 < body.size() && body[i + 1].isOnSameLine())
++                        i++;
++                    continue;
++                }
++            }
++        }
++        code.push_back(current);
++    }
++    flushCode();
++
++    bool active = false;
++    bool done = false;
++    bool ignoreMore = false;
++    SmallVector<Token> selected;
++
++    for (auto& item : items) {
++        switch (item.kind) {
++            case SwitchItem::Kind::Case: {
++                if (!done && !ignoreMore) {
++                    std::string caseErr;
++                    auto caseValue = evalMetaHDLTokens(item.tokens, &caseErr);
++                    if (!caseValue) {
++                        addDiag(diag::MetaHDLInvalidExpression, token.range()) << caseErr;
++                        active = false;
++                    }
++                    else {
++                        active = (int)*caseValue == switchValue;
++                    }
++                    if (active)
++                        done = true;
++                }
++                break;
++            }
++            case SwitchItem::Kind::Default:
++                if (!done)
++                    active = true;
++                break;
++            case SwitchItem::Kind::Break:
++                if (active) {
++                    active = false;
++                    ignoreMore = true;
++                }
++                break;
++            case SwitchItem::Kind::Code:
++                if (active)
++                    selected.append_range(item.tokens);
++                break;
++        }
++    }
++
++    if (!selected.empty()) {
++        // Tag the frame as a switch so that structural tokens kept inside a
++        // nested conditional (handled below) can tell they belong to a switch.
++        auto& state = metaHDLState();
++        MetaHDLState::Frame frame;
++        frame.kind = MetaHDLState::Frame::Kind::Switch;
++        frame.body = std::move(selected);
++        frame.directive = token;
++        frame.lexerDepth = lexerStack.size();
++        state.frames.push_back(std::move(frame));
++    }
++    return true;
++}
++
++bool Preprocessor::expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia) {
++    auto& state = metaHDLState();
++
++    std::string_view text = token.valueText();
++    if (text.empty() || text[0] != '`')
++        return false;
++
++    std::string_view name = text.substr(1);
++
++    // Regular `define macros always win over MetaHDL variables.
++    if (findMacro(token).valid())
++        return false;
++
++    auto variable = state.variables.find(std::string(name));
++    if (variable == state.variables.end())
++        return false;
++
++    SourceLocation expansionLoc =
++        sourceManager.createExpansionLoc(variable->second.definitionLoc, token.range(), name);
++
++    std::string_view valueText = variable->second.text;
++    if (!valueText.empty() && valueText.front() == '-') {
++        // Emit a separate minus token, matching what the lexer would produce
++        // for the negative number text.
++        char* mem = (char*)alloc.allocate(1, 1);
++        mem[0] = '-';
++        state.pushExpanded(Token(alloc, TokenKind::Minus, token.trivia(), std::string_view(mem, 1),
++                                 expansionLoc));
++        state.pushExpanded(createMetaHDLNumberToken(valueText.substr(1),
++                                                    std::fabs(variable->second.value),
++                                                    expansionLoc, TriviaView()));
++    }
++    else {
++        state.pushExpanded(createMetaHDLNumberToken(valueText, variable->second.value,
++                                                    expansionLoc, token.trivia()));
++    }
++
++    (void)trivia;
++    return true;
++}
++
++bool Preprocessor::handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia) {
++    auto& state = metaHDLState();
++
++    SmallVector<Token> line;
++    readMetaHDLLine(line);
++
++    SmallVector<Token> allTokens;
++    allTokens.push_back(token);
++    allTokens.append_range(line);
++    addMetaHDLTrivia(trivia, allTokens.copy(alloc));
++
++    if (line.size() < 3 || line[0].kind != TokenKind::Identifier ||
++        line[1].kind != TokenKind::Equals) {
++        addDiag(diag::MetaHDLExpectedExpression, token.range()) << std::string_view("let");
++        return true;
++    }
++
++    size_t exprEnd = line.size();
++    if (line.back().kind == TokenKind::Semicolon)
++        exprEnd--;
++
++    std::string err;
++    auto value = evalMetaHDLTokens(std::span<const Token>(line)
++                                       .subspan(2, exprEnd - 2),
++                                   &err);
++    if (!value) {
++        addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
++        return true;
++    }
++
++    std::string text = formatMetaHDLNumber(*value);
++
++    MetaHDLState::Variable variable;
++    variable.text = text;
++    variable.value = std::strtod(text.c_str(), nullptr);
++    variable.definitionLoc = line[2].location();
++
++    state.variables[std::string(line[0].rawText())] = std::move(variable);
++    return true;
++}
++
++} // namespace slang::parsing
+diff --git a/source/parsing/ParserBase.cpp b/source/parsing/ParserBase.cpp
+index 15b4411f8..e844e75a0 100644
+--- a/source/parsing/ParserBase.cpp
++++ b/source/parsing/ParserBase.cpp
+@@ -271,6 +271,7 @@ void ParserBase::Window::moveToNext() {
+     lastConsumed = currentToken;
+     currentToken = Token();
+     currentOffset++;
++    consumedTokenCount++;
+ }
+ 
+ void ParserBase::Window::insertHead(std::span<const Token> tokens) {
+diff --git a/source/parsing/Parser_members.cpp b/source/parsing/Parser_members.cpp
+index 630431ebb..40ac4920f 100644
+--- a/source/parsing/Parser_members.cpp
++++ b/source/parsing/Parser_members.cpp
+@@ -30,6 +30,29 @@ CompilationUnitSyntax& Parser::parseCompilationUnit() {
+     return factory.compilationUnit(nullptr, meta.eofToken);
+ }
+ 
++CompilationUnitSyntax& Parser::parseMetaHDLCompilationUnit() {
++    SLANG_TRY {
++        // Everything in the file is an implicit module body: there is no
++        // module / endmodule header. The module name is supplied later by
++        // the compiler from the file basename.
++        auto members = parseMemberList<MemberSyntax>(
++            TokenKind::EndOfFile, meta.eofToken, SyntaxKind::MetaHDLModule,
++            [this](SyntaxKind parentKind, bool& anyLocalModules) {
++                return parseMember(parentKind, anyLocalModules);
++            });
++
++        auto& module = factory.metaHDLModule(SyntaxList<AttributeInstanceSyntax>(), members);
++        SmallVector<MemberSyntax*, 2> unitMembers;
++        unitMembers.push_back(&module);
++        return factory.compilationUnit(SyntaxList<MemberSyntax>(alloc, unitMembers),
++                                       meta.eofToken);
++    }
++    SLANG_CATCH(const RecursionException&) {
++    }
++
++    return factory.compilationUnit(nullptr, meta.eofToken);
++}
++
+ LibraryMapSyntax& Parser::parseLibraryMap() {
+     SLANG_TRY {
+         auto members = parseMemberList<MemberSyntax>(
+@@ -167,6 +190,10 @@ MemberSyntax* Parser::parseMember(SyntaxKind parentKind, bool& anyLocalModules)
+ 
+ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind,
+                                       bool& anyLocalModules) {
++    // In the MetaHDL dialect module instantiations allow optional instance names
++    // and connection lists, and extended connection rules.
++    if (parseOptions.metaHDLMode && isMetaHDLInstantiation())
++        return &parseMetaHDLInstance(attributes);
+     if (isHierarchyInstantiation(/* requireName */ false))
+         return &parseHierarchyInstantiation(attributes);
+     if (isPortDeclaration(/* inStatement */ false))
+@@ -228,6 +255,17 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
+             return &parseSpecparam(attributes, parentKind);
+         case TokenKind::AliasKeyword:
+             return &parseNetAlias(attributes);
++        case TokenKind::FFKeyword:
++            return &parseMetaHDLFFStatement(attributes);
++        case TokenKind::FSMKeyword:
++        case TokenKind::FSMNCKeyword:
++            return &parseMetaHDLFSMStatement(attributes);
++        case TokenKind::MetaHDLKeyword:
++            return &parseMetaHDLControlStatement(attributes);
++        case TokenKind::RawCodeKeyword:
++            return &parseMetaHDLRawCode(attributes);
++        case TokenKind::NonPortKeyword:
++            return &parseMetaHDLNonPortDeclaration(attributes);
+         case TokenKind::SpecifyKeyword:
+             errorIfAttributes(attributes);
+             return &parseSpecifyBlock(attributes);
+@@ -4063,6 +4101,10 @@ void Parser::checkMemberAllowed(const SyntaxNode& member, SyntaxKind parentKind)
+             if (!isAllowedInModule(member.kind))
+                 error(diag::NotAllowedInModule);
+             return;
++        case SyntaxKind::MetaHDLModule:
++            // The implicit MetaHDL module body accepts both dialect members and
++            // any standard SV member; validation is the job of later phases.
++            return;
+         case SyntaxKind::InterfaceDeclaration:
+             if (!isAllowedInInterface(member.kind))
+                 error(diag::NotAllowedInInterface);
+diff --git a/source/parsing/Parser_metahdl.cpp b/source/parsing/Parser_metahdl.cpp
+new file mode 100644
+index 000000000..a4ab792e9
+--- /dev/null
++++ b/source/parsing/Parser_metahdl.cpp
+@@ -0,0 +1,395 @@
++//------------------------------------------------------------------------------
++// Parser_metahdl.cpp
++// MetaHDL (.mhdl) dialect parsing methods
++//
++// SPDX-FileCopyrightText: Michael Popoloski
++// SPDX-License-Identifier: MIT
++//------------------------------------------------------------------------------
++#include "slang/diagnostics/ParserDiags.h"
++#include "slang/parsing/Parser.h"
++#include "slang/parsing/Preprocessor.h"
++#include "slang/util/ScopeGuard.h"
++
++namespace slang::parsing {
++
++using namespace syntax;
++using namespace std::literals;
++
++namespace {
++
++/// Tokens that can start an item in a MetaHDL instance connection list:
++/// a named connection (`.`), a prefix / suffix rule (`+`), or a regexp rule
++/// (a string literal).
++bool isMetaHDLInstanceItemStart(TokenKind kind) {
++    switch (kind) {
++        case TokenKind::Dot:
++        case TokenKind::Plus:
++        case TokenKind::Identifier:
++        case TokenKind::StringLiteral:
++            return true;
++        default:
++            return false;
++    }
++}
++
++/// Tokens that terminate a MetaHDL block or an enclosing standard SV construct.
++/// Error recovery must stop on these instead of consuming them as if they were
++/// block contents.
++bool isMetaHDLEndKeyword(TokenKind kind) {
++    return SyntaxFacts::isEndKeyword(kind) || kind == TokenKind::EndFFKeyword ||
++           kind == TokenKind::EndFSMKeyword || kind == TokenKind::EndRawCodeKeyword;
++}
++
++} // namespace
++
++MetaHDLFFItemSyntax& Parser::parseMetaHDLFFItem() {
++    auto& target = parseExpression();
++    auto comma = expect(TokenKind::Comma);
++    auto& expr = parseExpression();
++
++    Token resetComma;
++    ExpressionSyntax* resetValue = nullptr;
++    if (peek(TokenKind::Comma)) {
++        resetComma = consume();
++        resetValue = &parseExpression();
++    }
++
++    auto semi = expect(TokenKind::Semicolon);
++    return factory.metaHDLFFItem(target, comma, expr, resetComma, resetValue, semi);
++}
++
++MetaHDLFFStatementSyntax& Parser::parseMetaHDLFFStatement(AttrList attributes) {
++    auto keyword = expect(TokenKind::FFKeyword);
++
++    // ff [clk [, rst_n]];
++    Token clock;
++    Token clockComma;
++    Token reset;
++    if (peek(TokenKind::Identifier)) {
++        clock = consume();
++        if (peek(TokenKind::Comma)) {
++            clockComma = consume();
++            reset = expect(TokenKind::Identifier);
++        }
++    }
++
++    auto semi = expect(TokenKind::Semicolon);
++
++    SmallVector<MetaHDLFFItemSyntax*, 4> items;
++    bool errored = false;
++    while (!peek(TokenKind::EndFFKeyword) && !peek(TokenKind::EndOfFile)) {
++        // An end keyword here means our `endff` is missing; leave the token for
++        // the enclosing construct to handle.
++        if (isMetaHDLEndKeyword(peek().kind))
++            break;
++
++        uint64_t consumedBefore = getConsumedTokenCount();
++        auto* item = &parseMetaHDLFFItem();
++
++        // The item parser can return without consuming anything (e.g. on a
++        // stray `)`); drop that empty item, diagnose and skip the offending
++        // token so we make progress towards the next item or `endff` instead
++        // of looping forever. Compare the token consumption counter rather
++        // than source locations: preprocessor loop replays reuse the original
++        // body tokens, so consecutive iterations share a location.
++        if (getConsumedTokenCount() == consumedBefore) {
++            if (!isMetaHDLEndKeyword(peek().kind) && !peek(TokenKind::EndOfFile)) {
++                skipToken(errored ? std::nullopt
++                                  : std::make_optional(diag::ExpectedStatement));
++            }
++            errored = true;
++        }
++        else {
++            items.push_back(item);
++            errored = false;
++        }
++    }
++
++    auto endKeyword = expect(TokenKind::EndFFKeyword);
++    return factory.metaHDLFFStatement(attributes, keyword, clock, clockComma, reset, semi,
++                                      SyntaxList<MetaHDLFFItemSyntax>(alloc, items), endKeyword);
++}
++
++MetaHDLFSMStateSyntax& Parser::parseMetaHDLFSMState() {
++    auto label = expect(TokenKind::Identifier);
++    auto colon = expect(TokenKind::Colon);
++    auto& body = parseStatement();
++    return factory.metaHDLFSMState(label, colon, body);
++}
++
++MetaHDLFSMStatementSyntax& Parser::parseMetaHDLFSMStatement(AttrList attributes) {
++    auto keyword = consume();
++    SLANG_ASSERT(keyword.kind == TokenKind::FSMKeyword || keyword.kind == TokenKind::FSMNCKeyword);
++
++    // fsm name [, clk [, rst_n]];
++    auto name = expect(TokenKind::Identifier);
++    Token nameComma;
++    Token clock;
++    Token clockComma;
++    Token reset;
++    if (peek(TokenKind::Comma)) {
++        nameComma = consume();
++        clock = expect(TokenKind::Identifier);
++        if (peek(TokenKind::Comma)) {
++            clockComma = consume();
++            reset = expect(TokenKind::Identifier);
++        }
++    }
++
++    auto semi = expect(TokenKind::Semicolon);
++
++    // `goto` is only valid while parsing an fsm body.
++    metaHDLFSMDepth++;
++    auto depthGuard = ScopeGuard([this] { metaHDLFSMDepth--; });
++
++    // Statements that precede the state list form the combinational prologue
++    // of the generated state machine (e.g. default assignments).
++    SmallVector<StatementSyntax*, 4> statements;
++    bool errored = false;
++    while (!peek(TokenKind::EndFSMKeyword) && !peek(TokenKind::EndOfFile)) {
++        // A state label starts the state list.
++        if (peek(TokenKind::Identifier) && peek(1).kind == TokenKind::Colon)
++            break;
++
++        // An end keyword here means our `endfsm` is missing; leave the token
++        // for the enclosing construct to handle.
++        if (isMetaHDLEndKeyword(peek().kind))
++            break;
++
++        if (!isPossibleStatement(peek().kind)) {
++            // parseStatement would report and return without consuming, so
++            // skip the offending token here to make progress.
++            skipToken(errored ? std::nullopt : std::make_optional(diag::ExpectedStatement));
++            errored = true;
++            continue;
++        }
++
++        uint64_t consumedBefore = getConsumedTokenCount();
++        auto* statement = &parseStatement();
++
++        // parseStatement reports and returns without consuming anything when it
++        // cannot parse a statement. Drop that empty statement and skip the
++        // offending token so we can recover at the state list or `endfsm`.
++        // Compare the token consumption counter rather than source locations:
++        // preprocessor loop replays reuse the original body tokens, so
++        // consecutive iterations share a location.
++        if (getConsumedTokenCount() == consumedBefore) {
++            if (!isMetaHDLEndKeyword(peek().kind) && !peek(TokenKind::EndOfFile)) {
++                skipToken(errored ? std::nullopt
++                                  : std::make_optional(diag::ExpectedStatement));
++            }
++            errored = true;
++        }
++        else {
++            statements.push_back(statement);
++            errored = false;
++        }
++    }
++
++    SmallVector<MetaHDLFSMStateSyntax*, 4> states;
++    while (!peek(TokenKind::EndFSMKeyword) && !peek(TokenKind::EndOfFile)) {
++        if (peek(TokenKind::Identifier) && peek(1).kind == TokenKind::Colon) {
++            states.push_back(&parseMetaHDLFSMState());
++            continue;
++        }
++
++        // An end keyword here means our `endfsm` is missing; leave the token
++        // for the enclosing construct to handle.
++        if (isMetaHDLEndKeyword(peek().kind))
++            break;
++
++        // Anything else after the state list is unexpected; report and skip.
++        addDiag(diag::ExpectedStatement, peek().range());
++        skipToken(std::nullopt);
++    }
++
++    auto endKeyword = expect(TokenKind::EndFSMKeyword);
++
++    SyntaxKind kind = keyword.kind == TokenKind::FSMNCKeyword
++                          ? SyntaxKind::MetaHDLFSMNCStatement
++                          : SyntaxKind::MetaHDLFSMStatement;
++
++    return factory.metaHDLFSMStatement(
++        kind, attributes, keyword, name, nameComma, clock, clockComma, reset, semi,
++        SyntaxList<StatementSyntax>(alloc, statements),
++        SyntaxList<MetaHDLFSMStateSyntax>(alloc, states), endKeyword);
++}
++
++MetaHDLGotoStatementSyntax& Parser::parseMetaHDLGotoStatement(NamedLabelSyntax* label,
++                                                              AttrList attributes) {
++    auto keyword = expect(TokenKind::GotoKeyword);
++    if (metaHDLFSMDepth == 0)
++        addDiag(diag::MetaHDLGotoOutsideFSM, keyword.location());
++
++    auto target = expect(TokenKind::Identifier);
++    auto semi = expect(TokenKind::Semicolon);
++    return factory.metaHDLGotoStatement(label, attributes, keyword, target, semi);
++}
++
++MemberSyntax& Parser::parseMetaHDLControlStatement(AttrList attributes) {
++    auto keyword = expect(TokenKind::MetaHDLKeyword);
++
++    // `metahdl message "text";`, `metahdl parse "verbatim";` and
++    // `metahdl exit;` use identifiers that are not dialect keywords.
++    if (peek(TokenKind::Identifier)) {
++        std::string_view text = peek().valueText();
++        if (text == "message"sv && peek(1).kind == TokenKind::StringLiteral) {
++            auto message = consume();
++            auto value = consume();
++            auto semi = expect(TokenKind::Semicolon);
++            return factory.metaHDLMessageStatement(attributes, keyword, message, value, semi);
++        }
++
++        if (text == "parse"sv && peek(1).kind == TokenKind::StringLiteral) {
++            auto parseKeyword = consume();
++            auto command = consume();
++            auto semi = expect(TokenKind::Semicolon);
++            addDiag(diag::MetaHDLParseNotSupported, command.range());
++            return factory.metaHDLParseStatement(attributes, keyword, parseKeyword, command, semi);
++        }
++
++        if (text == "exit"sv && peek(1).kind == TokenKind::Semicolon) {
++            auto exitKeyword = consume();
++            auto semi = consume();
++            return factory.metaHDLExitStatement(attributes, keyword, exitKeyword, semi);
++        }
++    }
++
++    // metahdl var; | metahdl + var; | metahdl - var; | metahdl var = value;
++    Token op;
++    if (peek(TokenKind::Plus) || peek(TokenKind::Minus))
++        op = consume();
++
++    auto name = expect(TokenKind::Identifier);
++
++    Token equals;
++    ExpressionSyntax* value = nullptr;
++    if (peek(TokenKind::Equals)) {
++        equals = consume();
++        value = &parseExpression();
++    }
++
++    auto semi = expect(TokenKind::Semicolon);
++    return factory.metaHDLControlStatement(attributes, keyword, op, name, equals, value, semi);
++}
++
++MetaHDLRawCodeSyntax& Parser::parseMetaHDLRawCode(AttrList attributes) {
++    auto keyword = expect(TokenKind::RawCodeKeyword);
++
++    // The lexer hands us the verbatim block contents as a single raw token.
++    SmallVector<Token, 4> content;
++    while (!peek(TokenKind::EndRawCodeKeyword) && !peek(TokenKind::EndOfFile))
++        content.push_back(consume());
++
++    auto endKeyword = expect(TokenKind::EndRawCodeKeyword);
++    return factory.metaHDLRawCode(attributes, keyword, TokenList(alloc, content), endKeyword);
++}
++
++MetaHDLNonPortDeclarationSyntax& Parser::parseMetaHDLNonPortDeclaration(AttrList attributes) {
++    auto keyword = expect(TokenKind::NonPortKeyword);
++    auto name = expect(TokenKind::Identifier);
++    auto semi = expect(TokenKind::Semicolon);
++    return factory.metaHDLNonPortDeclaration(attributes, keyword, name, semi);
++}
++
++bool Parser::isMetaHDLInstantiation() {
++    uint32_t index = 0;
++    if (peek(index++).kind != TokenKind::Identifier)
++        return false;
++
++    // Skip over an optional parameter value assignment.
++    bool hasParameters = false;
++    if (peek(index).kind == TokenKind::Hash) {
++        if (peek(++index).kind != TokenKind::OpenParenthesis)
++            return false;
++
++        hasParameters = true;
++        index++;
++        if (!scanTypePart<isNotInType>(index, TokenKind::OpenParenthesis,
++                                       TokenKind::CloseParenthesis)) {
++            return false;
++        }
++    }
++
++    bool hasInstanceName = false;
++    if (peek(index).kind == TokenKind::Identifier) {
++        hasInstanceName = true;
++        index++;
++    }
++
++    // An explicit connection list always means an instantiation.
++    if (peek(index).kind == TokenKind::OpenParenthesis)
++        return !isDriveStrength(peek(index + 1).kind);
++
++    // A bare `module_name;` is an instantiation with no instance name and
++    // implicit connections. `type name;` is left to the declaration parser,
++    // but a parameterized form (`module #(params) inst;`) is always an
++    // instantiation in the MetaHDL dialect.
++    if (peek(index).kind == TokenKind::Semicolon)
++        return !hasInstanceName || hasParameters;
++
++    return false;
++}
++
++MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
++    if (peek(TokenKind::Dot)) {
++        auto dot = consume();
++        auto portName = expect(TokenKind::Identifier);
++        auto openParen = expect(TokenKind::OpenParenthesis);
++        ExpressionSyntax* expr = nullptr;
++        if (!peek(TokenKind::CloseParenthesis))
++            expr = &parseExpression();
++
++        auto closeParen = expect(TokenKind::CloseParenthesis);
++        return factory.metaHDLInstanceConnection(dot, portName, openParen, expr, closeParen);
++    }
++
++    if (peek(TokenKind::Plus)) {
++        // Suffix rule: + _22
++        auto plus = consume();
++        auto suffix = expect(TokenKind::Identifier);
++        return factory.metaHDLConnectionRule(Token(), plus, suffix, Token());
++    }
++
++    if (peek(TokenKind::Identifier)) {
++        // Prefix rule: x_ +
++        auto prefix = consume();
++        auto plus = expect(TokenKind::Plus);
++        return factory.metaHDLConnectionRule(prefix, plus, Token(), Token());
++    }
++
++    if (peek(TokenKind::StringLiteral)) {
++        // Regexp rule: "s/o/out/g"
++        auto regex = consume();
++        return factory.metaHDLConnectionRule(Token(), Token(), Token(), regex);
++    }
++
++    addDiag(diag::ExpectedPortConnection, peek().range());
++    skipToken(std::nullopt);
++    return factory.metaHDLConnectionRule(Token(), Token(), Token(), Token());
++}
++
++MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
++    auto moduleName = expect(TokenKind::Identifier);
++    auto parameters = parseParameterValueAssignment();
++
++    Token instanceName;
++    if (peek(TokenKind::Identifier))
++        instanceName = consume();
++
++    Token openParen;
++    Token closeParen;
++    SeparatedSyntaxList<MetaHDLInstanceItemSyntax> items;
++    if (peek(TokenKind::OpenParenthesis)) {
++        parseList<isMetaHDLInstanceItemStart, isEndOfParenList>(
++            TokenKind::OpenParenthesis, TokenKind::CloseParenthesis, TokenKind::Comma, openParen,
++            items, closeParen, RequireItems::False, diag::ExpectedPortConnection,
++            [this] { return &parseMetaHDLInstanceItem(); }, AllowEmpty::True);
++    }
++
++    auto semi = expect(TokenKind::Semicolon);
++    return factory.metaHDLInstance(attributes, moduleName, parameters, instanceName, openParen,
++                                   items, closeParen, semi);
++}
++
++} // namespace slang::parsing
+diff --git a/source/parsing/Parser_statements.cpp b/source/parsing/Parser_statements.cpp
+index a0247ca79..cefb313ee 100644
+--- a/source/parsing/Parser_statements.cpp
++++ b/source/parsing/Parser_statements.cpp
+@@ -71,6 +71,8 @@ StatementSyntax& Parser::parseStatement(bool allowEmpty, bool allowSuperNew) {
+         case TokenKind::BreakKeyword:
+         case TokenKind::ContinueKeyword:
+             return parseJumpStatement(label, attributes);
++        case TokenKind::GotoKeyword:
++            return parseMetaHDLGotoStatement(label, attributes);
+         case TokenKind::Hash:
+         case TokenKind::DoubleHash:
+         case TokenKind::At: {
+diff --git a/source/parsing/Preprocessor.cpp b/source/parsing/Preprocessor.cpp
+index 4c29b8947..f10f8c98c 100644
+--- a/source/parsing/Preprocessor.cpp
++++ b/source/parsing/Preprocessor.cpp
+@@ -95,10 +95,13 @@ void Preprocessor::setFilePathMode(bool enable) {
+ 
+ void Preprocessor::pushSource(std::string_view source, std::string_view name) {
+     auto buffer = sourceManager.assignText(source);
+-    pushSource(buffer);
+ 
++    // Register the display name before pushing the buffer so that dialect
++    // detection (which uses the file name) sees it when the lexer is created.
+     if (!name.empty())
+         sourceManager.addLineDirective(SourceLocation(buffer.id, 0), 2, name, 0);
++
++    pushSource(buffer);
+ }
+ 
+ void Preprocessor::pushSource(SourceBuffer buffer) {
+@@ -134,8 +137,12 @@ void Preprocessor::pushSource(SourceBuffer buffer) {
+ 
+     if (options.bufferChangeCB && includeDepth > 0)
+         options.bufferChangeCB(buffer.id, false, false);
++
++    // Select the MetaHDL dialect (extra keywords) based on the buffer name.
++    auto bufferLexerOptions = lexerOptions;
++    bufferLexerOptions.metaHDLDialect = isMetaHDLBufferName(buffer.id);
+     lexerStack.emplace_back(
+-        std::make_unique<Lexer>(buffer, alloc, diagnostics, sourceManager, lexerOptions));
++        std::make_unique<Lexer>(buffer, alloc, diagnostics, sourceManager, bufferLexerOptions));
+ 
+     headerGuardStack.emplace_back(branchStack.size());
+ 
+@@ -325,7 +332,7 @@ Token Preprocessor::next() {
+     return consume();
+ }
+ 
+-Token Preprocessor::nextProcessed() {
++Token Preprocessor::nextProcessedCore() {
+     // The core preprocessing routine; this method pulls raw tokens from various text
+     // files and converts them into a unified logical stream of sanitized tokens that
+     // future stages like a parser can ingest without difficulty.
+@@ -424,6 +431,10 @@ Token Preprocessor::handleDirectives(Token token) {
+                 }
+ 
+                 auto savedLast = std::exchange(lastConsumed, token);
++                if (isMetaHDLBuffer() && handleMetaHDLDirective(token, trivia)) {
++                    lastConsumed = savedLast;
++                    break;
++                }
+                 switch (token.directiveKind()) {
+                     case SyntaxKind::IncludeDirective:
+                         trivia.push_back(handleIncludeDirective(token));
+@@ -545,11 +556,23 @@ Token Preprocessor::handleDirectives(Token token) {
+ }
+ 
+ Token Preprocessor::nextRaw() {
+-    // it's possible we have a token buffered from looking ahead when handling a directive
+-    if (currentToken)
+-        return std::exchange(currentToken, Token());
++    // Tokens that have already been taken from the stream (lookahead, macro
++    // expansions, MetaHDL replay state) must be handed back before reading
++    // anything new. In particular, slang's disabled branch skip loop leaves the
++    // terminating `elsif`/`else`/`endif` directive in currentToken; that
++    // directive has to be processed before the next replayed MetaHDL token, or
++    // conditionals inside a replayed body go out of sync.
++    auto nextBuffered = [&]() -> std::optional<Token> {
++        // it's possible we have a token buffered from looking ahead when handling a directive
++        if (currentToken)
++            return std::exchange(currentToken, Token());
++
++        if (metaState) {
++            Token metaToken;
++            if (nextMetaHDLPushedToken(metaToken))
++                return metaToken;
++        }
+ 
+-    auto getNext = [&] {
+         // if we are expandeding a macro we'll have tokens from that to return
+         if (currentMacroToken) {
+             auto result = *currentMacroToken;
+@@ -561,6 +584,23 @@ Token Preprocessor::nextRaw() {
+             return result;
+         }
+ 
++        // MetaHDL replay frames (directive bodies). Frames suspend themselves
++        // while a source pushed from the replayed body (an `include) is being
++        // lexed, so the included text appears in place and macros it defines
++        // are visible to the remainder of the body.
++        if (metaState) {
++            Token metaToken;
++            if (nextMetaHDLToken(metaToken))
++                return metaToken;
++        }
++
++        return std::nullopt;
++    };
++
++    if (auto buffered = nextBuffered())
++        return *buffered;
++
++    auto getNext = [&] {
+         SLANG_ASSERT(!lexerStack.empty());
+         return lexerStack.back()->lex(keywordVersionStack.back().version);
+     };
+@@ -596,10 +636,20 @@ Token Preprocessor::nextRaw() {
+     };
+ 
+     appendTrivia(token);
+-    do {
++    while (true) {
++        // Popping the include can expose buffered tokens again (for instance the
++        // meta state continues a replay frame that paused for the include).
++        if (auto buffered = nextBuffered()) {
++            token = *buffered;
++            appendTrivia(token);
++            break;
++        }
++
+         token = getNext();
+         appendTrivia(token);
+-    } while (token.kind == TokenKind::EndOfFile && !popSource());
++        if (token.kind != TokenKind::EndOfFile || popSource())
++            break;
++    }
+ 
+     // Ensure EoL at the end of trivia to prevent inlining issues
+     if (trivia.empty() || trivia.back().kind != TriviaKind::EndOfLine)
+@@ -966,6 +1016,11 @@ Trivia Preprocessor::parseBranchDirective(Token directive,
+                 done = true;
+             }
+             else if (token.kind == TokenKind::Directive) {
++                // MetaHDL `if constructs participate in conditional nesting in
++                // .mhdl buffers so that skipped branches don't terminate early.
++                if (isMetaHDLBuffer() && isMetaHDLIfDirective(token))
++                    nestedDepth++;
++
+                 switch (token.directiveKind()) {
+                     case SyntaxKind::IfDefDirective:
+                     case SyntaxKind::IfNDefDirective:
+diff --git a/source/parsing/Token.cpp b/source/parsing/Token.cpp
+index fe36ed168..133037098 100644
+--- a/source/parsing/Token.cpp
++++ b/source/parsing/Token.cpp
+@@ -71,6 +71,7 @@ static bool needsRawText(TokenKind kind) {
+         case TokenKind::MacroUsage:
+         case TokenKind::EmptyMacroArgument:
+         case TokenKind::LineContinuation:
++        case TokenKind::MetaHDLRawText:
+             return true;
+         default:
+             return false;
+@@ -451,6 +452,7 @@ std::string_view Token::rawText() const {
+         case TokenKind::TimeLiteral:
+         case TokenKind::EmptyMacroArgument:
+         case TokenKind::LineContinuation:
++        case TokenKind::MetaHDLRawText:
+             return getRaw(rawLenAndExtra & ~TokenTag);
+         case TokenKind::UnbasedUnsizedLiteral:
+         case TokenKind::Directive:
+diff --git a/source/syntax/SyntaxFacts.cpp b/source/syntax/SyntaxFacts.cpp
+index db0ac9770..2bc572c96 100644
+--- a/source/syntax/SyntaxFacts.cpp
++++ b/source/syntax/SyntaxFacts.cpp
+@@ -407,6 +407,7 @@ bool SyntaxFacts::isPossibleStatement(TokenKind kind) {
+         case TokenKind::ReturnKeyword:
+         case TokenKind::BreakKeyword:
+         case TokenKind::ContinueKeyword:
++        case TokenKind::GotoKeyword:
+         case TokenKind::ForkKeyword:
+         case TokenKind::Hash:
+         case TokenKind::DoubleHash:
+@@ -1294,6 +1295,17 @@ static bool isModuleCommonItem(SyntaxKind kind) {
+         case SyntaxKind::IfGenerate:
+         case SyntaxKind::GenerateBlock:
+         case SyntaxKind::BindDirective:
++        // MetaHDL dialect members
++        case SyntaxKind::MetaHDLInstance:
++        case SyntaxKind::MetaHDLFFStatement:
++        case SyntaxKind::MetaHDLFSMStatement:
++        case SyntaxKind::MetaHDLFSMNCStatement:
++        case SyntaxKind::MetaHDLControlStatement:
++        case SyntaxKind::MetaHDLMessageStatement:
++        case SyntaxKind::MetaHDLExitStatement:
++        case SyntaxKind::MetaHDLParseStatement:
++        case SyntaxKind::MetaHDLRawCode:
++        case SyntaxKind::MetaHDLNonPortDeclaration:
+             return true;
+         default:
+             return isModuleCommonDecl(kind);
+@@ -1312,6 +1324,7 @@ bool SyntaxFacts::isAllowedInCompilationUnit(SyntaxKind kind) {
+         case SyntaxKind::ExternModuleDecl:
+         case SyntaxKind::ExternUdpDecl:
+         case SyntaxKind::ConfigDeclaration:
++        case SyntaxKind::MetaHDLModule:
+             return true;
+         default:
+             return isAllowedInPackage(kind);
 diff --git a/tools/driver/slang_main.cpp b/tools/driver/slang_main.cpp
 index 260c8abfb..a936cbbd4 100644
 --- a/tools/driver/slang_main.cpp

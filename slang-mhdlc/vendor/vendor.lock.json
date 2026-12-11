@@ -17,7 +17,7 @@
       "ref": "0d63890",
       "dest": "src/slang",
       "branch": "mhdlc/local",
-      "localTree": "89a2930f16f0e3629c7a191aa5929887de8f4537",
+      "localTree": "73618bbcc11d1c38da109bb50c2b99207bc6ae61",
       "patch": "vendor/patches/slang/local.patch"
     },
     "json": {
