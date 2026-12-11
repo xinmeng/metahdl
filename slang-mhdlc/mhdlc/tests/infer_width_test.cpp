@@ -53,6 +53,25 @@ bool hasCode(const std::vector<Diagnostic>& diagnostics, std::string_view code) 
   return false;
 }
 
+size_t countCode(const std::vector<Diagnostic>& diagnostics, std::string_view code) {
+  size_t count = 0;
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.code == code)
+      ++count;
+  }
+  return count;
+}
+
+std::vector<const Diagnostic*> findAll(const std::vector<Diagnostic>& diagnostics,
+                                       std::string_view code) {
+  std::vector<const Diagnostic*> result;
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.code == code)
+      result.push_back(&diagnostic);
+  }
+  return result;
+}
+
 } // namespace
 
 TEST_CASE("inferWidth follows the legacy expression width table", "[infer][width]") {
@@ -210,4 +229,100 @@ TEST_CASE("module inference fills Phase A widths and ranges", "[infer][width][mo
   REQUIRE(inferred.findSignal("o2"));
   CHECK(inferred.findSignal("o2")->width.constantValue() == 8);
   CHECK_FALSE(inferred.findSignal("o2")->widthExplicit);
+}
+
+TEST_CASE("multi-dimensional arrays report M2 instead of narrowing",
+          "[infer][width][m2]") {
+  MetaHDLParser parser(
+      "logic [3:0][7:0] mda;\n"
+      "logic [7:0] mem [0:3];\n"
+      "assign o = mda[0];\n"
+      "assign q = mem[0];\n",
+      "widths_mda.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "mda", fixture.db());
+
+  // Packed MDA and unpacked/declarator dimensions are outside M1: report M2
+  // and keep the width unresolved instead of silently using one dimension.
+  CHECK(countCode(inferred.diagnostics, "mhdl::infer.m2-unsupported") >= 2);
+
+  REQUIRE(inferred.findSignal("mda"));
+  CHECK(inferred.findSignal("mda")->width.constantValue() != 4);
+  REQUIRE(inferred.findSignal("mem"));
+  CHECK(inferred.findSignal("mem")->width.constantValue() != 8);
+}
+
+TEST_CASE("symbolic width joins are canonical and converge", "[infer][width]") {
+  const WidthExpr p = WidthExpr::symbol("P");
+  const WidthExpr q = WidthExpr::symbol("Q");
+  const WidthExpr pq = WidthExpr::max(p, q);
+
+  // Join is idempotent and independent of argument order.
+  CHECK(WidthExpr::max(pq, p) == pq);
+  CHECK(WidthExpr::max(pq, q) == pq);
+  CHECK(WidthExpr::max(pq, pq) == pq);
+  CHECK(WidthExpr::max(q, p) == pq);
+  CHECK(pq.containsMax());
+  // A max join has no SystemVerilog range syntax.
+  CHECK(widthRangeText(pq).empty());
+}
+
+TEST_CASE("symbolic width joins do not churn or reach port text",
+          "[infer][width]") {
+  MetaHDLParser parser(
+      "parameter P = 8;\n"
+      "parameter Q = 9;\n"
+      "input [P-1:0] i1;\n"
+      "input [Q-1:0] i2;\n"
+      "assign o = i1;\n"
+      "assign o = i2;\n",
+      "widths_join.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "joins", fixture.db());
+
+  REQUIRE(inferred.findSignal("o"));
+  CHECK(inferred.findSignal("o")->width.toString() == "max(P, Q)");
+  // One widening round plus one verification round; a nested-max join would
+  // keep changing for all 16 rounds.
+  CHECK(inferred.stats.phaseARounds <= 2);
+  CHECK(inferred.stats.oracleRounds == 0);
+  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.unresolved-width"));
+  REQUIRE(inferred.findPort("o"));
+  CHECK(inferred.findPort("o")->info.widthExpr.find("max(") == std::string::npos);
+  CHECK(inferred.findPort("o")->info.widthExpr.empty());
+}
+
+TEST_CASE("assignment width mismatches are warnings", "[infer][width]") {
+  MetaHDLParser parser(
+      "output [7:0] o;\n"
+      "output [7:0] p;\n"
+      "assign o = 0;\n"
+      "assign p = p + 1;\n",
+      "widths_warn.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "warns", fixture.db());
+
+  REQUIRE(inferred.findSignal("o"));
+  CHECK(inferred.findSignal("o")->width.constantValue() == 8);
+  REQUIRE(inferred.findSignal("p"));
+  CHECK(inferred.findSignal("p")->width.constantValue() == 8);
+
+  const std::vector<const Diagnostic*> conflicts =
+      findAll(inferred.diagnostics, "mhdl::infer.width-conflict");
+  REQUIRE(conflicts.size() == 2);
+  for (const Diagnostic* conflict : conflicts)
+    CHECK(conflict->severity == Severity::Warning);
+  CHECK_FALSE(hasErrors(inferred.diagnostics));
 }

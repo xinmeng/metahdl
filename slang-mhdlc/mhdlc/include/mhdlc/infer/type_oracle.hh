@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -14,15 +15,20 @@ namespace mhdlc::infer {
 /// A tentative declaration injected into the oracle module text.
 struct TentativeDecl {
   std::string name;
-  /// Width in bits. Unknown means the mhdlc implicit default (32 bits).
+  /// Width in bits. Unknown is declared as a scalar (the legacy 1-bit default
+  /// for undeclared nets); it is widened by elaborated expression evidence.
   WidthExpr width;
 };
 
 /// Result of one slang elaboration.
 struct OracleResult {
   bool ok = false;
-  /// Elaborated member widths in bits, keyed by identifier.
+  /// Inferred widths in bits, keyed by identifier. These combine declared
+  /// member widths with the widths read back from elaborated assignment
+  /// expressions.
   std::map<std::string, int64_t> widths;
+  /// Number of assignment expressions that contributed width evidence.
+  size_t expressionEvidence = 0;
   /// First parse/elaboration error code, when @c ok is false.
   std::string error;
 };

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -670,12 +671,43 @@ WidthExpr WidthExpr::max(WidthExpr left, WidthExpr right) {
     return left;
   if (left == right)
     return left;
-  if (left.isConstant() && right.isConstant())
-    return constant(std::max(left.value, right.value));
+
+  // Flatten nested joins so re-joining an already joined width is a no-op.
+  // Arguments are sorted by their canonical text, which gives the result a
+  // deterministic structure that structural equality can compare.
+  std::vector<WidthExpr> args;
+  auto append = [&args](WidthExpr value) {
+    if (value.kind == Kind::Max)
+      args.insert(args.end(), std::make_move_iterator(value.args.begin()),
+                  std::make_move_iterator(value.args.end()));
+    else
+      args.push_back(std::move(value));
+  };
+  append(std::move(left));
+  append(std::move(right));
+
+  std::sort(args.begin(), args.end(), [](const WidthExpr& lhs, const WidthExpr& rhs) {
+    return lhs.toString() < rhs.toString();
+  });
+  args.erase(std::unique(args.begin(), args.end()), args.end());
+  if (args.size() == 1)
+    return std::move(args.front());
+
+  bool allConstants = true;
+  int64_t widest = 0;
+  for (const auto& arg : args) {
+    if (!arg.isConstant()) {
+      allConstants = false;
+      break;
+    }
+    widest = std::max(widest, arg.value);
+  }
+  if (allConstants)
+    return constant(widest);
+
   WidthExpr result;
   result.kind = Kind::Max;
-  result.args.push_back(std::move(left));
-  result.args.push_back(std::move(right));
+  result.args = std::move(args);
   return result;
 }
 
@@ -782,6 +814,16 @@ WidthExpr WidthExpr::binary(Kind kind, WidthExpr left, WidthExpr right) {
   result.args.push_back(std::move(left));
   result.args.push_back(std::move(right));
   return result;
+}
+
+bool WidthExpr::containsMax() const {
+  if (kind == Kind::Max)
+    return true;
+  for (const auto& arg : args) {
+    if (arg.containsMax())
+      return true;
+  }
+  return false;
 }
 
 std::optional<int64_t> WidthExpr::constantValue() const {
@@ -976,10 +1018,36 @@ WidthExpr dimensionWidth(const VariableDimensionSyntax& dimension, const Scope& 
   }
 }
 
+namespace {
+
+/// True when every packed dimension can be reduced to a single width by
+/// dimensionWidth. Multi-dimensional packed arrays (MDA) are out of scope for
+/// M1: silently keeping only the first dimension would infer a too-narrow net.
+bool isSimplePackedArray(const SyntaxList<VariableDimensionSyntax>& dimensions) {
+  if (dimensions.empty())
+    return true;
+  if (dimensions.size() > 1)
+    return false;
+  const VariableDimensionSyntax* dimension = *dimensions.begin();
+  if (!dimension || !dimension->specifier)
+    return false;
+  if (dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+    return false;
+  const SelectorSyntax* selector =
+      dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+  return selector && RangeSelectSyntax::isKind(selector->kind);
+}
+
+} // namespace
+
 WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
                     std::vector<Diagnostic>* diagnostics) {
   if (IntegerTypeSyntax::isKind(type.kind)) {
     auto& integer = type.as<IntegerTypeSyntax>();
+    if (!isSimplePackedArray(integer.dimensions)) {
+      addM2(diagnostics, type, "multi-dimensional packed array");
+      return WidthExpr::unknown();
+    }
     if (!integer.dimensions.empty())
       return dimensionWidth(**integer.dimensions.begin(), scope, diagnostics);
     const std::string_view keyword = tokenKindText(integer.keyword);
@@ -995,6 +1063,10 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
   }
   if (type.kind == SyntaxKind::ImplicitType) {
     auto& implicit = type.as<ImplicitTypeSyntax>();
+    if (!isSimplePackedArray(implicit.dimensions)) {
+      addM2(diagnostics, type, "multi-dimensional packed array");
+      return WidthExpr::unknown();
+    }
     if (!implicit.dimensions.empty())
       return dimensionWidth(**implicit.dimensions.begin(), scope, diagnostics);
     return WidthExpr::constant(1);
@@ -1020,6 +1092,8 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
 
 std::string widthRangeText(const WidthExpr& widthBits) {
   if (widthBits.isUnknown())
+    return {};
+  if (widthBits.containsMax())
     return {};
   if (widthBits.isConstant() && widthBits.value == 1)
     return {};

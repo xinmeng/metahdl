@@ -205,6 +205,31 @@ TEST_CASE("explicit directions override inference and nonport is internal",
   CHECK_FALSE(hasCode(inferred.diagnostics, "mhdl::infer.portchk"));
 }
 
+TEST_CASE("nonport nets widen with their drivers", "[infer][direction]") {
+  MetaHDLParser parser(
+      "nonport cnt;\n"
+      "assign cnt = cnt + 1;\n"
+      "assign o = cnt;\n",
+      "directions_nonport_widen.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "nonport_widen", fixture.db());
+
+  CHECK(directionOf(inferred, "cnt") == PortDir::NonPort);
+  REQUIRE(inferred.findSignal("cnt"));
+  // The unsized `+ 1` expression widens the internal net; it is not pinned to
+  // 1 bit and does not raise a width conflict.
+  CHECK(inferred.findSignal("cnt")->width.constantValue() == 32);
+  CHECK_FALSE(inferred.findSignal("cnt")->widthExplicit);
+  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdl::infer.width-conflict"));
+  CHECK_FALSE(hasErrors(inferred.diagnostics));
+  REQUIRE(inferred.findSignal("o"));
+  CHECK(inferred.findSignal("o")->width.constantValue() == 32);
+}
+
 TEST_CASE("portchk reports driven inputs and new ports", "[infer][direction][portchk]") {
   MetaHDLParser conflict(
       "metahdl + portchk;\n"

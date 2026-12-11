@@ -42,6 +42,8 @@ struct InferredPort {
 
 /// Statistics about the slang type oracle (Phase B) round trips.
 struct InferenceStats {
+  /// Total number of Phase A fixed-point rounds run (all invocations).
+  int phaseARounds = 0;
   /// Number of oracle queries issued (at most 8).
   int oracleRounds = 0;
   /// True when the oracle produced widths for at least one query.

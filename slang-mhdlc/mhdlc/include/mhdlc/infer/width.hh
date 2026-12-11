@@ -43,6 +43,9 @@ struct WidthExpr {
   static WidthExpr symbol(std::string name);
   static WidthExpr function(std::string name, std::vector<WidthExpr> args);
   static WidthExpr binary(Kind kind, WidthExpr left, WidthExpr right);
+  /// Canonical join: nested Max nodes are flattened, duplicates removed and
+  /// arguments sorted, so @c max is idempotent and its result has structural
+  /// equality with an equivalent re-join.
   static WidthExpr max(WidthExpr left, WidthExpr right);
 
   static WidthExpr add(WidthExpr left, WidthExpr right) {
@@ -61,6 +64,10 @@ struct WidthExpr {
   /// Folds the tree when every leaf is constant. Returns nullopt for symbolic
   /// or unknown expressions.
   std::optional<int64_t> constantValue() const;
+
+  /// True when the expression contains a Max join. Such a width has no
+  /// SystemVerilog range representation, so it must never reach port text.
+  bool containsMax() const;
 
   /// Deterministic canonical text (spaces around binary operators, minimal
   /// parentheses).

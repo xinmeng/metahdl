@@ -178,18 +178,29 @@ WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate) {
     return candidate;
   if (candidate.isConstant())
     return current;
+  // Canonical max: joining an already joined width is a structural no-op, so
+  // the fixed point terminates instead of nesting max() trees.
   return WidthExpr::max(current, candidate);
 }
 
 /// Initial Phase A width of one declaration.
+///
+/// `nonport` declarations are internal signals with an inferred width: they
+/// start unresolved (the legacy 1-bit default) and widen with their drivers.
 WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
                            std::vector<Diagnostic>& diagnostics) {
   if (decl.isInterface)
     return WidthExpr::unknown();
-  if (decl.kind == DeclIR::Kind::NonPort)
-    return WidthExpr::constant(1);
   if (!decl.type)
     return WidthExpr::unknown();
+  if (decl.declarator && !decl.declarator->dimensions.empty()) {
+    diagnostics.push_back(Diagnostic::warning(
+        "mhdl::infer.m2-unsupported",
+        "unpacked/declarator dimensions require M2 inference; M1 keeps them "
+        "unresolved",
+        decl.location));
+    return WidthExpr::unknown();
+  }
   return typeWidth(*decl.type, scope, &diagnostics);
 }
 
@@ -321,12 +332,10 @@ std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir)
       case SyntaxKind::PortDeclaration:
         body += oraclePortDeclaration(member->as<PortDeclarationSyntax>());
         break;
-      case SyntaxKind::MetaHDLNonPortDeclaration: {
-        const auto& nonport = member->as<MetaHDLNonPortDeclarationSyntax>();
-        if (nonport.name && !nonport.name.isMissing())
-          body += "  logic " + std::string(nonport.name.valueText()) + ";\n";
+      case SyntaxKind::MetaHDLNonPortDeclaration:
+        // Nonports are ordinary internal nets; the tentative declarations
+        // provide their (inferred) width.
         break;
-      }
       default:
         // MetaHDL constructs and SV members the oracle does not need.
         break;
@@ -449,7 +458,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     auto [it, inserted] = widths.emplace(decl.name, width);
     if (!inserted && it->second.isUnknown() && !width.isUnknown())
       it->second = width;
-    if ((decl.type && !decl.isInterface) || decl.kind == DeclIR::Kind::NonPort)
+    if (decl.type && !decl.isInterface)
       explicitWidths.insert(decl.name);
   }
 
@@ -484,6 +493,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   std::vector<Diagnostic> constraintDiagnostics;
   auto runPhaseA = [&]() {
     for (int round = 0; round < 16; ++round) {
+      ++result.stats.phaseARounds;
       bool changed = false;
       constraintDiagnostics.clear();
       for (const auto& constraint : constraints) {
@@ -505,14 +515,24 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
               const DeclIR* decl = directionDecl(result.ir, name);
               const std::string source =
                   constraint.source.empty() ? "an assignment" : constraint.source;
-              result.diagnostics.push_back(Diagnostic::error(
-                  "mhdl::infer.width-conflict",
+              const std::string message =
                   "explicit width of '" + name + "' is " +
-                      std::to_string(it->second.value) + " bit(s) but " + source +
-                      " needs " + std::to_string(rhs.value) + " bit(s)",
-                  constraint.location.valid() ? constraint.location
-                                              : (decl ? decl->location
-                                                      : slang::SourceLocation())));
+                  std::to_string(it->second.value) + " bit(s) but " + source +
+                  " needs " + std::to_string(rhs.value) + " bit(s)";
+              const slang::SourceLocation location =
+                  constraint.location.valid()
+                      ? constraint.location
+                      : (decl ? decl->location : slang::SourceLocation());
+              // Instance port widths are authoritative and must match; an
+              // ordinary assignment is context-determined and only warns, as
+              // the legacy compiler does.
+              const bool instanceSource = constraint.fixed.has_value();
+              result.diagnostics.push_back(
+                  instanceSource
+                      ? Diagnostic::error("mhdl::infer.width-conflict", message,
+                                          location)
+                      : Diagnostic::warning("mhdl::infer.width-conflict", message,
+                                            location));
             }
             continue;
           }
@@ -607,6 +627,28 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   }
 
   result.ir.moduleScope->setWidthLookup(nullptr);
+
+  // Nets with no width evidence keep the legacy 1-bit default. Sink-only
+  // signals (clocks, resets, unconstrained data) end up here.
+  for (auto& [name, width] : widths) {
+    (void)name;
+    if (width.isUnknown())
+      width = WidthExpr::constant(1);
+  }
+
+  // A symbolic max join has no SystemVerilog range syntax. Report it instead
+  // of emitting text such as `max(P, Q) - 1:0`.
+  for (const auto& [name, width] : widths) {
+    if (!width.containsMax())
+      continue;
+    const DeclIR* decl = directionDecl(result.ir, name);
+    const NetGraph::Node* node = graph.find(name);
+    result.diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.unresolved-width",
+        "net '" + name + "' has incompatible symbolic width candidates (" +
+            width.toString() + "); no valid range can be emitted",
+        signalLocation(decl, node)));
+  }
 
   NetGraph::DirectionResult directions =
       graph.inferDirections(result.ir.decls, result.portCheck);

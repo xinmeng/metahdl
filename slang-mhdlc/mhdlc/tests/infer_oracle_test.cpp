@@ -22,6 +22,15 @@ bool hasCode(const std::vector<Diagnostic>& diagnostics, std::string_view code) 
   return false;
 }
 
+const Diagnostic* findCode(const std::vector<Diagnostic>& diagnostics,
+                           std::string_view code) {
+  for (const auto& diagnostic : diagnostics) {
+    if (diagnostic.code == code)
+      return &diagnostic;
+  }
+  return nullptr;
+}
+
 } // namespace
 
 TEST_CASE("oracle resolves widths of undeclared nets", "[infer][oracle]") {
@@ -67,7 +76,12 @@ TEST_CASE("oracle widths conflict with explicit declarations", "[infer][oracle]"
   CHECK(inferred.findSignal("o")->widthExplicit);
   REQUIRE(inferred.findSignal("a"));
   CHECK(inferred.findSignal("a")->width.constantValue() == 32);
-  CHECK(hasCode(inferred.diagnostics, "mhdl::infer.width-conflict"));
+  const Diagnostic* conflict =
+      findCode(inferred.diagnostics, "mhdl::infer.width-conflict");
+  REQUIRE(conflict);
+  // An ordinary assignment is context-determined: the legacy compiler warns
+  // instead of failing on the mismatch.
+  CHECK(conflict->severity == Severity::Warning);
   CHECK(inferred.stats.usedOracle);
 }
 
@@ -107,7 +121,8 @@ TEST_CASE("TypeOracle elaborates tentative declarations", "[infer][oracle]") {
   const OracleResult result = oracle.query("logic [7:0] a;\n", tentative);
   INFO(result.error);
   REQUIRE(result.ok);
-  CHECK(result.widths.at("b") == 32);
+  // Unknown tentative widths use the legacy 1-bit default, not 32 bits.
+  CHECK(result.widths.at("b") == 1);
   CHECK(result.widths.at("c") == 5);
 
   const OracleResult declared = TypeOracle::elaborateWidths(
@@ -133,4 +148,94 @@ TEST_CASE("TypeOracle probes parameterized ranges", "[infer][oracle]") {
   CHECK(result.widths.at("x") == 4);
   CHECK(result.widths.at("y") == 5);
   CHECK(result.widths.at("z") == 1);
+}
+
+TEST_CASE("TypeOracle reads widths back from elaborated expressions",
+          "[infer][oracle]") {
+  const TypeOracle oracle;
+
+  // Unsized arithmetic hit the mhdlc integer default (mandated by Task 24).
+  const OracleResult arithmetic = oracle.query(
+      "assign o = a + b;\n",
+      {{"a", WidthExpr::unknown()},
+       {"b", WidthExpr::unknown()},
+       {"o", WidthExpr::unknown()}});
+  INFO(arithmetic.error);
+  REQUIRE(arithmetic.ok);
+  CHECK(arithmetic.widths.at("a") == 32);
+  CHECK(arithmetic.widths.at("b") == 32);
+  CHECK(arithmetic.widths.at("o") == 32);
+  CHECK(arithmetic.expressionEvidence >= 1);
+
+  // Bitwise operators keep the legacy max-of-operands width, which is the
+  // 1-bit default when both operands are unresolved.
+  const OracleResult bitwise = oracle.query(
+      "assign o = a & b;\n",
+      {{"a", WidthExpr::unknown()},
+       {"b", WidthExpr::unknown()},
+       {"o", WidthExpr::unknown()}});
+  INFO(bitwise.error);
+  REQUIRE(bitwise.ok);
+  CHECK(bitwise.widths.at("a") == 1);
+  CHECK(bitwise.widths.at("b") == 1);
+  CHECK(bitwise.widths.at("o") == 1);
+
+  // A declared width context-widens unresolved operands.
+  const OracleResult widened = oracle.query(
+      "logic [7:0] i;\nassign o = i + 1'b0;\n",
+      {{"o", WidthExpr::unknown()}});
+  INFO(widened.error);
+  REQUIRE(widened.ok);
+  CHECK(widened.widths.at("o") == 8);
+
+  // No expression evidence means the 1-bit default survives.
+  const OracleResult sink = oracle.query("", {{"clk", WidthExpr::unknown()}});
+  INFO(sink.error);
+  REQUIRE(sink.ok);
+  CHECK(sink.widths.at("clk") == 1);
+}
+
+TEST_CASE("unconstrained signals keep the legacy one-bit width",
+          "[infer][oracle]") {
+  MetaHDLParser parser(
+      "ff clk, rst_n;\n"
+      "  q_ff, d;\n"
+      "  r_ff, d, 1'b0;\n"
+      "endff\n",
+      "oracle_ff_widths.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "ff_widths", fixture.db());
+
+  for (const std::string_view name : {"clk", "rst_n", "q_ff", "d", "r_ff"}) {
+    INFO(name);
+    REQUIRE(inferred.findSignal(name));
+    // Clocks/resets/ff data carry no width evidence beyond the scalar default.
+    CHECK(inferred.findSignal(name)->width.constantValue() == 1);
+    CHECK_FALSE(inferred.findSignal(name)->widthExplicit);
+  }
+}
+
+TEST_CASE("procedural expressions widen data but not sensitivity signals",
+          "[infer][oracle]") {
+  MetaHDLParser parser(
+      "input [7:0] d;\n"
+      "always_ff @(posedge clk) begin\n"
+      "  q <= d;\n"
+      "end\n",
+      "oracle_always_ff.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "always_ff_widths", fixture.db());
+
+  REQUIRE(inferred.findSignal("q"));
+  CHECK(inferred.findSignal("q")->width.constantValue() == 8);
+  REQUIRE(inferred.findSignal("clk"));
+  CHECK(inferred.findSignal("clk")->width.constantValue() == 1);
 }
