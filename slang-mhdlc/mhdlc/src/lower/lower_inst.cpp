@@ -147,7 +147,7 @@ std::string parameterOverrides(const infer::InferredInstance& instance) {
 } // namespace
 
 void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
-                         std::string_view instanceName) {
+                         std::string_view instanceName, const EmitContext& ctx) {
   if (!instance.moduleFound) {
     throw LowerError(Diagnostic{"mhdl::lower.unknown-module",
                                 "module '" + instance.moduleName +
@@ -159,14 +159,23 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
   // M1 interface limitation: only explicit `.port(if_instance)` connections
   // are supported. There is no same-name auto-matching for interface ports and
   // no modport validation (M2); W3 leaves an unconnected interface port without
-  // a resolved interface instance, so it prints as `.port()`.
+  // a resolved interface instance, so it prints as `.port()`. Verilog-2001 has
+  // no interfaces at all, so those connections are a fatal diagnostic instead.
   //
   // Legacy mhdlc prints connections in the alphabetical order of its port map,
   // independent of the module's declaration order.
   std::vector<const infer::InstanceConnection*> connections;
   connections.reserve(instance.connections.size());
-  for (const auto& connection : instance.connections)
+  for (const auto& connection : instance.connections) {
+    if (ctx.verilog() && connection.direction == mhdlc::PortDir::Interface) {
+      throw LowerError(Diagnostic{
+          "mhdl::verilog-unsupported",
+          "interface connection '" + instance.moduleName + "." +
+              connection.portName + "' cannot be represented in Verilog-2001",
+          connection.location});
+    }
     connections.push_back(&connection);
+  }
   std::stable_sort(connections.begin(), connections.end(),
                    [](const infer::InstanceConnection* a,
                       const infer::InstanceConnection* b) {

@@ -36,7 +36,60 @@ std::string forcedRange(const infer::WidthExpr& width, bool force) {
   return range;
 }
 
-std::string portDeclaration(const infer::InferredPort& port, const Options& opt) {
+/// Verilog-2001 signing suffix for a declared signal. `unsigned` is the
+/// default and is omitted; `signed` must be kept or the declared range would
+/// silently change meaning.
+std::string verilogSigning(const infer::InferredModule& inferred, std::string_view name) {
+  const infer::DeclIR* decl = inferred.ir.findDecl(name);
+  if (!decl || !decl->type)
+    return {};
+  const slang::parsing::Token signing = [&decl]() -> slang::parsing::Token {
+    using namespace slang::syntax;
+    if (decl->type->kind == SyntaxKind::ImplicitType)
+      return decl->type->as<ImplicitTypeSyntax>().signing;
+    if (IntegerTypeSyntax::isKind(decl->type->kind))
+      return decl->type->as<IntegerTypeSyntax>().signing;
+    return {};
+  }();
+  if (!signing.isMissing() && signing.valueText() == "signed")
+    return " signed";
+  return {};
+}
+
+/// Verilog-2001 port declaration: the port list stays non-ANSI (names only,
+/// legacy structure), so the direction and the net/variable type are declared
+/// here. Outputs written by procedural blocks must be `reg`; everything a
+/// Verilog-2001 port can be otherwise is a `wire`.
+std::string verilogPortDeclaration(const infer::InferredPort& port, const Options& opt,
+                                   const infer::InferredModule& inferred) {
+  const mhdlc::PortInfo& info = port.info;
+  std::string text(directionKeyword(info.dir));
+  text += ' ';
+  const bool proceduralOutput =
+      info.dir == mhdlc::PortDir::Output &&
+      port.driverKind == infer::DriverKind::Procedural;
+  text += proceduralOutput ? "reg" : "wire";
+  text += verilogSigning(inferred, port.name);
+  std::string range = info.widthExpr;
+  if (range.empty() && opt.forceWidthOutput)
+    range = "0:0";
+  if (!range.empty()) {
+    text += " [";
+    text += range;
+    text += ']';
+  }
+  text += ' ';
+  text += info.name;
+  text += ';';
+  return text;
+}
+
+std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
+                            const infer::InferredModule& inferred,
+                            const EmitContext& ctx) {
+  if (ctx.verilog())
+    return verilogPortDeclaration(port, opt, inferred);
+
   const mhdlc::PortInfo& info = port.info;
   if (info.dir == mhdlc::PortDir::Interface) {
     std::string text;
@@ -116,12 +169,18 @@ void appendTypeParameters(std::string& out, const infer::InferredModule& inferre
 
 void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
                         const slang::syntax::MetaHDLModuleSyntax& unit,
-                        const Options& opt, const std::vector<DeclEntry>& extraDecls) {
+                        const Options& opt, const std::vector<DeclEntry>& extraDecls,
+                        const EmitContext& ctx) {
   // Parameters and localparams, in declaration order.
   bool anyParameter = false;
   std::vector<std::string> handledParams;
-  appendTypeParameters(out, inferred, unit, handledParams);
-  anyParameter = !handledParams.empty();
+  // `parameter type` has no Verilog-2001 spelling; lowerToVerilog rejects it
+  // before emission. Skipping the re-print here keeps a programming error from
+  // leaking invalid source.
+  if (!ctx.verilog()) {
+    appendTypeParameters(out, inferred, unit, handledParams);
+    anyParameter = !handledParams.empty();
+  }
 
   for (const auto& param : inferred.ir.params) {
     if (!param.defaultValue)
@@ -144,7 +203,7 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   auto ports = orderedPorts(inferred);
   if (!ports.empty()) {
     for (const auto* port : ports)
-      appendLine(out, kBodyIndent, portDeclaration(*port, opt));
+      appendLine(out, kBodyIndent, portDeclaration(*port, opt, inferred, ctx));
     appendBlankLine(out);
   }
 
@@ -154,7 +213,14 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   for (const auto& signal : inferred.signals) {
     if (signal.direction != mhdlc::PortDir::NonPort)
       continue;
-    std::string text = "logic";
+    std::string text;
+    if (ctx.verilog()) {
+      text = signal.driverKind == infer::DriverKind::Procedural ? "reg" : "wire";
+      text += verilogSigning(inferred, signal.name);
+    }
+    else {
+      text = "logic";
+    }
     const std::string range = forcedRange(signal.width, opt.forceWidthOutput);
     if (!range.empty()) {
       text += " [";

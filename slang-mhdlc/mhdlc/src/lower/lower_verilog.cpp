@@ -1,0 +1,588 @@
+// Verilog-2001 lowering (W4b2, Task 32).
+//
+// The module skeleton, ff/fsm blocks, instances and declarations are produced
+// by the shared emitter (lower.cpp and friends) with a Dialect tag. This file
+// owns the two Verilog-only responsibilities:
+//   1. rejecting constructs that Verilog-2001 cannot represent, before any
+//      output is produced (`mhdl::verilog-unsupported`), and
+//   2. re-printing unmodified CST members with the SV-only constructs
+//      translated (`always_comb`, `always_ff`, local `logic`, case modifiers).
+//
+// Nothing here changes the SystemVerilog path.
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "mhdlc/infer/ir.hh"
+#include "mhdlc/lower/lower.hh"
+#include "mhdlc/lower/lower_internal.hh"
+#include "slang/parsing/TokenKind.h"
+#include "slang/syntax/AllSyntax.h"
+
+namespace mhdlc::lower {
+
+namespace {
+
+using namespace slang::syntax;
+
+/// Reports input that has no Verilog-2001 spelling. Lowering returns text, so
+/// a throw is what "no output emitted" means to the caller.
+[[noreturn]] void unsupported(std::string message, slang::SourceLocation location) {
+  throw LowerError(
+      Diagnostic{"mhdl::verilog-unsupported", std::move(message), location});
+}
+
+std::string describe(const SyntaxNode& node) { return infer::printCompact(node); }
+
+/// True when @a type is a packed vector declaration that Verilog-2001 can spell
+/// with `wire`/`reg` plus the width already carried by width inference.
+///
+/// Accepted: implicit types and `logic`/`reg` (with at most one packed
+/// dimension, the range that the emitter prints). Everything else - `bit`,
+/// `int`, `integer`, named/struct/enum/union types and multi-dimensional packed
+/// arrays - either has no exact Verilog-2001 equivalent or would be silently
+/// truncated, so it is rejected instead.
+bool isVerilogVectorType(const DataTypeSyntax& type) {
+  if (type.kind == SyntaxKind::ImplicitType)
+    return type.as<ImplicitTypeSyntax>().dimensions.size() <= 1;
+  if (!IntegerTypeSyntax::isKind(type.kind))
+    return false;
+  const auto& integer = type.as<IntegerTypeSyntax>();
+  const std::string_view keyword = integer.keyword.valueText();
+  if (keyword != "logic" && keyword != "reg")
+    return false;
+  return integer.dimensions.size() <= 1;
+}
+
+/// Types that can stay verbatim inside an unmodified member. Verilog-2001 has
+/// integer/time/real/realtime and the 4-state vector types; SV-only atoms
+/// (`bit`, `byte`, `int`, `string`, ...) are rejected.
+bool isVerilogNativeType(const DataTypeSyntax& type) {
+  if (type.kind == SyntaxKind::ImplicitType)
+    return type.as<ImplicitTypeSyntax>().dimensions.size() <= 1;
+  if (IntegerTypeSyntax::isKind(type.kind)) {
+    const auto& integer = type.as<IntegerTypeSyntax>();
+    const std::string_view keyword = integer.keyword.valueText();
+    if (keyword != "logic" && keyword != "reg" && keyword != "integer" &&
+        keyword != "time")
+      return false;
+    return integer.dimensions.size() <= 1;
+  }
+  if (KeywordTypeSyntax::isKind(type.kind)) {
+    const std::string_view keyword = type.as<KeywordTypeSyntax>().keyword.valueText();
+    return keyword == "real" || keyword == "realtime";
+  }
+  return false;
+}
+
+bool isUnnamedBlockDeclaration(const SyntaxNode& node) {
+  const SyntaxNode* parent = node.parent;
+  if (!parent || !BlockStatementSyntax::isKind(parent->kind))
+    return false;
+  return parent->as<BlockStatementSyntax>().blockName == nullptr;
+}
+
+/// Rejects SV-only syntax nested anywhere inside a member that would otherwise
+/// be printed as-is. Called for unmodified members and for the synthesized
+/// blocks' expressions, so nothing invalid reaches the output.
+void scanVerilogSyntax(const SyntaxNode& node) {
+  // `KeywordType` and `IntegerType` are groups of SyntaxKinds, so they are
+  // checked through their isKind predicates rather than a switch.
+  if (KeywordTypeSyntax::isKind(node.kind)) {
+    if (!isVerilogNativeType(node.as<DataTypeSyntax>()))
+      unsupported("type '" + describe(node) + "' cannot be represented in Verilog-2001",
+                  node.getFirstToken().location());
+    return;
+  }
+  if (IntegerTypeSyntax::isKind(node.kind)) {
+    if (!isVerilogNativeType(node.as<DataTypeSyntax>()))
+      unsupported("type '" + describe(node) + "' cannot be represented in Verilog-2001",
+                  node.getFirstToken().location());
+    // Packed dimensions are expressions and still need scanning.
+    for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+      if (const SyntaxNode* child = node.childNode(i))
+        scanVerilogSyntax(*child);
+    }
+    return;
+  }
+
+  switch (node.kind) {
+    case SyntaxKind::TypedefDeclaration:
+      unsupported("typedef '" + describe(node) + "' cannot be represented in Verilog-2001",
+                  node.getFirstToken().location());
+    case SyntaxKind::StructType:
+    case SyntaxKind::UnionType:
+      unsupported("struct/union type cannot be represented in Verilog-2001",
+                  node.getFirstToken().location());
+    case SyntaxKind::EnumType:
+      unsupported("enum type cannot be represented in Verilog-2001",
+                  node.getFirstToken().location());
+    case SyntaxKind::NamedType:
+      unsupported("user-defined type '" + describe(node) +
+                      "' cannot be represented in Verilog-2001",
+                  node.getFirstToken().location());
+    case SyntaxKind::ClassDeclaration:
+    case SyntaxKind::InterfaceDeclaration:
+    case SyntaxKind::ModportDeclaration:
+    case SyntaxKind::PackageImportDeclaration:
+    case SyntaxKind::PackageExportDeclaration:
+    case SyntaxKind::VirtualInterfaceType:
+    case SyntaxKind::TypeReference:
+    case SyntaxKind::ConcurrentAssertionMember:
+    case SyntaxKind::ImmediateAssertionMember:
+    case SyntaxKind::PropertyDeclaration:
+    case SyntaxKind::SequenceDeclaration:
+    case SyntaxKind::CovergroupDeclaration:
+    case SyntaxKind::AssertPropertyStatement:
+    case SyntaxKind::ExpectPropertyStatement:
+    case SyntaxKind::RestrictPropertyStatement:
+    case SyntaxKind::ImmediateAssertStatement:
+    case SyntaxKind::RandCaseStatement:
+    case SyntaxKind::RandSequenceStatement:
+    case SyntaxKind::ForeachLoopStatement:
+    case SyntaxKind::DoWhileStatement:
+    case SyntaxKind::AssignmentPatternExpression:
+    case SyntaxKind::SimpleAssignmentPattern:
+    case SyntaxKind::StructuredAssignmentPattern:
+    case SyntaxKind::ReplicatedAssignmentPattern:
+    case SyntaxKind::StreamingConcatenationExpression:
+    case SyntaxKind::InsideExpression:
+    case SyntaxKind::TaggedUnionExpression:
+    case SyntaxKind::NewArrayExpression:
+    case SyntaxKind::NewClassExpression:
+    case SyntaxKind::ArrayOrRandomizeMethodExpression:
+    case SyntaxKind::CopyClassExpression:
+    case SyntaxKind::NullLiteralExpression:
+      unsupported("'" + std::string(node.getFirstToken().valueText()) +
+                      "' cannot be represented in Verilog-2001",
+                  node.getFirstToken().location());
+    case SyntaxKind::ImplicitType: {
+      if (!isVerilogNativeType(node.as<DataTypeSyntax>()))
+        unsupported("multi-dimensional packed array '" + describe(node) +
+                        "' cannot be represented in Verilog-2001",
+                    node.getFirstToken().location());
+      break;
+    }
+    case SyntaxKind::CastExpression:
+    case SyntaxKind::SignedCastExpression:
+      unsupported("a type cast has no Verilog-2001 spelling", node.getFirstToken().location());
+    case SyntaxKind::UnbasedUnsizedLiteralExpression:
+      unsupported("the unbased unsized literal '" +
+                      std::string(node.getFirstToken().valueText()) +
+                      "' has no Verilog-2001 spelling",
+                  node.getFirstToken().location());
+    case SyntaxKind::ScopedName: {
+      auto& scoped = node.as<ScopedNameSyntax>();
+      if (scoped.separator.kind == slang::parsing::TokenKind::DoubleColon)
+        unsupported("a package/class scoped name has no Verilog-2001 spelling",
+                    scoped.separator.location());
+      break;
+    }
+    case SyntaxKind::ConditionalStatement: {
+      auto& conditional = node.as<ConditionalStatementSyntax>();
+      const auto modifier = conditional.uniqueOrPriority.kind;
+      if (modifier == slang::parsing::TokenKind::UniqueKeyword ||
+          modifier == slang::parsing::TokenKind::PriorityKeyword) {
+        unsupported("a 'unique'/'priority' if modifier has no Verilog-2001 spelling",
+                    conditional.uniqueOrPriority.location());
+      }
+      break;
+    }
+    case SyntaxKind::FunctionPort: {
+      auto& port = node.as<FunctionPortSyntax>();
+      if (port.direction.kind == slang::parsing::TokenKind::OutputKeyword ||
+          port.direction.kind == slang::parsing::TokenKind::InOutKeyword) {
+        unsupported("a function output/inout port cannot be represented in Verilog-2001",
+                    port.direction.location());
+      }
+      break;
+    }
+    case SyntaxKind::PortDeclaration: {
+      // Non-ANSI subroutine ports are the only port declarations that survive
+      // into the output (module port declarations are synthesized). A Verilog
+      // function can only take inputs.
+      auto& port = node.as<PortDeclarationSyntax>();
+      const slang::parsing::Token direction =
+          port.header->kind == SyntaxKind::VariablePortHeader
+              ? port.header->as<VariablePortHeaderSyntax>().direction
+              : port.header->kind == SyntaxKind::NetPortHeader
+                    ? port.header->as<NetPortHeaderSyntax>().direction
+                    : slang::parsing::Token{};
+      if (direction.kind == slang::parsing::TokenKind::OutputKeyword ||
+          direction.kind == slang::parsing::TokenKind::InOutKeyword) {
+        for (const SyntaxNode* parent = node.parent; parent; parent = parent->parent) {
+          if (parent->kind != SyntaxKind::FunctionDeclaration)
+            continue;
+          if (parent->as<FunctionDeclarationSyntax>().prototype->keyword.kind ==
+              slang::parsing::TokenKind::FunctionKeyword) {
+            unsupported("a function output/inout port cannot be represented in "
+                        "Verilog-2001",
+                        direction.location());
+          }
+          break;
+        }
+      }
+      break;
+    }
+    case SyntaxKind::DataDeclaration:
+      if (isUnnamedBlockDeclaration(node))
+        unsupported("a declaration inside an unnamed procedural block is not legal "
+                    "Verilog-2001; name the block",
+                    node.getFirstToken().location());
+      break;
+    default:
+      break;
+  }
+
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const SyntaxNode* child = node.childNode(i))
+      scanVerilogSyntax(*child);
+  }
+}
+
+void validateVerilogDeclarations(const infer::InferredModule& inferred) {
+  for (const auto& signal : inferred.signals) {
+    const infer::DeclIR* decl = inferred.ir.findDecl(signal.name);
+    if (signal.direction == mhdlc::PortDir::Interface || (decl && decl->isInterface)) {
+      unsupported("interface port '" + signal.name +
+                      "' cannot be represented in Verilog-2001",
+                  signal.location);
+    }
+    if (decl && decl->type && !isVerilogVectorType(*decl->type)) {
+      unsupported("signal '" + signal.name + "' has type '" + describe(*decl->type) +
+                      "' that Verilog-2001 cannot represent exactly",
+                  decl->location);
+    }
+    if (decl && decl->declarator) {
+      if (!decl->declarator->dimensions.empty()) {
+        unsupported("signal '" + signal.name +
+                        "' has unpacked dimensions that Verilog-2001 cannot represent "
+                        "in this declaration",
+                    decl->location);
+      }
+      if (decl->declarator->initializer) {
+        unsupported("signal '" + signal.name +
+                        "' has a declaration initializer; Verilog-2001 has no variable "
+                        "initialization",
+                    decl->location);
+      }
+    }
+    if (signal.driverKind == infer::DriverKind::Mixed) {
+      unsupported("net '" + signal.name +
+                      "' is driven both procedurally and continuously; Verilog-2001 "
+                      "cannot declare it as wire or reg",
+                  signal.location);
+    }
+    const bool proceduralInput =
+        (signal.direction == mhdlc::PortDir::Input ||
+         signal.direction == mhdlc::PortDir::Inout) &&
+        signal.driverKind == infer::DriverKind::Procedural;
+    if (proceduralInput) {
+      unsupported("port '" + signal.name + "' is driven procedurally but is an " +
+                      (signal.direction == mhdlc::PortDir::Input ? "input" : "inout") +
+                      " port; Verilog-2001 cannot declare it",
+                  signal.location);
+    }
+  }
+}
+
+void validateVerilogParameters(const MetaHDLModuleSyntax& unit) {
+  for (const auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::ParameterDeclarationStatement)
+      continue;
+    auto& statement = member->as<ParameterDeclarationStatementSyntax>();
+    if (statement.parameter->kind != SyntaxKind::TypeParameterDeclaration)
+      continue;
+    const auto& typeParams =
+        statement.parameter->as<TypeParameterDeclarationSyntax>();
+    slang::SourceLocation location = statement.parameter->getFirstToken().location();
+    for (const auto* declarator : typeParams.declarators) {
+      if (declarator && !declarator->name.isMissing()) {
+        location = declarator->name.location();
+        break;
+      }
+    }
+    unsupported("type parameter '" + describe(*statement.parameter) +
+                    "' cannot be represented in Verilog-2001",
+                location);
+  }
+}
+
+/// Scans the expressions that the emitter synthesizes from ff/fsm blocks and
+/// instances. Their text does not pass through the unmodified-member printer,
+/// so the same unsupported-syntax rules are applied here.
+void validateVerilogBodies(const infer::InferredModule& inferred) {
+  for (const auto& block : inferred.ir.blocks) {
+    if (!block.syntax)
+      continue;
+    if (block.kind == infer::BlockIR::Kind::FF) {
+      auto& ff = block.syntax->as<MetaHDLFFStatementSyntax>();
+      for (const auto* item : ff.items) {
+        if (!item)
+          continue;
+        if (item->target)
+          scanVerilogSyntax(*item->target);
+        if (item->expr)
+          scanVerilogSyntax(*item->expr);
+        if (item->resetValue)
+          scanVerilogSyntax(*item->resetValue);
+      }
+    }
+    else if (block.kind == infer::BlockIR::Kind::FSM) {
+      auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
+      for (const auto* statement : fsm.statements) {
+        if (statement)
+          scanVerilogSyntax(*statement);
+      }
+      for (const auto* state : fsm.states) {
+        if (state && state->body)
+          scanVerilogSyntax(*state->body);
+      }
+    }
+  }
+
+  for (const auto& instance : inferred.instances) {
+    for (const auto& connection : instance.connections) {
+      if (connection.expr)
+        scanVerilogSyntax(*connection.expr);
+    }
+    if (instance.parameters)
+      scanVerilogSyntax(*instance.parameters);
+  }
+}
+
+void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
+                            const infer::InferredModule& inferred) {
+  validateVerilogDeclarations(inferred);
+  validateVerilogParameters(unit);
+  validateVerilogBodies(inferred);
+
+  for (const auto* member : unit.members) {
+    if (!member)
+      continue;
+    if (isSynthesizedMember(*member, inferred.ir) ||
+        isInstanceMember(inferred, *member))
+      continue;
+
+    switch (member->kind) {
+      case SyntaxKind::MetaHDLFFStatement:
+      case SyntaxKind::MetaHDLFSMStatement:
+      case SyntaxKind::MetaHDLFSMNCStatement:
+      case SyntaxKind::MetaHDLRawCode:
+        // Synthesized or explicitly raw output: checked above / user-owned.
+        continue;
+      case SyntaxKind::FinalBlock:
+        unsupported("a 'final' block has no Verilog-2001 spelling",
+                    member->getFirstToken().location());
+      case SyntaxKind::ContinuousAssign:
+      case SyntaxKind::AlwaysBlock:
+      case SyntaxKind::AlwaysCombBlock:
+      case SyntaxKind::AlwaysFFBlock:
+      case SyntaxKind::AlwaysLatchBlock:
+      case SyntaxKind::InitialBlock:
+      case SyntaxKind::FunctionDeclaration:
+      case SyntaxKind::TaskDeclaration:
+      case SyntaxKind::GenerateRegion:
+      case SyntaxKind::HierarchyInstantiation:
+      case SyntaxKind::GenvarDeclaration:
+        scanVerilogSyntax(*member);
+        continue;
+      default:
+        unsupported("module member '" +
+                        std::string(member->getFirstToken().valueText()) +
+                        "' cannot be translated to Verilog-2001",
+                    member->getFirstToken().location());
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CST re-printing
+// ---------------------------------------------------------------------------
+
+/// Where a `logic`/`reg` keyword appears. Local variables become `reg`;
+/// function return types and subroutine ports are variables already and must
+/// not carry a type keyword in Verilog-2001.
+enum class TypeContext { Variable, FunctionReturn, SubroutinePort };
+
+std::string tokenText(const slang::parsing::Token& token, const EmitContext& ctx,
+                      TypeContext typeContext) {
+  if (!ctx.verilog())
+    return std::string(token.rawText());
+
+  switch (token.kind) {
+    case slang::parsing::TokenKind::AlwaysCombKeyword:
+      return "always @*";
+    case slang::parsing::TokenKind::AlwaysFFKeyword:
+      return "always";
+    case slang::parsing::TokenKind::AlwaysLatchKeyword:
+      // Level-sensitive: `always @*` has the same simulation/synthesis
+      // behaviour as `always_latch`.
+      return "always @*";
+    case slang::parsing::TokenKind::LogicKeyword:
+      if (typeContext != TypeContext::Variable)
+        return {};
+      return "reg";
+    case slang::parsing::TokenKind::RegKeyword:
+      if (typeContext != TypeContext::Variable)
+        return {};
+      return std::string(token.rawText());
+    default:
+      return std::string(token.rawText());
+  }
+}
+
+void appendToken(std::string& out, const slang::parsing::Token& token,
+                 const EmitContext& ctx, TypeContext typeContext) {
+  for (const auto& trivia : token.trivia())
+    out += trivia.getRawText();
+  if (!token.isMissing())
+    out += tokenText(token, ctx, typeContext);
+}
+
+void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx,
+                TypeContext typeContext, std::string_view nsName);
+
+/// Prints a `goto T;` statement as `<nsName> = T;`, keeping the goto keyword's
+/// leading trivia so the replacement stays on its original line.
+void appendGotoReplacement(std::string& out, const MetaHDLGotoStatementSyntax& go,
+                           std::string_view nsName) {
+  for (const auto& trivia : go.keyword.trivia())
+    out += trivia.getRawText();
+  out += nsName;
+  out += " = ";
+  out += go.target.valueText();
+  out += ";";
+}
+
+/// Prints a case statement, applying the configured modifier policy to its
+/// optional `unique`/`priority` token.
+void appendCaseStatement(std::string& out, const CaseStatementSyntax& statement,
+                         const EmitContext& ctx, std::string_view nsName) {
+  const slang::parsing::Token modifier = statement.uniqueOrPriority;
+  for (uint32_t i = 0; i < statement.getChildCount(); ++i) {
+    if (const SyntaxNode* child = statement.childNode(i)) {
+      appendNode(out, *child, ctx, TypeContext::Variable, nsName);
+      continue;
+    }
+    const slang::parsing::Token token = statement.childToken(i);
+    if ((modifier.kind == slang::parsing::TokenKind::UniqueKeyword ||
+         modifier.kind == slang::parsing::TokenKind::PriorityKeyword) &&
+        token.kind == modifier.kind && token.location() == modifier.location()) {
+      for (const auto& trivia : token.trivia())
+        out += trivia.getRawText();
+      out += caseModifierText(token.rawText(), ctx.caseModifier());
+      continue;
+    }
+    appendToken(out, token, ctx, TypeContext::Variable);
+  }
+}
+
+void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx,
+                TypeContext typeContext, std::string_view nsName) {
+  // FSM state bodies replace `goto` with a next-state assignment (Task 29).
+  if (!nsName.empty() && node.kind == SyntaxKind::MetaHDLGotoStatement) {
+    appendGotoReplacement(out, node.as<MetaHDLGotoStatementSyntax>(), nsName);
+    return;
+  }
+
+  if (ctx.verilog()) {
+    if (node.kind == SyntaxKind::CaseStatement) {
+      appendCaseStatement(out, node.as<CaseStatementSyntax>(), ctx, nsName);
+      return;
+    }
+    if (node.kind == SyntaxKind::FunctionPrototype) {
+      // The return type is a variable declaration without a `logic`/`reg`
+      // keyword in Verilog-2001; its own tokens are printed with that context.
+      auto& prototype = node.as<FunctionPrototypeSyntax>();
+      for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+        if (const SyntaxNode* child = node.childNode(i)) {
+          appendNode(out, *child, ctx,
+                     child == prototype.returnType ? TypeContext::FunctionReturn
+                                                   : typeContext,
+                     nsName);
+          continue;
+        }
+        appendToken(out, node.childToken(i), ctx, typeContext);
+      }
+      return;
+    }
+    if (node.kind == SyntaxKind::FunctionPort) {
+      auto& port = node.as<FunctionPortSyntax>();
+      for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+        if (const SyntaxNode* child = node.childNode(i)) {
+          appendNode(out, *child, ctx,
+                     child == port.dataType ? TypeContext::SubroutinePort
+                                            : typeContext,
+                     nsName);
+          continue;
+        }
+        appendToken(out, node.childToken(i), ctx, typeContext);
+      }
+      return;
+    }
+    if (node.kind == SyntaxKind::PortDeclaration) {
+      // Non-ANSI subroutine port: `logic`/`reg` have no Verilog-2001 spelling
+      // in a task/function port declaration, so drop the variable keyword.
+      auto& port = node.as<PortDeclarationSyntax>();
+      for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+        if (const SyntaxNode* child = node.childNode(i)) {
+          appendNode(out, *child, ctx,
+                     child == port.header ? TypeContext::SubroutinePort
+                                          : typeContext,
+                     nsName);
+          continue;
+        }
+        appendToken(out, node.childToken(i), ctx, typeContext);
+      }
+      return;
+    }
+  }
+
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const SyntaxNode* child = node.childNode(i)) {
+      appendNode(out, *child, ctx, typeContext, nsName);
+      continue;
+    }
+    appendToken(out, node.childToken(i), ctx, typeContext);
+  }
+}
+
+} // namespace
+
+std::string caseModifierText(std::string_view modifier, CaseModifier policy) {
+  switch (policy) {
+    case CaseModifier::Propagate:
+      return std::string(modifier);
+    case CaseModifier::Macro:
+      return "`NO_UNIQUE " + std::string(modifier);
+    case CaseModifier::Eliminate:
+      return {};
+  }
+  return {};
+}
+
+std::string dialectText(const SyntaxNode& node, const EmitContext& ctx) {
+  if (!ctx.verilog())
+    return syntaxText(node);
+  std::string out;
+  appendNode(out, node, ctx, TypeContext::Variable, {});
+  return out;
+}
+
+std::string dialectTextWithGoto(const SyntaxNode& node, std::string_view nsName,
+                                const EmitContext& ctx) {
+  std::string out;
+  appendNode(out, node, ctx, TypeContext::Variable, nsName);
+  return out;
+}
+
+std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
+                           const infer::InferredModule& inferred,
+                           const Options& opt) {
+  validateVerilogSupport(unit, inferred);
+  return lowerModule(unit, inferred, EmitContext{Dialect::Verilog2001, opt});
+}
+
+} // namespace mhdlc::lower

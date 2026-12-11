@@ -59,61 +59,14 @@ std::string stripFirstTriviaLine(const slang::parsing::Token& firstToken,
   return std::string(text);
 }
 
-/// Prints a `goto T;` statement as `<nsName> = T;`, keeping the goto keyword's
-/// leading trivia so the replacement stays on its original line.
-void appendGotoReplacement(const slang::syntax::MetaHDLGotoStatementSyntax& go,
-                           std::string_view nsName, std::string& out) {
-  for (const auto& trivia : go.keyword.trivia())
-    out += trivia.getRawText();
-  out += nsName;
-  out += " = ";
-  out += go.target.valueText();
-  out += ";";
-}
-
-/// Prints @a node preserving its original layout, replacing every `goto T;`
-/// with `<nsName> = T;` (Task 29: goto -> next-state assignment).
-void appendWithGotoSubstitution(const slang::syntax::SyntaxNode& node,
-                                std::string_view nsName, std::string& out) {
-  using namespace slang::syntax;
-  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
-    if (const SyntaxNode* child = node.childNode(i)) {
-      if (child->kind == SyntaxKind::MetaHDLGotoStatement) {
-        appendGotoReplacement(child->as<MetaHDLGotoStatementSyntax>(), nsName, out);
-        continue;
-      }
-      appendWithGotoSubstitution(*child, nsName, out);
-      continue;
-    }
-    const slang::parsing::Token token = node.childToken(i);
-    for (const auto& trivia : token.trivia())
-      out += trivia.getRawText();
-    if (!token.isMissing())
-      out += token.rawText();
-  }
-}
-
-std::string textWithGotoSubstitution(const slang::syntax::SyntaxNode& node,
-                                     std::string_view nsName) {
-  std::string out;
-  // A state body can be a bare goto statement rather than a begin/end block.
-  if (node.kind == slang::syntax::SyntaxKind::MetaHDLGotoStatement) {
-    appendGotoReplacement(node.as<slang::syntax::MetaHDLGotoStatementSyntax>(), nsName,
-                          out);
-    return out;
-  }
-  appendWithGotoSubstitution(node, nsName, out);
-  return out;
-}
-
 void appendStateCaseItem(std::string& out, const slang::syntax::MetaHDLFSMStateSyntax& state,
                          std::string_view nsName, const std::string& csName, int indent,
-                         std::string_view trailingComment) {
+                         std::string_view trailingComment, const EmitContext& ctx) {
   std::string body;
   // The state body is printed with its own begin/end; the first line is placed
   // after the case label, so the closing end must line up with the label (one
   // level under it is the block content).
-  appendReindented(body, indent, textWithGotoSubstitution(*state.body, nsName));
+  appendReindented(body, indent, dialectTextWithGoto(*state.body, nsName, ctx));
 
   const std::string label =
       csName + "[_" + std::string(state.label.valueText()) + "_]";
@@ -138,12 +91,18 @@ void appendStateCaseItem(std::string& out, const slang::syntax::MetaHDLFSMStateS
 } // namespace
 
 void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
-                            std::vector<DeclEntry>& out) {
+                            std::vector<DeclEntry>& out, const EmitContext& ctx) {
   const size_t states = fsm.states.size();
   if (states == 0)
     return;
   const std::string range = stateRange(states);
   std::string name(fsm.name.valueText());
+  // Verilog-2001 has neither `const` nor a typed constant declaration. The
+  // one-hot states become vector localparams and the state indices integer
+  // localparams, both of which are elaboration-time constants.
+  const std::string stateKeyword = ctx.verilog() ? "localparam " : "const logic ";
+  const std::string indexKeyword = ctx.verilog() ? "localparam integer " : "const int ";
+  const std::string regKeyword = ctx.verilog() ? "reg " : "logic ";
 
   for (size_t i = 0; i < states; ++i) {
     const auto* state = fsm.states[i];
@@ -151,20 +110,20 @@ void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
       continue;
     const std::string stateName(state->label.valueText());
     out.push_back(DeclEntry{
-        stateName, "const logic [" + range + "] " + stateName + " = " +
+        stateName, stateKeyword + "[" + range + "] " + stateName + " = " +
                        std::to_string(states) + "'b" + oneHotBits(states, i) + ";"});
     out.push_back(DeclEntry{"_" + stateName + "_",
-                            "const int _" + stateName + "_ = " + std::to_string(i) + ";"});
+                            indexKeyword + "_" + stateName + "_ = " + std::to_string(i) + ";"});
   }
 
   out.push_back(DeclEntry{name + "_cs",
-                          "logic [" + range + "] " + name + "_cs;"});
+                          regKeyword + "[" + range + "] " + name + "_cs;"});
   out.push_back(DeclEntry{name + "_ns",
-                          "logic [" + range + "] " + name + "_ns;"});
+                          regKeyword + "[" + range + "] " + name + "_ns;"});
 }
 
 void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
-                    const infer::ModuleIR& ir, size_t order) {
+                    const infer::ModuleIR& ir, size_t order, const EmitContext& ctx) {
   const size_t states = fsm.states.size();
   if (states == 0)
     return;
@@ -193,7 +152,8 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
             ? std::string(fsm.states[0]->label.valueText())
             : std::string();
     std::string headerLine =
-        "always_ff @(posedge " + clock + " or negedge " + reset + ")";
+        (ctx.verilog() ? "always @(posedge " : "always_ff @(posedge ") + clock +
+        " or negedge " + reset + ")";
     appendTrailingComment(headerLine, headerComment);
     appendLine(out, kBodyIndent, headerLine);
     appendLine(out, kBodyIndent * 2, "if (!" + reset + ") begin");
@@ -208,7 +168,7 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
 
   // Combinational part: prologue statements, then a unique case over the
   // one-hot current-state register.
-  std::string combHeader = "always_comb begin";
+  std::string combHeader = ctx.verilog() ? "always @* begin" : "always_comb begin";
   if (nonSequential)
     appendTrailingComment(combHeader, headerComment);
   appendLine(out, kBodyIndent, combHeader);
@@ -218,7 +178,7 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
     const auto* statement = fsm.statements[i];
     if (!statement)
       continue;
-    std::string text = textWithGotoSubstitution(*statement, nsName);
+    std::string text = dialectTextWithGoto(*statement, nsName, ctx);
     // The first line of a statement's text is the remainder of the previous
     // source line: for the first statement that is the fsm header's same-line
     // comment (emitted on the always_comb/always_ff line), and for every later
@@ -240,7 +200,9 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
     out += rendered;
   }
 
-  appendLine(out, kBodyIndent * 2, "unique case (1'b1)");
+  const std::string casePrefix = caseModifierText("unique", ctx.caseModifier());
+  appendLine(out, kBodyIndent * 2,
+             casePrefix.empty() ? "case (1'b1)" : casePrefix + " case (1'b1)");
   for (size_t i = 0; i < fsm.states.size(); ++i) {
     const auto* state = fsm.states[i];
     if (!state || !state->body)
@@ -250,7 +212,7 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
     appendLeadingComments(out, kBodyIndent * 3, state->label,
                           /* skipFirstLine */ true);
     appendStateCaseItem(out, *state, nsName, csName, kBodyIndent * 3,
-                        sameLineTrailingComment(tokenAfterState(fsm, i)));
+                        sameLineTrailingComment(tokenAfterState(fsm, i)), ctx);
   }
   appendLine(out, kBodyIndent * 3,
              "default: " + nsName + " = " + std::to_string(states) + "'hX;");

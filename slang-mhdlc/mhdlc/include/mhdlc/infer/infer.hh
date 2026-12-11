@@ -15,6 +15,23 @@
 
 namespace mhdlc::infer {
 
+/// How a signal is driven. W4b2 (Verilog-2001 output) uses it to choose
+/// between `wire` and `reg`; the SystemVerilog emitter ignores it.
+enum class DriverKind {
+  /// No driver at all (input ports, unused outputs).
+  None,
+  /// Only continuous assignments or instance output/inout connections, which
+  /// require a net.
+  Continuous,
+  /// Only procedural blocks (always/initial/final), ff/fsm blocks or
+  /// subroutine bodies, which require a variable.
+  Procedural,
+  /// Both kinds. Verilog-2001 has no type that can be both a wire and a reg,
+  /// so W4b2 reports `mhdl::verilog-unsupported` instead of emitting invalid
+  /// code.
+  Mixed,
+};
+
 /// A module-level signal after direction (and later width) inference.
 struct InferredSignal {
   std::string name;
@@ -29,6 +46,8 @@ struct InferredSignal {
   bool widthExplicit = false;
   bool explicitDirection = false;
   bool isInterface = false;
+  /// Driver kind from the net graph (W4b2 wire/reg classification).
+  DriverKind driverKind = DriverKind::None;
   slang::SourceLocation location;
 };
 
@@ -38,6 +57,8 @@ struct InferredPort {
   mhdlc::PortInfo info;
   std::vector<std::string> drivers;
   std::vector<std::string> sinks;
+  /// Driver kind copied from the matching InferredSignal.
+  DriverKind driverKind = DriverKind::None;
 };
 
 /// One MetaHDL instance after W3 connection-rule expansion.

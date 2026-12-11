@@ -179,13 +179,17 @@ TEST_CASE("unmodified body members and rawcode pass through", "[lower][skeleton]
   CHECK(test::elaborationError(sv).empty());
 }
 
-TEST_CASE("lowerToVerilog is not implemented in W4a", "[lower][skeleton]") {
-  test::MetaHDLParser parser("input i;\nassign o = i;\n", "verilog.mhdl");
+TEST_CASE("lowerToVerilog emits Verilog-2001 for the same inferred module",
+          "[lower][skeleton]") {
+  test::MetaHDLParser parser("input i;\noutput o;\nassign o = i;\n", "verilog.mhdl");
   test::InferFixture fixture;
   auto& module = parser.module();
   auto inferred = infer::inferModule(module, "verilog", fixture.db());
   INFO(test::diagnosticSummary(inferred.diagnostics));
   REQUIRE(test::unexpectedDiagnostics(inferred.diagnostics).empty());
-  CHECK_THROWS_AS(lower::lowerToVerilog(module, inferred, Options{}),
-                  std::runtime_error);
+  const std::string verilog = lower::lowerToVerilog(module, inferred, Options{});
+  CHECK(verilog.find("   input wire i;") != std::string::npos);
+  CHECK(verilog.find("   output wire o;") != std::string::npos);
+  CHECK(verilog.find("logic") == std::string::npos);
+  CHECK(test::elaborationError(verilog, "verilog.v").empty());
 }

@@ -736,6 +736,46 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       graph.inferDirections(result.ir.decls, result.portCheck);
   appendDiagnostics(result.diagnostics, directions.diagnostics);
 
+  // Classify every driver site for W4b2's wire/reg choice. Procedural sites are
+  // the syntax nodes of blocks whose body executes procedurally (always,
+  // initial, final, ff, fsm) and of function/task bodies; every other site is a
+  // continuous assignment expression or an instance, which drives a net.
+  std::set<const void*> proceduralSites;
+  for (const auto& block : result.ir.blocks) {
+    if (!block.syntax)
+      continue;
+    switch (block.kind) {
+      case BlockIR::Kind::Always:
+      case BlockIR::Kind::Initial:
+      case BlockIR::Kind::Final:
+      case BlockIR::Kind::FF:
+      case BlockIR::Kind::FSM:
+        proceduralSites.insert(block.syntax);
+        break;
+      default:
+        break;
+    }
+  }
+  for (const auto& subroutine : result.ir.subroutines) {
+    if (subroutine.syntax)
+      proceduralSites.insert(subroutine.syntax);
+  }
+  auto classifyDrivers = [&](const NetGraph::Node* node) {
+    if (!node || node->driverSites.empty())
+      return DriverKind::None;
+    bool procedural = false;
+    bool continuous = false;
+    for (const void* site : node->driverSites) {
+      if (proceduralSites.contains(site))
+        procedural = true;
+      else
+        continuous = true;
+    }
+    if (procedural && continuous)
+      return DriverKind::Mixed;
+    return procedural ? DriverKind::Procedural : DriverKind::Continuous;
+  };
+
   result.iface.name = moduleName;
   for (const auto& param : result.ir.params) {
     ParamInfo info;
@@ -763,6 +803,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       signal.drivers = locationList(node->drivers);
       signal.sinks = locationList(node->sinks);
     }
+    signal.driverKind = classifyDrivers(node);
     result.signals.push_back(std::move(signal));
   }
 
@@ -777,6 +818,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     port.info.widthExpr = widthRangeText(signal.width);
     port.drivers = signal.drivers;
     port.sinks = signal.sinks;
+    port.driverKind = signal.driverKind;
     if (decl) {
       if (decl->isInterface) {
         port.info.modport = decl->modport;

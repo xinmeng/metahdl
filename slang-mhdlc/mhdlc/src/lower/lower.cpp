@@ -80,8 +80,8 @@ std::vector<std::string> instanceOutputNames(const infer::InferredModule& inferr
 
 /// Members that are replaced by synthesized declarations or consumed by
 /// lowering. Everything else is emitted as an unmodified body member.
-bool isSynthesizedMember(const slang::syntax::MemberSyntax& member,
-                         const infer::ModuleIR& ir) {
+bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
+                             const infer::ModuleIR& ir) {
   using slang::syntax::SyntaxKind;
   switch (member.kind) {
     case SyntaxKind::PortDeclaration:
@@ -166,6 +166,16 @@ std::string endOfFileTrailingComment(const slang::syntax::MetaHDLModuleSyntax& u
 }
 
 } // namespace
+
+bool isSynthesizedMember(const slang::syntax::MemberSyntax& member,
+                         const infer::ModuleIR& ir) {
+  return isSynthesizedMemberImpl(member, ir);
+}
+
+bool isInstanceMember(const infer::InferredModule& inferred,
+                      const slang::syntax::MemberSyntax& member) {
+  return findInferredInstance(inferred, member).has_value();
+}
 
 /// The module header and the declaration section both carry one global
 /// alphabetical port list, matching the legacy mhdlc output: its ports live in
@@ -392,9 +402,9 @@ std::string fsmResetName(const infer::ModuleIR& ir,
   return effectiveControlName(ir, "reset", order, "reset_n");
 }
 
-std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
-                                 const infer::InferredModule& inferred,
-                                 const Options& opt) {
+std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
+                        const infer::InferredModule& inferred,
+                        const EmitContext& ctx) {
   std::string out;
   appendModuleHeader(out, inferred);
 
@@ -409,9 +419,9 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
          member->kind != slang::syntax::SyntaxKind::MetaHDLFSMNCStatement))
       continue;
     collectFsmDeclarations(member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
-                           extraDecls);
+                           extraDecls, ctx);
   }
-  appendDeclarations(out, inferred, unit, opt, extraDecls);
+  appendDeclarations(out, inferred, unit, ctx.options, extraDecls, ctx);
 
   const std::vector<std::string> instanceNames = instanceOutputNames(inferred);
 
@@ -421,7 +431,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
     const size_t memberOrder = fallbackOrder++;
     if (!member)
       continue;
-    if (isSynthesizedMember(*member, inferred.ir)) {
+    if (isSynthesizedMemberImpl(*member, inferred.ir)) {
       // A trailing comment after the previous output chunk is carried by this
       // consumed member's leading trivia. Attach it instead of dropping it
       // (e.g. `assign a = b; // note` followed by a declaration or `metahdl`).
@@ -457,7 +467,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
             member->getFirstToken().location()});
       }
       std::string body;
-      appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index]);
+      appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index], ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
       continue;
@@ -467,7 +477,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
       appendFfBlock(body, member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
-                    inferred.ir, block ? block->order : memberOrder);
+                    inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
       continue;
@@ -478,7 +488,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
       appendFsmBlock(body, member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
-                     inferred.ir, block ? block->order : memberOrder);
+                     inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
       continue;
@@ -495,7 +505,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
     // Unmodified member: print the CST with its original trivia. No
     // re-indentation and no injected blank lines; the next member's leading
     // trivia carries the original separation (Task 31 / spec 6.3).
-    std::string chunk = syntaxText(*member);
+    std::string chunk = dialectText(*member, ctx);
     if (firstChunk)
       chunk = std::string(stripLeadingNewlines(chunk));
     appendChunk(out, chunk, firstChunk);
@@ -512,9 +522,10 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   return out;
 }
 
-std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax&,
-                           const infer::InferredModule&, const Options&) {
-  throw std::runtime_error("lowerToVerilog is not implemented in W4a");
+std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
+                                 const infer::InferredModule& inferred,
+                                 const Options& opt) {
+  return lowerModule(unit, inferred, EmitContext{Dialect::SystemVerilog, opt});
 }
 
 } // namespace mhdlc::lower

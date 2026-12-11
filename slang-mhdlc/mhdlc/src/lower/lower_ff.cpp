@@ -35,7 +35,7 @@ void appendFfItem(std::string& out,
 } // namespace
 
 void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSyntax& ff,
-                   const infer::ModuleIR& ir, size_t order) {
+                   const infer::ModuleIR& ir, size_t order, const EmitContext& ctx) {
   const std::string clock = ffClockName(ir, ff, order);
   // W3 (net_graph.cpp:380-393) resolves a missing token independently: explicit
   // token first, then `metahdl clock/reset` in effect at the block, then the
@@ -50,7 +50,8 @@ void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSynt
   // Keep the comment that followed `ff clk, rst_n;` on the synthesized
   // sensitivity-list line (Task 31: lowered blocks keep their comments).
   std::string headerLine =
-      "always_ff @(posedge " + clock + " or negedge " + reset + ")";
+      (ctx.verilog() ? "always @(posedge " : "always_ff @(posedge ") + clock +
+      " or negedge " + reset + ")";
   appendTrailingComment(headerLine, headerComment);
   appendLine(out, kBodyIndent, headerLine);
 

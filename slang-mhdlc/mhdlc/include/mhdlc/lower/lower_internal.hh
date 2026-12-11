@@ -11,6 +11,21 @@
 
 namespace mhdlc::lower {
 
+/// Output language. W4a-W4b1 implemented the SystemVerilog dialect; W4b2 adds
+/// Verilog-2001. The emitter is shared: every dialect difference is selected
+/// from this value so the SV output stays byte-identical.
+enum class Dialect { SystemVerilog, Verilog2001 };
+
+/// Emission settings shared by the whole emitter. @c options must outlive the
+/// emission (it carries the case-modifier policy).
+struct EmitContext {
+  Dialect dialect = Dialect::SystemVerilog;
+  const Options& options;
+
+  bool verilog() const { return dialect == Dialect::Verilog2001; }
+  CaseModifier caseModifier() const { return options.caseModifier; }
+};
+
 /// One synthesized declaration line. Declarations are emitted sorted by
 /// @c sortKey, which mirrors mhdlc's alphabetical symbol table.
 struct DeclEntry {
@@ -45,6 +60,39 @@ std::string expressionText(const slang::syntax::ExpressionSyntax& expr);
 /// available to the lowering entry point, so tokens are printed with their
 /// raw text (the same result as SyntaxPrinter without a SourceManager).
 std::string syntaxText(const slang::syntax::SyntaxNode& node);
+
+/// Prints @a node for @a ctx.dialect, preserving trivia.
+///
+/// SystemVerilog delegates to `syntaxText` (the W4a-W4b1 byte-identical path).
+/// Verilog-2001 prints the same tokens with the SV-only constructs translated:
+/// `always_comb`/`always_latch` -> `always @*`, `always_ff` -> `always`, local
+/// `logic` -> `reg` (dropped for function return types and subroutine ports)
+/// and `unique`/`priority` case modifiers per the case-modifier policy.
+std::string dialectText(const slang::syntax::SyntaxNode& node, const EmitContext& ctx);
+
+/// Like dialectText, but replaces every `goto T;` with `<nsName> = T;`
+/// (Task 29 FSM lowering). Used for FSM prologue statements and state bodies.
+std::string dialectTextWithGoto(const slang::syntax::SyntaxNode& node,
+                                std::string_view nsName, const EmitContext& ctx);
+
+/// Applies the case-modifier policy to one `unique`/`priority` modifier:
+/// Propagate keeps it, Macro prefixes `` `NO_UNIQUE ``, Eliminate drops it.
+/// Returns the modifier phrase without a trailing space (empty for Eliminate);
+/// callers add the separation from the following `case` keyword.
+std::string caseModifierText(std::string_view modifier, CaseModifier policy);
+
+/// True when @a member is consumed by synthesized declarations/controls and
+/// must not be printed again (ports, nets, internal declarations and `metahdl`
+/// control/message/exit/parse statements). MetaHDL ff/fsm/rawcode/instance
+/// members are replaced by dedicated paths and are not covered here.
+bool isSynthesizedMember(const slang::syntax::MemberSyntax& member,
+                         const infer::ModuleIR& ir);
+
+/// True when @a member is an instance (dialect instance or a single-declarator
+/// data declaration naming a known module). Instances are expanded by Task 30
+/// rather than printed verbatim.
+bool isInstanceMember(const infer::InferredModule& inferred,
+                      const slang::syntax::MemberSyntax& member);
 
 /// Raw text of a token's leading trivia (comments, whitespace and newlines).
 std::string leadingTriviaText(const slang::parsing::Token& token);
@@ -89,29 +137,39 @@ std::string fsmClockName(const infer::ModuleIR& ir,
 std::string fsmResetName(const infer::ModuleIR& ir,
                          const slang::syntax::MetaHDLFSMStatementSyntax& fsm, size_t order);
 
-/// Appends the `always_ff` generated for an `ff-endff` block (Task 28).
+/// Appends the `always_ff` (SV) or `always` (Verilog) block generated for an
+/// `ff-endff` block (Task 28).
 void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSyntax& ff,
-                   const infer::ModuleIR& ir, size_t order);
+                   const infer::ModuleIR& ir, size_t order, const EmitContext& ctx);
 
 /// Appends the synthesized declarations of an FSM block: one-hot state
 /// constants, `_STATE_` indices and the `<name>_cs` / `<name>_ns` registers.
+/// Verilog-2001 uses `localparam` constants and `reg` state registers.
 void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
-                            std::vector<DeclEntry>& out);
+                            std::vector<DeclEntry>& out, const EmitContext& ctx);
 
 /// Appends the sequential (unless `fsm_nc`) and combinational parts of an FSM
 /// block (Task 29).
 void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
-                    const infer::ModuleIR& ir, size_t order);
+                    const infer::ModuleIR& ir, size_t order, const EmitContext& ctx);
 
 /// Appends one MetaHDL instance with every port connection expanded to an
 /// explicit `.port(expr)` (Task 30). Throws `LowerError` with
-/// `mhdl::lower.unknown-module` when the module was not resolved by ModuleDB.
+/// `mhdl::lower.unknown-module` when the module was not resolved by ModuleDB,
+/// and with `mhdl::verilog-unsupported` for interface connections in
+/// Verilog-2001 mode.
 void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
-                         std::string_view instanceName);
+                         std::string_view instanceName, const EmitContext& ctx);
 
 /// Appends parameters, port declarations and internal net declarations.
 void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
                         const slang::syntax::MetaHDLModuleSyntax& unit,
-                        const Options& opt, const std::vector<DeclEntry>& extraDecls);
+                        const Options& opt, const std::vector<DeclEntry>& extraDecls,
+                        const EmitContext& ctx);
+
+/// Shared module emitter used by both public entry points.
+std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
+                        const infer::InferredModule& inferred,
+                        const EmitContext& ctx);
 
 } // namespace mhdlc::lower

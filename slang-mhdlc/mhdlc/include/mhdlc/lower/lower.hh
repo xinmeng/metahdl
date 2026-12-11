@@ -15,8 +15,10 @@ namespace mhdlc::lower {
 ///
 /// Lowering produces text only, so input that cannot be lowered faithfully is
 /// reported by throwing `LowerError` instead of emitting unresolved source.
-/// `code` is a stable identifier of the form `mhdl::lower.<kind>`; W5 renders
-/// it through the slang diagnostic engine before writing output.
+/// `code` is a stable identifier of the form `mhdl::lower.<kind>` (or
+/// `mhdl::verilog-unsupported` for Verilog-2001 input that has no faithful
+/// translation); W5 renders it through the slang diagnostic engine before
+/// writing output.
 struct Diagnostic {
   std::string code;
   std::string message;
@@ -46,8 +48,18 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                                  const infer::InferredModule& inferred,
                                  const Options& opt);
 
-/// Verilog-2001 lowering. Implemented by W4b (Task 32); calling it in W4a
-/// throws std::runtime_error.
+/// Verilog-2001 lowering (Task 32).
+///
+/// Shares the SystemVerilog emitter and switches the dialect: `logic` becomes
+/// `wire`/`reg` by driver kind, `always_comb`/`always_ff` become `always`,
+/// FSM state constants become `localparam`s and `unique`/`priority` case
+/// modifiers follow `Options::caseModifier`.
+///
+/// Throws `LowerError` with code `mhdl::verilog-unsupported` (carrying the
+/// source location of the offending construct) before producing any output
+/// when the module uses a construct Verilog-2001 cannot represent faithfully
+/// (interface ports, user-defined types, mixed procedural/continuous drivers,
+/// unnamed-block declarations, and any member the emitter cannot translate).
 std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const infer::InferredModule& inferred,
                            const Options& opt);
