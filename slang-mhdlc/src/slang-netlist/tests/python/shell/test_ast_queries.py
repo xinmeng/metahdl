@@ -100,6 +100,26 @@ class AstQueryTest(unittest.TestCase):
         by_name = {item["name"]: item for item in params["params"]}
         self.assertIn("WIDTH", by_name)
 
+    def test_interface_ports(self):
+        session = DesignSession.build(
+            ["--allow-toplevel-iface-ports",
+             str(FIXTURES / "interface_port.sv")])
+        top_ports = {item["name"]: item for item in
+                     queries.ports(session, instance="top")["ports"]}
+        self.assertIsNone(top_ports["ext"]["direction"])
+        self.assertIsNone(top_ports["ext"]["width"])
+        self.assertIsNone(top_ports["ext"]["node"])
+        self.assertIn("bus_if", top_ports["ext"]["type"])
+        child_ports = {item["name"]: item for item in
+                       queries.ports(session,
+                                     instance="top.u_child")["ports"]}
+        self.assertIsNone(child_ports["bus"]["direction"])
+        conns = {item["port"]: item for item in
+                 queries.connections(session,
+                                     instance="top.u_child")["connections"]}
+        self.assertIsNone(conns["bus"]["direction"])
+        self.assertIsNotNone(conns["bus"]["iface"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -323,6 +323,19 @@ def _syntax_text(syntax_node):
     return printer.str()
 
 
+def _direction_name(port):
+    direction = getattr(port, "direction", None)
+    return None if direction is None else kind_name(direction)
+
+
+def _port_type_text(port):
+    type_obj = getattr(port, "type", None)
+    if type_obj is not None:
+        return _type_text(type_obj)
+    interface_def = getattr(port, "interfaceDef", None)
+    return None if interface_def is None else str(interface_def.name)
+
+
 def _is_empty_expression(expression):
     return expression is None or kind_name(expression.kind) == "EmptyArgument"
 
@@ -371,10 +384,10 @@ def ports(session, instance=None):
         items.append({
             "name": str(port.name),
             "path": path,
-            "direction": kind_name(port.direction),
+            "direction": _direction_name(port),
             "width": width,
             "bounds": bounds,
-            "type": _type_text(port.type),
+            "type": _port_type_text(port),
             "connected": not _is_empty_expression(expression),
             "node": None if port_node is None else node_ref(graph, port_node),
         })
@@ -434,17 +447,22 @@ def connections(session, instance=None):
         actual = None
         location = None
         if not _is_empty_expression(expression):
-            actual = _syntax_text(expression.syntax)
-            start = expression.sourceRange.start
-            location = {
-                "file": str(sm.getFileName(start)),
-                "line": sm.getLineNumber(start),
-                "column": sm.getColumnNumber(start),
-            }
+            syntax = expression.syntax
+            if syntax is not None:
+                actual = _syntax_text(syntax)
+                start = expression.sourceRange.start
+                if start:
+                    location = {
+                        "file": str(sm.getFileName(start)),
+                        "line": sm.getLineNumber(start),
+                        "column": sm.getColumnNumber(start),
+                    }
         iface_symbol = connection.ifaceConn[0]
+        if actual is None and iface_symbol is not None:
+            actual = str(iface_symbol.name)
         items.append({
             "port": str(connection.port.name),
-            "direction": kind_name(connection.port.direction),
+            "direction": _direction_name(connection.port),
             "actual": actual,
             "location": location,
             "iface": None if iface_symbol is None else str(iface_symbol.name),
