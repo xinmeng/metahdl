@@ -978,6 +978,11 @@ Trivia Preprocessor::parseBranchDirective(Token directive,
                 done = true;
             }
             else if (token.kind == TokenKind::Directive) {
+                // MetaHDL `if constructs participate in conditional nesting in
+                // .mhdl buffers so that skipped branches don't terminate early.
+                if (isMetaHDLBuffer() && isMetaHDLIfDirective(token))
+                    nestedDepth++;
+
                 switch (token.directiveKind()) {
                     case SyntaxKind::IfDefDirective:
                     case SyntaxKind::IfNDefDirective:

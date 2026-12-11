@@ -198,3 +198,103 @@ TEST_CASE("evalMetaHDLNumber public API", "[mhdl-pp]") {
   CHECK_FALSE(slang::parsing::evalMetaHDLNumber("1 +", macros, &err));
   CHECK_FALSE(slang::parsing::evalMetaHDLNumber("`undefined + 1", macros, &err));
 }
+
+//------------------------------------------------------------------------------
+// Task 11: `if / `else / `endif expression conditionals
+//------------------------------------------------------------------------------
+
+TEST_CASE("`if chooses branches from macro values", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`define WIDTH 64
+`if `WIDTH > 64
+big
+`else
+small
+`endif
+)",
+                            "if_else.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"small"});
+  CHECK(fixture.diagnostics().empty());
+
+  PreprocessFixture wide(R"(`define WIDTH 128
+`if `WIDTH > 64
+big
+`else
+small
+`endif
+)",
+                         "if_wide.mhdl");
+  CHECK(wide.rawTexts() == std::vector<std::string>{"big"});
+  CHECK(wide.diagnostics().empty());
+}
+
+TEST_CASE("`if nests", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`if 1
+A
+`if 0
+B
+`else
+C
+`endif
+D
+`endif
+)",
+                            "if_nested.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"A", "C", "D"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`if nests with slang `ifdef", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`define FOO
+`if 1
+`ifdef FOO
+X
+`endif
+`else
+Y
+`endif
+)",
+                            "if_ifdef.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"X"});
+  CHECK(fixture.diagnostics().empty());
+
+  PreprocessFixture skipped(R"(`ifdef UNDEFINED
+`if 1
+SHOULD_NOT_APPEAR
+`endif
+`endif
+VISIBLE
+)",
+                            "if_ifdef_skip.mhdl");
+  CHECK(skipped.rawTexts() == std::vector<std::string>{"VISIBLE"});
+  CHECK(skipped.diagnostics().empty());
+}
+
+TEST_CASE("`if supports expression functions", "[mhdl-pp]") {
+  PreprocessFixture fixture(R"(`if CEIL(LOG2(4)) == 2
+yes
+`endif
+`if MAX(2, 3) != 3
+no
+`endif
+)",
+                            "if_funcs.mhdl");
+  CHECK(fixture.rawTexts() == std::vector<std::string>{"yes"});
+  CHECK(fixture.diagnostics().empty());
+}
+
+TEST_CASE("`if reports a missing `endif", "[mhdl-pp]") {
+  PreprocessFixture fixture("`if 1\nA\n", "if_unclosed.mhdl");
+  // The unterminated construct is reported and its body is discarded.
+  CHECK(fixture.rawTexts().empty());
+  CHECK(fixture.hasDiag(slang::diag::MetaHDLMissingEndDirective));
+}
+
+TEST_CASE("`if reports invalid expressions", "[mhdl-pp]") {
+  PreprocessFixture fixture("`if `nope > 1\nA\n`endif\n", "if_badexpr.mhdl");
+  // The failing expression evaluates to false, matching vpp's behavior of
+  // treating an undefined variable as zero.
+  CHECK(fixture.rawTexts().empty());
+  CHECK(fixture.hasDiag(slang::diag::MetaHDLInvalidExpression));
+}
+
+

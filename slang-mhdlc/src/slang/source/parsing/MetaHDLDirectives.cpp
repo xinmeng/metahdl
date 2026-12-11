@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -499,6 +500,11 @@ bool isPasteCandidate(Token token) {
     }
 }
 
+bool isMetaHDLIfKeyword(Token token) {
+    return token.kind == TokenKind::Directive &&
+           token.directiveKind() == SyntaxKind::MacroUsage && token.valueText() == "`if";
+}
+
 struct FileExtent {
     SourceLocation start;
     SourceLocation end;
@@ -590,6 +596,24 @@ public:
     // MetaHDL numeric variables (`let and loop induction variables).
     flat_hash_map<std::string, Variable> variables;
 
+    // Guard against recursive entry into nextMetaProcessed(); directive
+    // parsing pulls tokens through peek()/consume(), which must see the raw
+    // stream rather than the paste lookahead.
+    bool inProcessed = false;
+
+    // Replay frames for directive bodies. Frames are stacked: the innermost
+    // frame is drained first, then popped and the outer frame continues.
+    struct Frame {
+        enum class Kind { Block, For, While, Switch };
+
+        Kind kind = Kind::Block;
+        SmallVector<Token> body;
+        size_t index = 0;
+        Token directive;
+    };
+
+    SmallVector<Frame> frames;
+
     // One-token lookahead used to implement the `:: paste operator and legacy
     // implicit concatenation of macro expansions.
     bool hasLag = false;
@@ -603,6 +627,10 @@ public:
 
     SmallVector<Token> lookahead;
     size_t lookaheadIndex = 0;
+
+    bool hasPendingOutput() const {
+        return hasLag || outIndex < outQueue.size() || lookaheadIndex < lookahead.size();
+    }
 
     void clearLag() {
         hasLag = false;
@@ -667,9 +695,17 @@ bool Preprocessor::isMetaHDLAtLineStart(Token token) const {
 //------------------------------------------------------------------------------
 
 Token Preprocessor::nextProcessed() {
-    if (!isMetaHDLBuffer())
+    if (!isMetaHDLBuffer() && (!metaState || !metaState->hasPendingOutput()))
         return nextProcessedCore();
-    return nextMetaProcessed();
+
+    auto& state = metaHDLState();
+    if (state.inProcessed)
+        return nextProcessedCore();
+
+    state.inProcessed = true;
+    Token result = nextMetaProcessed();
+    state.inProcessed = false;
+    return result;
 }
 
 bool Preprocessor::nextMetaHDLToken(Token& token) {
@@ -683,6 +719,15 @@ bool Preprocessor::nextMetaHDLToken(Token& token) {
     if (auto pushed = state.popBack()) {
         token = *pushed;
         return true;
+    }
+
+    while (!state.frames.empty()) {
+        auto& frame = state.frames.back();
+        if (frame.index < frame.body.size()) {
+            token = frame.body[frame.index++];
+            return true;
+        }
+        state.frames.pop_back();
     }
 
     return false;
@@ -735,7 +780,6 @@ Token Preprocessor::nextMetaProcessed() {
         }
 
         Token token = takeToken();
-
         if (!state.hasLag) {
             if (isPasteCandidate(token)) {
                 state.lagToken = token;
@@ -801,6 +845,12 @@ Token Preprocessor::nextMetaProcessed() {
 //------------------------------------------------------------------------------
 // Helpers for directive implementations
 //------------------------------------------------------------------------------
+
+bool Preprocessor::isMetaHDLIfDirective(Token token) const {
+    return token.kind == TokenKind::Directive &&
+           token.directiveKind() == SyntaxKind::MacroUsage && token.valueText() == "`if" &&
+           isMetaHDLAtLineStart(token);
+}
 
 bool Preprocessor::isMetaHDLDirectiveName(std::string_view name) const {
     return name == "let" || name == "if" || name == "for" || name == "endfor" ||
@@ -912,12 +962,168 @@ bool Preprocessor::handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& 
     if (name == "let")
         return handleMetaHDLLet(token, trivia);
 
+    if (name == "if")
+        return handleMetaHDLIf(token, trivia);
+
     // Directives implemented by later tasks still need to be consumed so that
     // .mhdl buffers don't report them as unknown directives.
     SmallVector<Token> line;
     line.push_back(token);
     readMetaHDLLine(line);
     addMetaHDLTrivia(trivia, line.copy(alloc));
+    return true;
+}
+
+Preprocessor::MetaHDLCondTerm
+Preprocessor::collectMetaHDLCondBranch(SmallVector<Token>& tokens, Token& terminator,
+                                       bool allowElse) {
+    auto& state = metaHDLState();
+    int depth = 0;
+
+    while (true) {
+        Token next = nextRaw();
+        if (next.kind == TokenKind::EndOfFile) {
+            state.pushBack(next);
+            terminator = next;
+            return MetaHDLCondTerm::Missing;
+        }
+
+        bool isElse = false;
+        bool isElsIf = false;
+        if (next.kind == TokenKind::Directive) {
+            switch (next.directiveKind()) {
+                case SyntaxKind::IfDefDirective:
+                case SyntaxKind::IfNDefDirective:
+                    depth++;
+                    break;
+                case SyntaxKind::EndIfDirective:
+                    if (depth > 0)
+                        depth--;
+                    else {
+                        terminator = next;
+                        return MetaHDLCondTerm::EndIf;
+                    }
+                    break;
+                case SyntaxKind::ElseDirective:
+                    isElse = depth == 0;
+                    break;
+                case SyntaxKind::ElsIfDirective:
+                    isElsIf = depth == 0;
+                    break;
+                case SyntaxKind::MacroUsage:
+                    if (isMetaHDLIfKeyword(next) && isMetaHDLAtLineStart(next))
+                        depth++;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        if (isElse || isElsIf) {
+            terminator = next;
+            if (!allowElse) {
+                addDiag(diag::MetaHDLUnbalancedDirective, next.range())
+                    << (isElse ? std::string_view("else") : std::string_view("elsif"));
+                continue;
+            }
+            return isElse ? MetaHDLCondTerm::Else : MetaHDLCondTerm::ElsIf;
+        }
+
+        tokens.push_back(next);
+    }
+}
+
+bool Preprocessor::handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia) {
+    auto& state = metaHDLState();
+
+    SmallVector<Token> expression;
+    readMetaHDLLine(expression);
+
+    SmallVector<Token> header;
+    header.push_back(token);
+    header.append_range(expression);
+    addMetaHDLTrivia(trivia, header.copy(alloc));
+
+    bool taken = false;
+    if (expression.empty()) {
+        addDiag(diag::MetaHDLExpectedExpression, token.range()) << std::string_view("if");
+    }
+    else {
+        std::string err;
+        auto value = evalMetaHDLTokens(expression, &err);
+        if (!value)
+            addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+        else
+            taken = (int)*value != 0;
+    }
+
+    auto pushBlock = [&state, &token](SmallVector<Token>&& body) {
+        if (body.empty())
+            return;
+        MetaHDLState::Frame frame;
+        frame.kind = MetaHDLState::Frame::Kind::Block;
+        frame.body = std::move(body);
+        frame.directive = token;
+        state.frames.push_back(std::move(frame));
+    };
+
+    auto addTerminatorTrivia = [this, &trivia](Token terminator) {
+        if (!terminator)
+            return;
+        SmallVector<Token> tokens;
+        tokens.push_back(terminator);
+        addMetaHDLTrivia(trivia, tokens.copy(alloc));
+    };
+
+    SmallVector<Token> branch;
+    Token terminator;
+    auto term = collectMetaHDLCondBranch(branch, terminator, true);
+    if (term == MetaHDLCondTerm::Missing) {
+        addDiag(diag::MetaHDLMissingEndDirective, token.range()) << std::string_view("endif");
+        return true;
+    }
+
+    if (term == MetaHDLCondTerm::ElsIf) {
+        addDiag(diag::MetaHDLUnbalancedDirective, terminator.range())
+            << std::string_view("elsif");
+
+        SmallVector<Token> ignored;
+        Token ignoredTerminator;
+        auto ignoredResult = collectMetaHDLCondBranch(ignored, ignoredTerminator, false);
+        if (ignoredResult == MetaHDLCondTerm::Missing) {
+            addDiag(diag::MetaHDLMissingEndDirective, token.range()) << std::string_view("endif");
+        }
+        else {
+            addTerminatorTrivia(ignoredTerminator);
+        }
+        return true;
+    }
+
+    addTerminatorTrivia(terminator);
+
+    // Collect any else branch before pushing a frame: frames are consumed by
+    // nextRaw(), so pushing early would steal tokens from the raw stream.
+    SmallVector<Token> selected;
+    if (taken)
+        selected = std::move(branch);
+
+    if (term == MetaHDLCondTerm::Else) {
+        SmallVector<Token> elseBranch;
+        Token elseTerminator;
+        auto elseResult = collectMetaHDLCondBranch(elseBranch, elseTerminator, false);
+        if (elseResult == MetaHDLCondTerm::Missing) {
+            addDiag(diag::MetaHDLMissingEndDirective, token.range()) << std::string_view("endif");
+            return true;
+        }
+
+        addTerminatorTrivia(elseTerminator);
+        if (!taken)
+            selected = std::move(elseBranch);
+    }
+
+    if (!selected.empty())
+        pushBlock(std::move(selected));
+
     return true;
 }
 

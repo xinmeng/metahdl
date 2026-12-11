@@ -204,13 +204,18 @@ private:
     // MetaHDL (.mhdl) dialect support. All behavior is gated on the current
     // buffer name and the implementation lives in MetaHDLDirectives.cpp.
     class MetaHDLState;
+    enum class MetaHDLCondTerm { EndIf, Else, ElsIf, Missing };
     MetaHDLState& metaHDLState();
     bool isMetaHDLBuffer() const;
     bool isMetaHDLAtLineStart(Token token) const;
     bool isMetaHDLDirectiveName(std::string_view name) const;
+    bool isMetaHDLIfDirective(Token token) const;
     bool handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& trivia);
     bool expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia);
+    bool handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia);
+    MetaHDLCondTerm collectMetaHDLCondBranch(SmallVector<Token>& tokens, Token& terminator,
+                                             bool allowElse);
     bool readMetaHDLLine(SmallVector<Token>& tokens);
     void addMetaHDLTrivia(SmallVectorBase<Trivia>& trivia, std::span<const Token> tokens);
     std::optional<std::string> lookupMetaHDLValue(std::string_view name);
