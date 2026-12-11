@@ -953,7 +953,7 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
   `082beeef9bb4cec15ee79b4df982116e4646db61`），
   `python3 scripts/vendor.py check slang` → `ok: slang`。
   patch：25 files changed, 2841 insertions(+), 12 deletions(-)；
-  既有 5 个 slang-netlist 本地改动文件未变，M1 新增 20 个文件
+  既有 5 个 slang-netlist 本地改动文件未变，M1 新增 20 个 patch 文件条目
   （+2720/−9）。lock baseline：base
   `0d63890389a03d4312bbce336a85778ea0163bfd`（slang 11.0.0+0），
   新 localTree `73618bbcc11d1c38da109bb50c2b99207bc6ae61`。
@@ -969,9 +969,9 @@ M1 验收按“生成代码可 parse+elaborate、接口/结构等价”判定，
 - **interface 自动互连**：只支持显式 `.port(if_instance)`；不支持同名自动
   匹配和 modport 校验；未解析的 interface 默认连接打印为 `.port()`。
 - **struct/MDA**：宽度推断遇到 cast/struct/union/enum/MDA 报
-  `mhdl::infer.m2-unsupported` 并保持未知宽度；不生成网表规则、不做
-  接口自动互连。未声明 struct 的唯一 typedef 匹配、MDA 归一索引推断
-  留待 M2。
+  `mhdl::infer.m2-unsupported` 并保持未知宽度；不参与宽度/连接推断，
+  也不做接口自动互连。未声明 struct 的唯一 typedef 匹配、MDA 归一索引
+  推断留待 M2。
 - **generate**：generate 区域按原文透传，不逐成员降级；generate 内的
   ff/fsm 不合成声明；Verilog 重写只在区域内做 `logic→reg`，没有 driver
   信息；generate 内声明可能重复出现在顶层。generate 常量展开/参数符号化
