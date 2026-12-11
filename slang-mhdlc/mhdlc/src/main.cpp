@@ -1,11 +1,47 @@
 #include <cstdio>
-#include <string>
+#include <cstdlib>
+
+#include "mhdlc/options.hh"
+
+namespace {
+
+void printEnv() {
+  auto show = [](const char* name) {
+    std::printf("%s: ", name);
+    if (const char* value = std::getenv(name))
+      std::puts(value);
+    else
+      std::puts("");
+  };
+  show("METAHDL_SEARCH_PATH");
+  show("METAHDL_OUTPUT_PATH");
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
-  if (argc > 1 && std::string(argv[1]) == "--version") {
-    std::puts("slang-mhdlc 0.1.0");
+  mhdlc::Options opt;
+  try {
+    opt = mhdlc::parseCommandLine(argc, argv);
+  } catch (const mhdlc::UsageError& e) {
+    std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
+    return 2;
+  }
+
+  if (opt.help) {
+    std::fputs(mhdlc::usageText().c_str(), stdout);
     return 0;
   }
+  if (opt.version) {
+    std::fputs(mhdlc::versionText().c_str(), stdout);
+    return 0;
+  }
+  if (opt.showEnv) {
+    printEnv();
+    return 0;
+  }
+
+  // Compiler driver is wired up in a later M0 task.
   std::puts("slang-mhdlc: compiler mode not implemented yet");
   return 2;
 }

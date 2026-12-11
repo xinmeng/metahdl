@@ -14,10 +14,17 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/slang" slang-build)
 
 option(MHDLC_BUILD_TESTS "Build mhdlc tests" ON)
 
-# Task 2 起 mhdlc_core 转为 STATIC 并加入 src/options.cpp。
-add_library(mhdlc_core INTERFACE)
-target_include_directories(mhdlc_core INTERFACE include)
-target_link_libraries(mhdlc_core INTERFACE slang::slang)
+add_library(mhdlc_core STATIC src/options.cpp)
+target_include_directories(mhdlc_core PUBLIC include)
+target_link_libraries(mhdlc_core PUBLIC slang::slang)
 
 add_executable(slang-mhdlc src/main.cpp)
 target_link_libraries(slang-mhdlc PRIVATE mhdlc_core)
+
+if(MHDLC_BUILD_TESTS)
+  set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+  set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/catch2" catch2-build)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

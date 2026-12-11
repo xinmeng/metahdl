@@ -1,0 +1,174 @@
+#include "mhdlc/options.hh"
+
+#include <cstring>
+#include <string_view>
+
+namespace mhdlc {
+namespace {
+
+bool startsWith(std::string_view text, std::string_view prefix) {
+  return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
+}
+
+std::string requireValue(int argc, char** argv, int& index, std::string_view option) {
+  if (index + 1 >= argc || argv[index + 1][0] == '-')
+    throw UsageError("no value provided to " + std::string(option));
+  return argv[++index];
+}
+
+} // namespace
+
+std::string versionText() {
+  return "slang-mhdlc 0.1.0\n";
+}
+
+std::string usageText() {
+  return R"(syntax: slang-mhdlc [options] filename
+subcommands:
+  design-analysis-mode <args...>
+             Dispatch to the slang_mhdlc_py Python package (new in slang-mhdlc).
+options:
+  -I         Specify single MetaHDL search path.
+  -mb        Specify MetaHDL Base directory, all subdirectories are searched.
+  -ib        Specify IP Base directory, all subdirectories are searched.
+  -D         Define macro as used in VCS or GCC.
+  -C         Copy V/SV codes touched by compiler into output directory.
+  -CL        Output code location for cross referencing between .v/.sv and .mhdl source.
+  -E         Preserve macro after preprocessing.
+  -F         Fast dependency resolving, first found file win.
+  -L         NOT output `line directive from preprocessor
+  -f         Specify a list of files to be processed.
+  -o         Specify output base directory.
+             METAHDL_OUTPUT_PATH environment variable.
+  -lXXX      Output summary of current compilation into log file XXX.
+  -d <phase> Debug a compiler phase: pp|parse|infer|emit (replaces -dml/-dmp/-dsl/-dsp).
+  --python PATH
+             Python interpreter used by design-analysis-mode (new in slang-mhdlc).
+
+  --force-width-output
+             This option forces width attached to every signal in generated codes, even when
+             designers deliberately ommit width on a bus variable.
+
+  -verilog   Generate Verilog 2001 standard code. 'case' statement has three different outputs
+             controlled by following three options:
+
+    --propagate-case-modifier
+             'unique' and 'priority' case modifiers are preserved in generated verilog source code.
+             This is the default behavior.
+
+    --macro-case-modifier
+             'unique' and 'priority' case modifiers are enclosed in `NO_UNIQUE' macro in
+             generated verilog source code, which lets simulation or synthesis process to decide
+             the usage of the modifiers.
+
+    --eliminate-case-modifier
+             'unique' and 'priority' case modifiers are removed in generated verilog source code.
+
+  --no-sanity-check NAME
+             Disable the named sanity check.
+  --preserve-postpp-file
+             Preserve the post-preprocessing file for debugging.
+
+  --version  Display version information.
+  -env       Display values of METAHDL_SEARCH_PATH and METAHDL_OUTPUT_PATH.
+  -h         Print this message.
+)";
+}
+
+Options parseCommandLine(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "design-analysis-mode") == 0) {
+    Options opt;
+    opt.analysisMode = true;
+    for (int i = 2; i < argc; ++i) {
+      std::string arg = argv[i];
+      // --python selects the interpreter for the dispatched subprocess and is
+      // not forwarded to the Python package; everything else is passed through
+      // untouched.
+      if (arg == "--python")
+        opt.python = requireValue(argc, argv, i, arg);
+      else if (startsWith(arg, "--python="))
+        opt.python = arg.substr(std::strlen("--python="));
+      else
+        opt.analysisArgs.push_back(std::move(arg));
+    }
+    return opt;
+  }
+
+  Options opt;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+
+    if (arg == "-I")
+      opt.includePaths.push_back(requireValue(argc, argv, i, arg));
+    else if (arg == "-C")
+      opt.copySources = true;
+    else if (arg == "-CL")
+      opt.codeLocation = true;
+    else if (arg == "-o")
+      opt.outputBase = requireValue(argc, argv, i, arg);
+    else if (arg == "-l")
+      opt.logFile = requireValue(argc, argv, i, arg);
+    else if (startsWith(arg, "-l"))
+      opt.logFile = arg.substr(2);
+    else if (arg == "-f")
+      opt.fileLists.push_back(requireValue(argc, argv, i, arg));
+    else if (arg == "-D")
+      opt.defines.push_back(requireValue(argc, argv, i, arg));
+    else if (startsWith(arg, "-D"))
+      opt.defines.push_back(arg.substr(2));
+    else if (arg == "-E")
+      opt.preserveIfdef = true;
+    else if (arg == "-L")
+      opt.noLineDirective = true;
+    else if (arg == "-F")
+      opt.fastDepend = true;
+    else if (arg == "--propagate-case-modifier")
+      opt.caseModifier = CaseModifier::Propagate;
+    else if (arg == "--macro-case-modifier")
+      opt.caseModifier = CaseModifier::Macro;
+    else if (arg == "--eliminate-case-modifier")
+      opt.caseModifier = CaseModifier::Eliminate;
+    else if (arg == "--preserve-postpp-file")
+      opt.preservePostppFile = true;
+    else if (arg == "-mb") {
+      if (!opt.mhdlBase.empty())
+        throw UsageError("-mb can only be specified once");
+      opt.mhdlBase = requireValue(argc, argv, i, arg);
+      if (opt.mhdlBase.empty())
+        throw UsageError("-mb requires a non-empty directory");
+    }
+    else if (arg == "-ib")
+      opt.ipBases.push_back(requireValue(argc, argv, i, arg));
+    else if (arg == "--no-sanity-check")
+      opt.noSanityCheck.push_back(requireValue(argc, argv, i, arg));
+    else if (arg == "-h")
+      opt.help = true;
+    else if (arg == "--version")
+      opt.version = true;
+    else if (arg == "-env")
+      opt.showEnv = true;
+    else if (arg == "-d" || startsWith(arg, "-d")) {
+      std::string value = arg == "-d" ? requireValue(argc, argv, i, arg) : arg.substr(2);
+      if (value != "pp" && value != "parse" && value != "infer" && value != "emit")
+        throw UsageError("invalid debug phase '" + value + "' for -d (expected pp|parse|infer|emit)");
+      opt.debug = value;
+    }
+    else if (startsWith(arg, "+dump2D+"))
+      opt.dump2D = true;
+    else if (arg == "--force-width-output")
+      opt.forceWidthOutput = true;
+    else if (arg == "-verilog")
+      opt.verilog = true;
+    else if (!arg.empty() && arg[0] == '-')
+      throw UsageError("unknown option '" + arg + "'");
+    else
+      opt.files.push_back(arg);
+  }
+
+  if (!opt.help && !opt.version && !opt.showEnv && opt.mhdlBase.empty())
+    throw UsageError("compiler mode requires -mb <MetaHDL base directory>");
+
+  return opt;
+}
+
+} // namespace mhdlc
