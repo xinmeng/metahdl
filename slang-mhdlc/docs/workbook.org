@@ -750,3 +750,81 @@ python3 <repo>/scripts/gen_module_dep_pruned.py
 |---|---|---|---|
 | slang | 0d63890389a0 | 89a2930f16f0e3629c7a191aa5929887de8f4537 | vendor/patches/slang/local.patch |
 | slang-netlist | 6122956f4a6a | 8bc269fee8dfa969d351e68990f394b72a85dde0 | vendor/patches/slang-netlist/local.patch |
+
+* slang-mhdlc 编译器重写（M0–M1）
+
+** 目标
+
+以 vendored slang 为唯一 Lexer/Parser，把 mhdlc 重写为单二进制 `slang-mhdlc`：
+M0 交付脚手架与 IB 接口解析，M1 交付 mhdlc 兼容的编译器模式（预处理扩展、
+方言语法、推断、CST 保真生成、Verilog 输出）。设计与计划见：
+`docs/specs/2026-12-11-slang-mhdlc-rewrite-design.md`、
+`docs/plans/2026-12-11-slang-mhdlc-rewrite.md`。
+
+** M0 完成项
+
+| 任务 | 内容 | commit |
+|---|---|---|
+| 1 | CMake 工程与可执行骨架（`mhdlc_core` + `slang-mhdlc`） | 7cf3df5 |
+| 2 | mhdlc 兼容命令行解析 + Catch2 接入 | 74599ae |
+| 3 | `design-analysis-mode` 子进程派发（execvp 透传退出码） | f1b0baa |
+| 4 | InputResolver：`-mb/-ib` 递归索引、文件/模块名搜索、`-F` 语义 | f2b37ae |
+| 5 | IB 接口解析：ANSI/non-ANSI 端口、参数、原文宽度表达式 | e6adf23 |
+| 6 | ModuleDB 惰性加载与缓存（M0 仅 `.v/.sv`，`.mhdl` 返回空） | 1b71f0f |
+| 7 | 编译器驱动骨架与退出码（0/1/2） | 8c65898 |
+| 8 | README 与工作簿记录（本提交） | — |
+
+** 目录与统一构建命令
+
+```
+slang-mhdlc/mhdlc/
+├── CMakeLists.txt
+├── include/mhdlc/   options.hh analysis_dispatch.hh input_resolver.hh
+│                    ib_parser.hh module_db.hh driver.hh
+├── src/             options.cpp analysis_dispatch.cpp input_resolver.cpp
+│                    ib_parser.cpp module_db.cpp driver.cpp main.cpp
+└── tests/           *_test.cpp / *_test.sh / fixtures/basic_ip.sv
+```
+
+#+begin_src bash
+cd slang-mhdlc
+cmake -S mhdlc -B mhdlc/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DSLANG_INCLUDE_TOOLS=OFF -DSLANG_INCLUDE_TESTS=OFF \
+  -DSLANG_INCLUDE_PYLIB=OFF -DSLANG_INCLUDE_INSTALL=OFF \
+  -DSLANG_USE_MIMALLOC=OFF \
+  -DFETCHCONTENT_SOURCE_DIR_FMT="$PWD/src/fmt" \
+  -DFETCHCONTENT_SOURCE_DIR_BOOST_REGEX="$PWD/src/boost_regex" \
+  -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS="$PWD/src/tomlplusplus"
+cmake --build mhdlc/build -j 8
+ctest --test-dir mhdlc/build --output-on-failure
+#+end_src
+
+** 验证数据（M0 收尾）
+
+- `cmake --build mhdlc/build -j 8`：成功，无新增告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：6/6 通过
+  （options、input-resolver、ib-parser、module-db、analysis-dispatch、driver）。
+- 手工冒烟：
+  - `slang-mhdlc --version` → `slang-mhdlc 0.1.0`；`-h` 打印用法；`-env` 打印两个环境变量。
+  - `slang-mhdlc -mb <dir> ok.sv` → 0；`slang-mhdlc -mb <dir> top.mhdl` → 1 且 stderr 含
+    `not implemented`；缺 `-mb` → 2；`-mb` 目录不存在 → 2。
+  - `slang-mhdlc design-analysis-mode --interactive --plain`：桩 `python3` 收到
+    `-m slang_mhdlc_py --interactive --plain`，退出码透传。
+
+** 记录在案的偏离
+
+- design-analysis 派发时 `argv[0]` 必须是解释器本身：计划片段直接以
+  `{"-m", "slang_mhdlc_py", ...}` 作为 argv，若解释器是 shebang 脚本，内核会用脚
+  本路径替换 argv[0]，导致首个实参 `-m` 丢失（计划的 shell 桩测试会失败）。实现改为
+  `{python, "-m", "slang_mhdlc_py", analysisArgs...}`。
+- `--python PATH` 由 `design-analysis-mode` 之后的参数中提取（子命令必须精确匹配
+  argv[1]），其余参数原样转发给 Python 包。
+- `ModuleInterface` 等数据类型在 Task 5 提前放入 `module_db.hh`（`ib_parser.hh` 需要），
+  Task 6 再补 `ModuleDB` 类。
+- `ModuleDB::parseCount()` 仅用于测试缓存命中，属于共享接口的扩展（不改变已有名称）。
+
+** 待办（M1 起）
+
+- 计划 Part B：pp 扩展、`ff/fsm` 等方言语法、方向/宽度/参数推断、降级与 CST 保真输出、
+  Verilog 模式、依赖调度与 portchk、IB body-skip 优化。
