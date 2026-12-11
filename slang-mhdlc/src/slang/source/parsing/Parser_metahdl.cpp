@@ -15,6 +15,25 @@ namespace slang::parsing {
 using namespace syntax;
 using namespace std::literals;
 
+namespace {
+
+/// Tokens that can start an item in a MetaHDL instance connection list:
+/// a named connection (`.`), a prefix / suffix rule (`+`), or a regexp rule
+/// (a string literal).
+bool isMetaHDLInstanceItemStart(TokenKind kind) {
+    switch (kind) {
+        case TokenKind::Dot:
+        case TokenKind::Plus:
+        case TokenKind::Identifier:
+        case TokenKind::StringLiteral:
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
 MetaHDLFFItemSyntax& Parser::parseMetaHDLFFItem() {
     auto& target = parseExpression();
     auto comma = expect(TokenKind::Comma);
@@ -198,6 +217,106 @@ MetaHDLNonPortDeclarationSyntax& Parser::parseMetaHDLNonPortDeclaration(AttrList
     auto name = expect(TokenKind::Identifier);
     auto semi = expect(TokenKind::Semicolon);
     return factory.metaHDLNonPortDeclaration(attributes, keyword, name, semi);
+}
+
+bool Parser::isMetaHDLInstantiation() {
+    uint32_t index = 0;
+    if (peek(index++).kind != TokenKind::Identifier)
+        return false;
+
+    // Skip over an optional parameter value assignment.
+    bool hasParameters = false;
+    if (peek(index).kind == TokenKind::Hash) {
+        if (peek(++index).kind != TokenKind::OpenParenthesis)
+            return false;
+
+        hasParameters = true;
+        index++;
+        if (!scanTypePart<isNotInType>(index, TokenKind::OpenParenthesis,
+                                       TokenKind::CloseParenthesis)) {
+            return false;
+        }
+    }
+
+    bool hasInstanceName = false;
+    if (peek(index).kind == TokenKind::Identifier) {
+        hasInstanceName = true;
+        index++;
+    }
+
+    // An explicit connection list always means an instantiation.
+    if (peek(index).kind == TokenKind::OpenParenthesis)
+        return !isDriveStrength(peek(index + 1).kind);
+
+    // A bare `module_name;` is an instantiation with no instance name and
+    // implicit connections. `type name;` is left to the declaration parser,
+    // but a parameterized form (`module #(params) inst;`) is always an
+    // instantiation in the MetaHDL dialect.
+    if (peek(index).kind == TokenKind::Semicolon)
+        return !hasInstanceName || hasParameters;
+
+    return false;
+}
+
+MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
+    if (peek(TokenKind::Dot)) {
+        auto dot = consume();
+        auto portName = expect(TokenKind::Identifier);
+        auto openParen = expect(TokenKind::OpenParenthesis);
+        ExpressionSyntax* expr = nullptr;
+        if (!peek(TokenKind::CloseParenthesis))
+            expr = &parseExpression();
+
+        auto closeParen = expect(TokenKind::CloseParenthesis);
+        return factory.metaHDLInstanceConnection(dot, portName, openParen, expr, closeParen);
+    }
+
+    if (peek(TokenKind::Plus)) {
+        // Suffix rule: + _22
+        auto plus = consume();
+        auto suffix = expect(TokenKind::Identifier);
+        return factory.metaHDLConnectionRule(Token(), plus, suffix, Token());
+    }
+
+    if (peek(TokenKind::Identifier)) {
+        // Prefix rule: x_ +
+        auto prefix = consume();
+        auto plus = expect(TokenKind::Plus);
+        return factory.metaHDLConnectionRule(prefix, plus, Token(), Token());
+    }
+
+    if (peek(TokenKind::StringLiteral)) {
+        // Regexp rule: "s/o/out/g"
+        auto regex = consume();
+        return factory.metaHDLConnectionRule(Token(), Token(), Token(), regex);
+    }
+
+    addDiag(diag::ExpectedPortConnection, peek().range());
+    skipToken(std::nullopt);
+    return factory.metaHDLConnectionRule(Token(), Token(), Token(), Token());
+}
+
+MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
+    auto moduleName = expect(TokenKind::Identifier);
+    auto parameters = parseParameterValueAssignment();
+
+    Token instanceName;
+    if (peek(TokenKind::Identifier))
+        instanceName = consume();
+
+    Token openParen;
+    Token closeParen;
+    SeparatedSyntaxList<MetaHDLInstanceItemSyntax> items;
+    if (peek(TokenKind::OpenParenthesis)) {
+        parseList<isMetaHDLInstanceItemStart, isEndOfParenList>(
+            TokenKind::OpenParenthesis, TokenKind::CloseParenthesis, TokenKind::Comma, openParen,
+            items, closeParen, RequireItems::False, diag::ExpectedPortConnection,
+            [this] { return &parseMetaHDLInstanceItem(); }, AllowEmpty::True);
+    }
+
+    auto semi = expect(TokenKind::Semicolon);
+    return factory.metaHDLInstance(attributes, moduleName, parameters, instanceName, openParen,
+                                   items, closeParen, semi);
 }
 
 } // namespace slang::parsing

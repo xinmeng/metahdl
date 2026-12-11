@@ -190,6 +190,10 @@ MemberSyntax* Parser::parseMember(SyntaxKind parentKind, bool& anyLocalModules) 
 
 MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind,
                                       bool& anyLocalModules) {
+    // In the MetaHDL dialect module instantiations allow optional instance names
+    // and connection lists, and extended connection rules.
+    if (parseOptions.metaHDLMode && isMetaHDLInstantiation())
+        return &parseMetaHDLInstance(attributes);
     if (isHierarchyInstantiation(/* requireName */ false))
         return &parseHierarchyInstantiation(attributes);
     if (isPortDeclaration(/* inStatement */ false))

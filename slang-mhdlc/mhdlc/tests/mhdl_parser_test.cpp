@@ -396,6 +396,89 @@ TEST_CASE("MetaHDL parse statement reports not supported", "[mhdl-parser][metahd
     CHECK(f.hasDiag(slang::diag::MetaHDLParseNotSupported));
 }
 
+TEST_CASE("MetaHDL instances parse implicit and extended connections", "[mhdl-parser][inst]") {
+    std::string text =
+        "moda;\n"
+        "moda x1_moda ( x1_ +);\n"
+        "moda x2_moda ( x2_ + , + _22);\n"
+        "moda x3_moda ( \"s/o/out/g\", \"s/i/in/g\" );\n"
+        "moda x4_moda ( .i1(a), .o1(b), x_ +, + _y );\n"
+        "modc #( .A(2) ) x0_modc ( x0_ + );\n"
+        "modc #( SETA, SETB ) x1_modc;\n";
+    ParseFixture f(text, "inst.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+    REQUIRE(module.members.size() == 7);
+
+    for (size_t i = 0; i < module.members.size(); i++)
+        REQUIRE(module.members[i]->kind == SyntaxKind::MetaHDLInstance);
+
+    auto& bare = module.members[0]->as<MetaHDLInstanceSyntax>();
+    CHECK(bare.moduleName.valueText() == "moda");
+    CHECK(!bare.instanceName);
+    CHECK(bare.parameters == nullptr);
+    CHECK(bare.items.empty());
+    CHECK(!bare.openParen);
+
+    auto& x1 = module.members[1]->as<MetaHDLInstanceSyntax>();
+    CHECK(x1.instanceName.valueText() == "x1_moda");
+    REQUIRE(x1.items.size() == 1);
+    REQUIRE(x1.items[0]->kind == SyntaxKind::MetaHDLConnectionRule);
+    auto& x1rule = x1.items[0]->as<MetaHDLConnectionRuleSyntax>();
+    CHECK(x1rule.prefix.valueText() == "x1_");
+    CHECK(x1rule.plus.kind == TokenKind::Plus);
+    CHECK(!x1rule.suffix);
+    CHECK(!x1rule.regex);
+
+    auto& x2 = module.members[2]->as<MetaHDLInstanceSyntax>();
+    REQUIRE(x2.items.size() == 2);
+    auto& x2prefix = x2.items[0]->as<MetaHDLConnectionRuleSyntax>();
+    CHECK(x2prefix.prefix.valueText() == "x2_");
+    auto& x2suffix = x2.items[1]->as<MetaHDLConnectionRuleSyntax>();
+    CHECK(!x2suffix.prefix);
+    CHECK(x2suffix.suffix.valueText() == "_22");
+
+    auto& x3 = module.members[3]->as<MetaHDLInstanceSyntax>();
+    REQUIRE(x3.items.size() == 2);
+    auto& x3out = x3.items[0]->as<MetaHDLConnectionRuleSyntax>();
+    CHECK(x3out.regex.valueText() == "s/o/out/g");
+    CHECK(!x3out.plus);
+    auto& x3in = x3.items[1]->as<MetaHDLConnectionRuleSyntax>();
+    CHECK(x3in.regex.valueText() == "s/i/in/g");
+
+    auto& x4 = module.members[4]->as<MetaHDLInstanceSyntax>();
+    REQUIRE(x4.items.size() == 4);
+    REQUIRE(x4.items[0]->kind == SyntaxKind::MetaHDLInstanceConnection);
+    auto& i1 = x4.items[0]->as<MetaHDLInstanceConnectionSyntax>();
+    CHECK(i1.portName.valueText() == "i1");
+    REQUIRE(i1.expr);
+    CHECK(i1.expr->kind == SyntaxKind::IdentifierName);
+    auto& o1 = x4.items[1]->as<MetaHDLInstanceConnectionSyntax>();
+    CHECK(o1.portName.valueText() == "o1");
+    CHECK(x4.items[2]->kind == SyntaxKind::MetaHDLConnectionRule);
+    CHECK(x4.items[3]->kind == SyntaxKind::MetaHDLConnectionRule);
+
+    auto& x0 = module.members[5]->as<MetaHDLInstanceSyntax>();
+    CHECK(x0.moduleName.valueText() == "modc");
+    CHECK(x0.instanceName.valueText() == "x0_modc");
+    REQUIRE(x0.parameters);
+    CHECK(x0.parameters->parameters.size() == 1);
+    REQUIRE(x0.items.size() == 1);
+
+    auto& x1m = module.members[6]->as<MetaHDLInstanceSyntax>();
+    CHECK(x1m.moduleName.valueText() == "modc");
+    CHECK(x1m.instanceName.valueText() == "x1_modc");
+    REQUIRE(x1m.parameters);
+    CHECK(x1m.parameters->parameters.size() == 2);
+    CHECK(!x1m.openParen);
+    CHECK(x1m.items.empty());
+
+    CHECK(f.print(cu) == text);
+}
+
 TEST_CASE("MetaHDL keywords remain identifiers in .sv files", "[mhdl-parser][keywords]") {
     // `ff` and `goto` are ordinary identifiers in standard SV, both as
     // declarations and as expressions.
