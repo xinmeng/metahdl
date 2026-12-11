@@ -146,10 +146,10 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
   if (!nonSequential) {
     const std::string clock = fsmClockName(ir, fsm, order);
     const std::string reset = fsmResetName(ir, fsm, order);
-    const std::string firstState = states != 0 && fsm.states[0] &&
-                                           !fsm.states[0]->label.isMissing()
-                                       ? std::string(fsm.states[0]->label.valueText())
-                                       : std::string();
+    const std::string firstState =
+        fsm.states[0] && !fsm.states[0]->label.isMissing()
+            ? std::string(fsm.states[0]->label.valueText())
+            : std::string();
     appendLine(out, kBodyIndent,
                "always_ff @(posedge " + clock + " or negedge " + reset + ")");
     appendLine(out, kBodyIndent * 2, "if (!" + reset + ") begin");

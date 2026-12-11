@@ -1,7 +1,6 @@
 #include "mhdlc/lower/lower.hh"
 
 #include <algorithm>
-#include <cctype>
 #include <stdexcept>
 #include <vector>
 
@@ -11,6 +10,10 @@
 namespace mhdlc::lower {
 
 namespace {
+
+/// Module-level items (ports, parameters, declarations, body members) use the
+/// unified 3-space indentation from the plan (Task 31 style).
+constexpr int kModuleIndent = 3;
 
 bool isWhitespace(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
@@ -84,7 +87,7 @@ void appendModuleHeader(std::string& out, const infer::InferredModule& inferred)
   }
   out += " (\n";
   for (size_t i = 0; i < ports.size(); ++i) {
-    out += "   ";
+    out.append(static_cast<size_t>(kModuleIndent), ' ');
     out += ports[i]->name;
     if (i + 1 != ports.size())
       out += ",";
@@ -299,7 +302,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
       continue;
     }
 
-    appendReindented(out, 3, syntaxText(*member));
+    appendReindented(out, kModuleIndent, syntaxText(*member));
     appendBlankLine(out);
   }
 

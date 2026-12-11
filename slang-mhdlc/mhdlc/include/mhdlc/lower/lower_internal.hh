@@ -28,8 +28,8 @@ void appendLine(std::string& out, int indent, std::string_view text);
 /// Appends an empty line.
 void appendBlankLine(std::string& out);
 
-/// Re-emits @a text at @a indent: the indentation of the first non-empty line
-/// is removed from every line, relative indentation is preserved, trailing
+/// Re-emits @a text at @a indent: the common leading indentation of the
+/// non-empty lines is removed, relative indentation is preserved, trailing
 /// whitespace is stripped and leading/trailing empty lines are dropped.
 void appendReindented(std::string& out, int indent, std::string_view text);
 
