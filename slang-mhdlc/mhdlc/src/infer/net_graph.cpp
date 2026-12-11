@@ -274,6 +274,7 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
           it->expr = named.expr;
           it->location = named.portName.location();
           it->netName.clear();
+          it->constantText.clear();
           it->plainNet = false;
           it->explicitSlice = false;
           it->unconnected = named.expr == nullptr;

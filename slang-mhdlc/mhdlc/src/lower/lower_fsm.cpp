@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,15 +41,22 @@ slang::parsing::Token tokenAfterState(const slang::syntax::MetaHDLFSMStatementSy
   return fsm.endKeyword;
 }
 
-/// Removes everything up to and including the first newline. Used for the
+/// Removes the first trivia line of a prologue statement: everything up to and
+/// including the first EndOfLine trivia carried by @a firstToken. Used for the
 /// prologue statements: their first trivia line is the remainder of the
 /// previous source line (the fsm header or the previous statement), whose
-/// same-line comment was already emitted on a synthesized line.
-std::string stripFirstLine(std::string_view text) {
-  const size_t newline = text.find('\n');
-  if (newline == std::string_view::npos)
-    return std::string(text);
-  return std::string(text.substr(newline + 1));
+/// same-line comment was already emitted on a synthesized line. Cutting at the
+/// trivia boundary leaves a multi-line block comment intact and never eats the
+/// first physical line of a statement that spans several lines.
+std::string stripFirstTriviaLine(const slang::parsing::Token& firstToken,
+                                 std::string_view text) {
+  size_t prefix = 0;
+  for (const auto& trivia : firstToken.trivia()) {
+    prefix += trivia.getRawText().size();
+    if (trivia.kind == slang::parsing::TriviaKind::EndOfLine)
+      return std::string(text.substr(std::min(prefix, text.size())));
+  }
+  return std::string(text);
 }
 
 /// Prints a `goto T;` statement as `<nsName> = T;`, keeping the goto keyword's
@@ -218,7 +226,7 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
     // synthesized line. Drop it so neither comment is duplicated. Genuine
     // leading comments of the statement start on the next line and survive.
     if (!firstStatement || !headerComment.empty())
-      text = stripFirstLine(text);
+      text = stripFirstTriviaLine(statement->getFirstToken(), text);
     firstStatement = false;
 
     std::string rendered;

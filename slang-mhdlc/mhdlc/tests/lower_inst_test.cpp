@@ -177,6 +177,38 @@ TEST_CASE("numeric regex results become literal connections", "[lower][inst]") {
   CHECK(elaborationErrorWith("moda.sv", sv).empty());
 }
 
+TEST_CASE("an explicit connection overrides an earlier rule for the same port",
+          "[lower][inst]") {
+  // Rules are not ordered against the explicit connection list: they rewrite
+  // the defaults, and `.i1(a)` must fully replace the rule's constant.
+  const std::string sv = lowerText(
+      "moda u ( \"s/i1/1'b0/g\", .i1(a) );\n", "instexplicit");
+
+  const std::string normalized = normalize(sv);
+  CHECK(normalized.find(normalize(
+      "moda u ( .i1(a), .i2(i2), .o1(o1) );")) != std::string::npos);
+  CHECK(sv.find("1'b0") == std::string::npos);
+  CHECK(sv.find("input logic a;") != std::string::npos);
+  CHECK(sv.find("input logic i1;") == std::string::npos);
+
+  INFO(elaborationErrorWith("moda.sv", sv));
+  CHECK(elaborationErrorWith("moda.sv", sv).empty());
+}
+
+TEST_CASE("an explicit empty connection cancels an earlier rule", "[lower][inst]") {
+  const std::string sv = lowerText(
+      "moda u ( \"s/i1/1'b0/g\", .i1() );\n", "instexplicitempty");
+
+  const std::string normalized = normalize(sv);
+  CHECK(normalized.find(normalize(
+      "moda u ( .i1(), .i2(i2), .o1(o1) );")) != std::string::npos);
+  CHECK(sv.find("1'b0") == std::string::npos);
+  CHECK(sv.find("input logic i1;") == std::string::npos);
+
+  INFO(elaborationErrorWith("moda.sv", sv));
+  CHECK(elaborationErrorWith("moda.sv", sv).empty());
+}
+
 TEST_CASE("a bare module declaration expands as an instance", "[lower][inst]") {
   // `moda u;` parses as a data declaration; W3's ModuleDB fallback recognises
   // it as an instance with default connections.

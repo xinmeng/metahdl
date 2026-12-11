@@ -142,6 +142,75 @@ TEST_CASE("lowered blocks keep leading, item and trailing comments",
   CHECK(test::elaborationError(full).empty());
 }
 
+TEST_CASE("a multi-line trailing comment does not truncate the next statement",
+          "[lower][fidelity]") {
+  // The block comment belongs to statement 1's synthesized line; stripping
+  // statement 2's text at a raw newline would cut it inside the comment and
+  // leave `more */` as stray SystemVerilog.
+  const std::string sv = lowerText(
+      "input clk;\n"
+      "input rst_n;\n"
+      "input d;\n"
+      "output logic q;\n"
+      "output logic x2;\n"
+      "fsm f, clk, rst_n;\n"
+      "q = 1'b0; /* between\n"
+      "more */\n"
+      "x2 = d;\n"
+      "IDLE: begin\n"
+      "   goto IDLE;\n"
+      "end\n"
+      "endfsm\n",
+      "fsmmultilinecomment");
+
+  CHECK(sv.find("      q = 1'b0; /* between\n"
+                "more */\n"
+                "      x2 = d;\n") != std::string::npos);
+  // The comment is emitted once, as the trailing comment of statement 1, and
+  // no truncated tail leaks into statement 2.
+  const auto occurrences = [&sv](std::string_view needle) {
+    size_t count = 0;
+    for (size_t pos = sv.find(needle); pos != std::string::npos;
+         pos = sv.find(needle, pos + needle.size()))
+      ++count;
+    return count;
+  };
+  CHECK(occurrences("/* between") == 1);
+  CHECK(occurrences("more */") == 1);
+
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
+}
+
+TEST_CASE("a prologue statement split across lines keeps all of its text",
+          "[lower][fidelity]") {
+  // The second prologue statement starts on the first statement's physical
+  // line but continues on the next one: stripping at a raw newline would drop
+  // `x2 =` and leave a stray `d;` statement.
+  const std::string sv = lowerText(
+      "input clk;\n"
+      "input rst_n;\n"
+      "input d;\n"
+      "output logic q;\n"
+      "output logic x2;\n"
+      "fsm f, clk, rst_n;\n"
+      "q = 1'b0; x2 =\n"
+      "   d;\n"
+      "IDLE: begin\n"
+      "   goto IDLE;\n"
+      "end\n"
+      "endfsm\n",
+      "fsmsplitstatement");
+
+  CHECK(sv.find("      q = 1'b0;\n"
+                "      x2 =\n"
+                "        d;\n") != std::string::npos);
+  CHECK(sv.find("\n      d;\n") == std::string::npos);
+
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
+}
+
 TEST_CASE("fsm prologue comments are emitted exactly once", "[lower][fidelity]") {
   const std::string sv = lowerText(
       "input clk;\n"

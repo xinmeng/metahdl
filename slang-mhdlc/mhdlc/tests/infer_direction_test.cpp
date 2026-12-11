@@ -206,6 +206,40 @@ TEST_CASE("numeric and empty regex results keep their connection meaning",
   CHECK(inferred.findSignal("o1") != nullptr);
 }
 
+TEST_CASE("an explicit connection after a regex rule keeps its net and sink",
+          "[infer][direction][instance]") {
+  // Rules rewrite the defaults; `.i1(a)` replaces the constant produced by the
+  // rule, so `a` must be loaded by the instance input port.
+  MetaHDLParser parser("moda u ( \"s/i1/1'b0/g\", .i1(a) );\n",
+                       "directions_inst_explicit_after_rule.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred =
+      inferModule(unit, "inst_explicit_after_rule", fixture.db());
+  std::string summary;
+  for (const auto& diagnostic : inferred.diagnostics)
+    summary += diagnostic.code + std::string(" ");
+  INFO(summary);
+
+  REQUIRE(inferred.instances.size() == 1);
+  const InstanceConnection* i1 = nullptr;
+  for (const auto& connection : inferred.instances[0].connections) {
+    if (connection.portName == "i1")
+      i1 = &connection;
+  }
+  REQUIRE(i1);
+  CHECK_FALSE(i1->unconnected);
+  CHECK(i1->netName == "a");
+  CHECK(i1->constantText.empty());
+
+  REQUIRE(inferred.findSignal("a"));
+  CHECK(inferred.findSignal("a")->direction == PortDir::Input);
+  CHECK(inferred.findSignal("a")->sinks.size() == 1);
+}
+
 TEST_CASE("bare module-name declarations default-connect every port",
           "[infer][direction][instance]") {
   MetaHDLParser parser("moda u;\n", "directions_default.mhdl");
