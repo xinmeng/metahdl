@@ -41,8 +41,9 @@ slang::parsing::Token tokenAfterState(const slang::syntax::MetaHDLFSMStatementSy
 }
 
 /// Removes everything up to and including the first newline. Used for the
-/// first prologue statement, whose leading same-line comment was already
-/// emitted on the synthesized sensitivity-list line.
+/// prologue statements: their first trivia line is the remainder of the
+/// previous source line (the fsm header or the previous statement), whose
+/// same-line comment was already emitted on a synthesized line.
 std::string stripFirstLine(std::string_view text) {
   const size_t newline = text.find('\n');
   if (newline == std::string_view::npos)
@@ -210,9 +211,13 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
     if (!statement)
       continue;
     std::string text = textWithGotoSubstitution(*statement, nsName);
-    // The first prologue statement carries the fsm header's same-line comment,
-    // which was already emitted on the always_comb/always_ff line.
-    if (firstStatement && !headerComment.empty())
+    // The first line of a statement's text is the remainder of the previous
+    // source line: for the first statement that is the fsm header's same-line
+    // comment (emitted on the always_comb/always_ff line), and for every later
+    // statement it is the trailing comment attached to the previous statement's
+    // synthesized line. Drop it so neither comment is duplicated. Genuine
+    // leading comments of the statement start on the next line and survive.
+    if (!firstStatement || !headerComment.empty())
       text = stripFirstLine(text);
     firstStatement = false;
 

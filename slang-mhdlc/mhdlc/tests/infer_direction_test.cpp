@@ -163,6 +163,49 @@ TEST_CASE("infer directions from instance connections", "[infer][direction][inst
   CHECK(directionOf(inferred, "io") == PortDir::NonPort);
 }
 
+TEST_CASE("numeric and empty regex results keep their connection meaning",
+          "[infer][direction][instance]") {
+  // Legacy mhdlc turns a numeric regex rewrite into a constant connection and
+  // drops an empty rewrite. W3 must preserve both meanings instead of
+  // reporting both as unconnected, but it must not invent nets for either.
+  MetaHDLParser parser("moda u ( \"s/i1/1'b0/g\", \"s/i2//g\" );\n",
+                       "directions_inst_regex.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "inst_regex", fixture.db());
+  std::string summary;
+  for (const auto& diagnostic : inferred.diagnostics)
+    summary += diagnostic.code + std::string(" ");
+  INFO(summary);
+
+  REQUIRE(inferred.instances.size() == 1);
+  const InstanceConnection* constant = nullptr;
+  const InstanceConnection* empty = nullptr;
+  for (const auto& connection : inferred.instances[0].connections) {
+    if (connection.portName == "i1")
+      constant = &connection;
+    if (connection.portName == "i2")
+      empty = &connection;
+  }
+  REQUIRE(constant);
+  REQUIRE(empty);
+  // A numeric rewrite is a literal connection: no net, not unconnected.
+  CHECK_FALSE(constant->unconnected);
+  CHECK(constant->netName.empty());
+  CHECK(constant->constantText == "1'b0");
+  // An empty rewrite stays unconnected.
+  CHECK(empty->unconnected);
+  CHECK(empty->constantText.empty());
+
+  // Neither rewritten port becomes an inferred signal.
+  CHECK(inferred.findSignal("i1") == nullptr);
+  CHECK(inferred.findSignal("i2") == nullptr);
+  CHECK(inferred.findSignal("o1") != nullptr);
+}
+
 TEST_CASE("bare module-name declarations default-connect every port",
           "[infer][direction][instance]") {
   MetaHDLParser parser("moda u;\n", "directions_default.mhdl");

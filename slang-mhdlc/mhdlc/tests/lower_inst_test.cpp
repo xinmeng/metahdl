@@ -160,6 +160,23 @@ TEST_CASE("instance parameter overrides keep CST form and drive port widths",
   CHECK(elaborationErrorWith("modc.sv", sv).empty());
 }
 
+TEST_CASE("numeric regex results become literal connections", "[lower][inst]") {
+  // Legacy mhdlc prints the replaced literal for a numeric regex result and
+  // leaves an empty result unconnected. W3 carries both meanings through.
+  const std::string sv = lowerText(
+      "moda u ( \"s/i1/1'b0/g\", \"s/i2//g\" );\n", "instconst");
+
+  const std::string normalized = normalize(sv);
+  CHECK(normalized.find(normalize(
+      "moda u ( .i1(1'b0), .i2(), .o1(o1) );")) != std::string::npos);
+  // The replaced ports are not inferred nets.
+  CHECK(sv.find("input logic i1;") == std::string::npos);
+  CHECK(sv.find("input logic i2;") == std::string::npos);
+
+  INFO(elaborationErrorWith("moda.sv", sv));
+  CHECK(elaborationErrorWith("moda.sv", sv).empty());
+}
+
 TEST_CASE("a bare module declaration expands as an instance", "[lower][inst]") {
   // `moda u;` parses as a data declaration; W3's ModuleDB fallback recognises
   // it as an instance with default connections.

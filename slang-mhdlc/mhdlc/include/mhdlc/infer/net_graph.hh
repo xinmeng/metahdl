@@ -27,6 +27,10 @@ struct InstanceConnection {
   /// Base net the port connects to. Empty when the port is unconnected, the
   /// connection is a literal/non-lvalue, or the port is an interface port.
   std::string netName;
+  /// Replaced literal text when a numeric connection-rule replacement turned
+  /// the port into a constant (legacy mhdlc prints, e.g., `.port(1'b0)`).
+  /// Empty when the connection is a net. Mutually exclusive with @c netName.
+  std::string constantText;
   /// True when the connection is a plain net (default, rule-derived or a bare
   /// identifier): instance port widths are propagated to it.
   bool plainNet = false;

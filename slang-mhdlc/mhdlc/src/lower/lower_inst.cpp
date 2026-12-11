@@ -16,7 +16,7 @@ constexpr int kModuleIndent = 3;
 constexpr int kConnectionIndent = 6;
 
 /// True for expressions whose base is a plain net that a connection regex can
-/// legitimately rewrite to nothing. W3 marks such a rule result as
+/// legitimately rewrite to nothing. W3 marks such an empty rule result as
 /// `unconnected` with an empty net name, but keeps the original expression.
 bool isPlainNetExpression(const ExpressionSyntax& expr) {
   switch (expr.kind) {
@@ -72,14 +72,18 @@ std::string renameBase(std::string_view text, std::string_view netName) {
 
 /// Prints one expanded connection expression.
 std::string connectionExpression(const infer::InstanceConnection& connection) {
+  // A numeric regex replacement is a constant connection; W3 carries the
+  // replaced literal text because legacy mhdlc prints the literal itself.
+  if (!connection.constantText.empty())
+    return connection.constantText;
   if (!connection.expr)
     return connection.netName;
 
   const std::string text = expressionText(*connection.expr);
   if (connection.netName.empty()) {
-    // A regex rule can rewrite a plain net to an empty or numeric name; W3
-    // represents that as an unconnected port. Literal and non-lvalue
-    // expressions are printed as written.
+    // A regex rule can rewrite a plain net to an empty name; W3 represents
+    // that as an unconnected port. Literal and non-lvalue expressions are
+    // printed as written.
     if (connection.unconnected && isPlainNetExpression(*connection.expr))
       return {};
     return text;

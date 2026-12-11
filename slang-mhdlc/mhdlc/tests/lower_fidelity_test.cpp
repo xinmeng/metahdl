@@ -141,3 +141,52 @@ TEST_CASE("lowered blocks keep leading, item and trailing comments",
   INFO(test::elaborationError(full));
   CHECK(test::elaborationError(full).empty());
 }
+
+TEST_CASE("fsm prologue comments are emitted exactly once", "[lower][fidelity]") {
+  const std::string sv = lowerText(
+      "input clk;\n"
+      "input rst_n;\n"
+      "input d;\n"
+      "output logic q;\n"
+      "output logic x2;\n"
+      "fsm f, clk, rst_n; // fsm header\n"
+      "// prologue lead\n"
+      "q = 1'b0; // note a\n"
+      "/* between */\n"
+      "x2 = d; // note b\n"
+      "IDLE: begin\n"
+      "   goto IDLE;\n"
+      "end\n"
+      "endfsm\n",
+      "fsmprologue");
+
+  // The header comment moves to the always_ff line; the genuine leading
+  // comment of the first statement stays above it.
+  CHECK(sv.find("always_ff @(posedge clk or negedge rst_n) // fsm header\n") !=
+        std::string::npos);
+  CHECK(sv.find("   always_comb begin\n"
+                "      // prologue lead\n"
+                "      q = 1'b0; // note a\n"
+                "      /* between */\n"
+                "      x2 = d; // note b\n") != std::string::npos);
+
+  // Statement i's trailing comment is attached to line i; statement i+1's text
+  // starts with the remainder of that line by construction. It must not be
+  // printed a second time as leading trivia, while the block comment between
+  // the two assignments belongs to the second statement and is kept.
+  const auto occurrences = [&sv](std::string_view needle) {
+    size_t count = 0;
+    for (size_t pos = sv.find(needle); pos != std::string::npos;
+         pos = sv.find(needle, pos + needle.size()))
+      ++count;
+    return count;
+  };
+  CHECK(occurrences("// note a") == 1);
+  CHECK(occurrences("/* between */") == 1);
+  CHECK(occurrences("// note b") == 1);
+  CHECK(occurrences("// prologue lead") == 1);
+  CHECK(occurrences("// fsm header") == 1);
+
+  INFO(test::elaborationError(sv));
+  CHECK(test::elaborationError(sv).empty());
+}

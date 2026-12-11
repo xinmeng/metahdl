@@ -146,15 +146,29 @@ void applyRegexRule(InstanceConnection& connection, std::string_view rule,
     const std::regex regex(pattern);
     const std::string replaced =
         std::regex_replace(connection.netName, regex, replacement);
-    if (replaced.empty() || startsWithDigit(replaced)) {
-      // Legacy turns numeric results into literals / drops empty nets.
+    if (replaced.empty()) {
+      // Legacy drops the net when the rewrite is empty: the port stays
+      // unconnected.
       connection.netName.clear();
+      connection.constantText.clear();
       connection.plainNet = false;
       connection.explicitSlice = false;
       connection.unconnected = true;
       return;
     }
+    if (startsWithDigit(replaced)) {
+      // Legacy turns numeric results into constants instead of nets; keep the
+      // replaced text so lowering prints `.port(1'b0)` rather than losing the
+      // connection.
+      connection.netName.clear();
+      connection.constantText = replaced;
+      connection.plainNet = false;
+      connection.explicitSlice = false;
+      connection.unconnected = false;
+      return;
+    }
     connection.netName = replaced;
+    connection.constantText.clear();
   }
   catch (const std::regex_error&) {
     diagnostics.push_back(Diagnostic::error(
@@ -309,7 +323,8 @@ public:
     for (const auto& instance : *instances_) {
       const void* site = instance.instance;
       for (const auto& connection : instance.connections) {
-        if (connection.direction == PortDir::Interface || connection.unconnected)
+        if (connection.direction == PortDir::Interface || connection.unconnected ||
+            !connection.constantText.empty())
           continue;
         const bool input = connection.direction == PortDir::Input ||
                            connection.direction == PortDir::Inout;
