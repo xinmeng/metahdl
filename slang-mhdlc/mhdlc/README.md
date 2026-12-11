@@ -38,9 +38,9 @@ ctest --test-dir mhdlc/build --output-on-failure
 
 可执行文件：`mhdlc/build/slang-mhdlc`。
 
-## 当前状态（M0）
+## 当前状态（M0 + M1 编译器模式）
 
-已完成 M0 脚手架：
+已完成 M0 脚手架与 M1 编译器端到端接线：
 
 | 能力 | 入口 |
 |---|---|
@@ -50,17 +50,22 @@ ctest --test-dir mhdlc/build --output-on-failure
 | `-mb`/`-ib` 目录索引与文件名/模块名解析 | `src/input_resolver.cpp` |
 | `.v/.sv` 模块接口提取（ANSI/non-ANSI 端口、参数） | `src/ib_parser.cpp` |
 | 模块接口惰性加载与缓存 | `src/module_db.cpp` |
-| 编译器驱动骨架与退出码（0 成功 / 1 编译错误 / 2 用法错误） | `src/driver.cpp` |
+| `.mhdl` 预处理器 + 方言 Parser，推断/降级/代码生成，依赖调度与输出镜像 | `src/frontend/`、`src/driver.cpp` |
+| 编译器驱动与退出码（0 成功 / 1 编译错误 / 2 用法错误） | `src/driver.cpp` |
 
-M0 限制：
+M1 编译器模式限制：
 
-- `.mhdl` 文件尚未解析，编译器对其报
-  `slang-mhdlc: MetaHDL parsing is not implemented yet (M1)` 并返回 1。
+- 被例化模块按 `<module>.mhdl/.sv/.v` 文件名自动加载；无法从文件名推断的模块报
+  `mhdl::driver.missing-module`。
+- 生成代码不含 `` `line `` 指令：M1 降级是重新合成代码而非复制预处理 token 流；
+  `-L` 保留为兼容选项（当前无效果）。
+- `-C` 复制原始 `.v/.sv` 源文件（旧工具复制的是预处理后的 token 流）。
 - IB 解析只提取 module 端口/参数，不做 body-skip 优化（见 M1 Task 22）。
-- 例化依赖的自动加载、推断、降级与代码生成均在 M1+。
 
 ## 测试
 
 - Catch2 单测：`mhdlc_tests`（`ctest -R 'options|input-resolver|ib-parser|module-db'`）。
 - 集成测试：`analysis-dispatch`（桩 Python 验证 argv/退出码透传）、
-  `driver`（SV 成功 0、`.mhdl` 报未实现 1、缺 `-mb` 用法错误 2、`-l` 日志）。
+  `driver`（SV/MHDL 编译、`-f`、`-l`、缺 `-mb` 用法错误）、
+  `e2e-basic`（输出镜像、`-verilog`、`-CL/-L`、`-C`、`-f`、循环/缺失依赖）、
+  `e2e-compile`（生成代码 slang parse+elaborate）。

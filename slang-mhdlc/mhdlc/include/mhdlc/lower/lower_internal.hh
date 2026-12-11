@@ -9,6 +9,10 @@
 #include "mhdlc/lower/lower.hh"
 #include "slang/syntax/AllSyntax.h"
 
+namespace slang {
+class SourceManager;
+} // namespace slang
+
 namespace mhdlc::lower {
 
 /// Output language. W4a-W4b1 implemented the SystemVerilog dialect; W4b2 adds
@@ -21,6 +25,8 @@ enum class Dialect { SystemVerilog, Verilog2001 };
 struct EmitContext {
   Dialect dialect = Dialect::SystemVerilog;
   const Options& options;
+  /// Optional source manager for `-CL` (`// <file>:<line>`) comments.
+  const slang::SourceManager* sourceManager = nullptr;
 
   bool verilog() const { return dialect == Dialect::Verilog2001; }
   CaseModifier caseModifier() const { return options.caseModifier; }

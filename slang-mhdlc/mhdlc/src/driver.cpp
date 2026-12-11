@@ -1,15 +1,28 @@
 #include "mhdlc/driver.hh"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "mhdlc/frontend/frontend.hh"
 #include "mhdlc/ib_parser.hh"
+#include "mhdlc/infer/infer.hh"
 #include "mhdlc/input_resolver.hh"
+#include "mhdlc/lower/lower.hh"
 #include "mhdlc/module_db.hh"
+#include "slang/diagnostics/Diagnostics.h"
 
 namespace mhdlc {
 namespace {
@@ -32,45 +45,701 @@ void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& inter
   }
 }
 
+std::string canonicalPath(const std::string& path) {
+  std::error_code ec;
+  fs::path canonical = fs::weakly_canonical(path, ec);
+  if (!ec)
+    return canonical.string();
+  ec.clear();
+  fs::path absolute = fs::absolute(path, ec);
+  if (!ec)
+    return absolute.lexically_normal().string();
+  return path;
+}
+
+std::string extensionOf(const std::string& path) {
+  return fs::path(path).extension().string();
+}
+
+bool isMetaHDLPath(const std::string& path) { return extensionOf(path) == ".mhdl"; }
+
+bool isSystemVerilogPath(const std::string& path) {
+  const std::string extension = extensionOf(path);
+  return extension == ".v" || extension == ".sv";
+}
+
+std::string fileNameOf(const std::string& path) {
+  return fs::path(path).filename().string();
+}
+
+std::string stemOf(const std::string& path) { return fs::path(path).stem().string(); }
+
+/// True when @a path is inside @a base (both are absolute or both relative).
+bool isUnder(const fs::path& path, const fs::path& base) {
+  std::error_code ec;
+  const fs::path relative = fs::relative(path, base, ec);
+  if (ec || relative.empty())
+    return false;
+  const auto first = relative.begin();
+  return first != relative.end() && *first != "..";
+}
+
+void printLocationPrefix(const slang::SourceManager& sourceManager,
+                         slang::SourceLocation location) {
+  const std::string text = formatSourceLocation(sourceManager, location);
+  if (!text.empty())
+    std::fprintf(stderr, "%s: ", text.c_str());
+  else
+    std::fputs("slang-mhdlc: ", stderr);
+}
+
+/// The MVARs the compiler pipeline needs (Task 33); Task 34 extends this into
+/// the full metahdl variable module.
+struct ModuleSettings {
+  std::string modname;
+  std::string outfile;
+  int64_t hierarchyDepth = 300;
+};
+
+std::optional<std::string> scalarText(const slang::syntax::ExpressionSyntax& expression) {
+  using namespace slang::syntax;
+  switch (expression.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(expression.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::StringLiteralExpression:
+      return std::string(expression.as<LiteralExpressionSyntax>().literal.valueText());
+    case SyntaxKind::IntegerLiteralExpression:
+      return std::string(expression.as<LiteralExpressionSyntax>().literal.valueText());
+    default:
+      return std::nullopt;
+  }
+}
+
+ModuleSettings parseModuleSettings(const slang::syntax::MetaHDLModuleSyntax& unit,
+                                   std::string_view defaultName) {
+  using namespace slang::syntax;
+  ModuleSettings result;
+  result.modname = std::string(defaultName);
+  result.outfile = std::string(defaultName);
+
+  for (const auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::MetaHDLControlStatement)
+      continue;
+    auto& control = member->as<MetaHDLControlStatementSyntax>();
+    if (control.equals.kind != slang::parsing::TokenKind::Equals || !control.value)
+      continue;
+    const std::string name(control.name.valueText());
+    if (name != "modname" && name != "outfile" && name != "hierachydepth")
+      continue;
+    const std::optional<std::string> text = scalarText(*control.value);
+    if (!text || text->empty())
+      continue;
+    if (name == "modname")
+      result.modname = *text;
+    else if (name == "outfile")
+      result.outfile = *text;
+    else {
+      std::string digits;
+      for (char c : *text) {
+        if (c != '_')
+          digits.push_back(c);
+      }
+      try {
+        const int64_t depth = std::stoll(digits);
+        if (depth > 0)
+          result.hierarchyDepth = depth;
+      }
+      catch (...) {
+      }
+    }
+  }
+  return result;
+}
+
+struct DependencyRef {
+  std::string moduleName;
+  slang::SourceLocation location;
+};
+
+struct StackEntry {
+  std::string canonicalPath;
+  std::string displayName;
+};
+
+struct ModuleCacheEntry {
+  bool success = false;
+  ModuleInterface iface;
+};
+
+class Compiler {
+public:
+  Compiler(const Options& opt, InputResolver& resolver, ModuleDB& moduleDb) :
+      opt_(opt), resolver_(resolver), moduleDb_(moduleDb) {}
+
+  int run();
+
+private:
+  void indexSources();
+  std::vector<std::string> expandFileLists() const;
+  std::vector<std::string> resolveInputs(const std::vector<std::string>& rawInputs);
+  void indexExplicitSources(const std::vector<std::string>& inputs);
+
+  std::vector<std::string> moduleSourceCandidates(std::string_view name) const;
+  bool hasModuleSource(std::string_view name) const;
+  std::optional<std::string> findModuleSource(std::string_view name,
+                                              slang::SourceLocation location,
+                                              const slang::SourceManager* sourceManager);
+  bool compileMetaHDL(const std::string& path, size_t depth, std::vector<StackEntry>& stack);
+  bool ensureDependency(const DependencyRef& dependency, size_t childDepth,
+                        std::vector<StackEntry>& stack,
+                        const slang::SourceManager& sourceManager);
+  bool loadSystemVerilogFile(const std::string& path, std::string_view expectedName,
+                             slang::SourceLocation location,
+                             const slang::SourceManager* sourceManager);
+  void collectDependencies(const slang::syntax::MetaHDLModuleSyntax& unit,
+                           std::vector<DependencyRef>& dependencies) const;
+  void collectDependencies(const slang::syntax::SyntaxList<slang::syntax::MemberSyntax>& members,
+                           std::vector<DependencyRef>& dependencies) const;
+
+  void registerInterface(const ModuleInterface& iface, std::string_view lookupName);
+  bool writeOutput(const std::string& sourcePath, std::string_view outfile,
+                   std::string_view text);
+  fs::path outputDirectoryFor(const std::string& sourcePath) const;
+  void copySource(const std::string& sourcePath);
+
+  void reportInferDiagnostics(const infer::InferredModule& inferred,
+                              const slang::SourceManager& sourceManager);
+  void reportLowerError(const lower::LowerError& error,
+                        const slang::SourceManager& sourceManager);
+  void reportError(std::string code, std::string message, slang::SourceLocation location = {},
+                   const slang::SourceManager* sourceManager = nullptr);
+
+  const Options& opt_;
+  InputResolver& resolver_;
+  ModuleDB& moduleDb_;
+  std::unordered_map<std::string, std::vector<std::string>> moduleSources_;
+  std::unordered_map<std::string, std::vector<std::string>> explicitSources_;
+  std::unordered_map<std::string, ModuleCacheEntry> cache_;
+  std::unordered_set<std::string> knownModules_;
+  std::unordered_set<std::string> loadedSystemVerilog_;
+  std::unordered_set<std::string> copiedSources_;
+  bool hadError_ = false;
+};
+
+void Compiler::indexSources() {
+  moduleSources_.clear();
+  for (const auto& file : resolver_.allFiles()) {
+    if (!isMetaHDLPath(file) && !isSystemVerilogPath(file))
+      continue;
+    moduleSources_[stemOf(file)].push_back(file);
+  }
+}
+
+std::vector<std::string> Compiler::expandFileLists() const {
+  std::vector<std::string> files = opt_.files;
+  for (const auto& listPath : opt_.fileLists) {
+    std::ifstream list(listPath);
+    if (!list)
+      throw UsageError("cannot open file list '" + listPath + "'");
+    std::string line;
+    while (std::getline(list, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      // Legacy semantics: blank lines and lines whose first character is '#'
+      // are skipped; no whitespace trimming is performed.
+      if (line.empty() || line.front() == '#')
+        continue;
+      files.push_back(line);
+    }
+  }
+  return files;
+}
+
+std::vector<std::string> Compiler::resolveInputs(const std::vector<std::string>& rawInputs) {
+  std::vector<std::string> result;
+  std::unordered_set<std::string> seen;
+  for (const auto& input : rawInputs) {
+    auto resolved = resolver_.findFile(input);
+    if (!resolved) {
+      std::fprintf(stderr, "slang-mhdlc: cannot find file '%s'\n", input.c_str());
+      hadError_ = true;
+      continue;
+    }
+    const std::string canonical = canonicalPath(*resolved);
+    if (!seen.insert(canonical).second)
+      continue;
+    result.push_back(*resolved);
+  }
+  return result;
+}
+
+void Compiler::indexExplicitSources(const std::vector<std::string>& inputs) {
+  explicitSources_.clear();
+  for (const auto& path : inputs) {
+    if (!isMetaHDLPath(path) && !isSystemVerilogPath(path))
+      continue;
+    explicitSources_[stemOf(path)].push_back(path);
+  }
+}
+
+std::vector<std::string> Compiler::moduleSourceCandidates(std::string_view name) const {
+  const std::string key(name);
+  auto it = explicitSources_.find(key);
+  if (it != explicitSources_.end() && !it->second.empty())
+    return it->second;
+  auto indexed = moduleSources_.find(key);
+  if (indexed != moduleSources_.end())
+    return indexed->second;
+  return {};
+}
+
+bool Compiler::hasModuleSource(std::string_view name) const {
+  return !moduleSourceCandidates(name).empty();
+}
+
+std::optional<std::string> Compiler::findModuleSource(std::string_view name,
+                                                      slang::SourceLocation location,
+                                                      const slang::SourceManager* sourceManager) {
+  const std::vector<std::string> candidates = moduleSourceCandidates(name);
+  if (candidates.empty())
+    return std::nullopt;
+
+  // Legacy resolution order: <name>.mhdl first, then .sv, then .v.
+  std::vector<std::string> preferred;
+  for (const char* extension : {".mhdl", ".sv", ".v"}) {
+    preferred.clear();
+    for (const auto& candidate : candidates) {
+      if (extensionOf(candidate) == extension)
+        preferred.push_back(candidate);
+    }
+    if (!preferred.empty())
+      break;
+  }
+  if (preferred.empty())
+    return std::nullopt;
+
+  if (preferred.size() > 1 && !opt_.fastDepend) {
+    std::string list;
+    for (const auto& candidate : preferred) {
+      if (!list.empty())
+        list += ", ";
+      list += candidate;
+    }
+    reportError("mhdl::driver.ambiguous-module",
+                "module '" + std::string(name) + "' is defined by multiple files: " + list +
+                    " (use -F to pick the first one)",
+                location, sourceManager);
+    return std::nullopt;
+  }
+  return preferred.front();
+}
+
+void Compiler::collectDependencies(
+    const slang::syntax::SyntaxList<slang::syntax::MemberSyntax>& members,
+    std::vector<DependencyRef>& dependencies) const {
+  using namespace slang::syntax;
+  for (const auto* member : members) {
+    if (!member)
+      continue;
+    if (member->kind == SyntaxKind::MetaHDLInstance) {
+      auto& instance = member->as<MetaHDLInstanceSyntax>();
+      if (!instance.moduleName.isMissing())
+        dependencies.push_back(
+            DependencyRef{std::string(instance.moduleName.valueText()),
+                          instance.moduleName.location()});
+      continue;
+    }
+    if (member->kind == SyntaxKind::GenerateRegion) {
+      collectDependencies(member->as<GenerateRegionSyntax>().members, dependencies);
+      continue;
+    }
+    if (member->kind != SyntaxKind::DataDeclaration)
+      continue;
+
+    // W3 resolves a single-declarator data declaration whose named type is a
+    // known module as an instance. It only becomes an instance when a module
+    // source exists, so that is the dependency test here too.
+    auto& declaration = member->as<DataDeclarationSyntax>();
+    if (!declaration.modifiers.empty() || declaration.declarators.size() != 1)
+      continue;
+    if (declaration.type->kind != SyntaxKind::NamedType)
+      continue;
+    auto& named = declaration.type->as<NamedTypeSyntax>();
+    if (named.name->kind != SyntaxKind::IdentifierName)
+      continue;
+    if (declaration.declarators[0]->initializer)
+      continue;
+    const std::string name(
+        named.name->as<IdentifierNameSyntax>().identifier.valueText());
+    if (hasModuleSource(name))
+      dependencies.push_back(
+          DependencyRef{name, declaration.declarators[0]->name.location()});
+  }
+}
+
+void Compiler::collectDependencies(const slang::syntax::MetaHDLModuleSyntax& unit,
+                                   std::vector<DependencyRef>& dependencies) const {
+  collectDependencies(unit.members, dependencies);
+}
+
+void Compiler::reportError(std::string code, std::string message,
+                           slang::SourceLocation location,
+                           const slang::SourceManager* sourceManager) {
+  hadError_ = true;
+  if (sourceManager)
+    printLocationPrefix(*sourceManager, location);
+  else
+    std::fputs("slang-mhdlc: ", stderr);
+  std::fprintf(stderr, "error: %s [%s]\n", message.c_str(), code.c_str());
+}
+
+void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
+                                      const slang::SourceManager& sourceManager) {
+  for (const auto& diagnostic : inferred.diagnostics) {
+    std::string_view severity;
+    switch (diagnostic.severity) {
+      case infer::Severity::Error:
+        severity = "error";
+        hadError_ = true;
+        break;
+      case infer::Severity::Warning:
+        severity = "warning";
+        break;
+      case infer::Severity::Note:
+        severity = "note";
+        break;
+    }
+
+    printLocationPrefix(sourceManager, diagnostic.location);
+    std::fprintf(stderr, "%.*s: %s [%s]\n", static_cast<int>(severity.size()), severity.data(),
+                 diagnostic.message.c_str(), diagnostic.code.c_str());
+  }
+}
+
+void Compiler::reportLowerError(const lower::LowerError& error,
+                                const slang::SourceManager& sourceManager) {
+  hadError_ = true;
+  const lower::Diagnostic& diagnostic = error.diagnostic();
+  printLocationPrefix(sourceManager, diagnostic.location);
+  std::fprintf(stderr, "error: %s [%s]\n", diagnostic.message.c_str(), diagnostic.code.c_str());
+}
+
+void Compiler::registerInterface(const ModuleInterface& iface, std::string_view lookupName) {
+  knownModules_.insert(iface.name);
+  moduleDb_.add(iface);
+  if (iface.name != lookupName) {
+    knownModules_.insert(std::string(lookupName));
+    ModuleInterface alias = iface;
+    alias.name = std::string(lookupName);
+    moduleDb_.add(std::move(alias));
+  }
+}
+
+fs::path Compiler::outputDirectoryFor(const std::string& sourcePath) const {
+  std::error_code ec;
+  const fs::path outputBase =
+      fs::absolute(fs::path(opt_.outputBase), ec).lexically_normal();
+  if (ec)
+    return fs::path(opt_.outputBase);
+
+  const fs::path source = fs::weakly_canonical(fs::path(sourcePath), ec);
+  if (ec)
+    return outputBase;
+
+  if (!opt_.mhdlBase.empty()) {
+    ec.clear();
+    const fs::path base = fs::weakly_canonical(fs::path(opt_.mhdlBase), ec);
+    if (!ec && isUnder(source, base)) {
+      const fs::path relative = fs::relative(source.parent_path(), base, ec);
+      if (!ec)
+        return (outputBase / relative).lexically_normal();
+    }
+  }
+  // IP sources are not mirrored (legacy compiler copied them to the output
+  // root because only -mb directories participate in MIRROR).
+  return outputBase;
+}
+
+bool Compiler::writeOutput(const std::string& sourcePath, std::string_view outfile,
+                           std::string_view text) {
+  const std::string extension = opt_.verilog ? ".v" : ".sv";
+  fs::path path = outputDirectoryFor(sourcePath) / (std::string(outfile) + extension);
+  path = path.lexically_normal();
+
+  std::error_code ec;
+  if (!path.parent_path().empty())
+    fs::create_directories(path.parent_path(), ec);
+  if (ec) {
+    reportError("mhdl::driver.output", "cannot create output directory '" +
+                                           path.parent_path().string() + "': " + ec.message());
+    return false;
+  }
+
+  std::ofstream output(path, std::ios::binary);
+  if (!output) {
+    reportError("mhdl::driver.output", "cannot open output file '" + path.string() + "'");
+    return false;
+  }
+  output << text;
+  if (!output) {
+    reportError("mhdl::driver.output", "failed to write output file '" + path.string() + "'");
+    return false;
+  }
+  return true;
+}
+
+void Compiler::copySource(const std::string& sourcePath) {
+  if (!opt_.copySources)
+    return;
+  const std::string canonical = canonicalPath(sourcePath);
+  if (!copiedSources_.insert(canonical).second)
+    return;
+
+  fs::path destination = outputDirectoryFor(sourcePath) / fileNameOf(sourcePath);
+  std::error_code ec;
+  if (!destination.parent_path().empty())
+    fs::create_directories(destination.parent_path(), ec);
+  if (ec) {
+    reportError("mhdl::driver.copy", "cannot create output directory '" +
+                                         destination.parent_path().string() + "': " +
+                                         ec.message());
+    return;
+  }
+  fs::copy_file(sourcePath, destination, fs::copy_options::overwrite_existing, ec);
+  if (ec)
+    reportError("mhdl::driver.copy", "cannot copy '" + sourcePath + "' to '" +
+                                         destination.string() + "': " + ec.message());
+}
+
+bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view expectedName,
+                                     slang::SourceLocation location,
+                                     const slang::SourceManager* sourceManager) {
+  const std::string canonical = canonicalPath(path);
+  if (!loadedSystemVerilog_.contains(canonical)) {
+    std::vector<ModuleInterface> interfaces;
+    try {
+      interfaces = parseIbInterfaces(path);
+    }
+    catch (const std::exception& e) {
+      // This is a source error, not a driver usage error: anchor it at the
+      // instantiating location when one is available.
+      hadError_ = true;
+      if (sourceManager)
+        printLocationPrefix(*sourceManager, location);
+      else
+        std::fputs("slang-mhdlc: ", stderr);
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return false;
+    }
+    loadedSystemVerilog_.insert(canonical);
+    for (auto& interface : interfaces) {
+      knownModules_.insert(interface.name);
+      moduleDb_.add(interface);
+    }
+    logInterfaces(opt_, interfaces);
+    copySource(path);
+  }
+
+  if (!expectedName.empty() && !knownModules_.contains(std::string(expectedName))) {
+    reportError("mhdl::driver.missing-module",
+                "module '" + std::string(expectedName) + "' is not defined in '" + path + "'",
+                location, sourceManager);
+    return false;
+  }
+  return true;
+}
+
+bool Compiler::ensureDependency(const DependencyRef& dependency, size_t childDepth,
+                                std::vector<StackEntry>& stack,
+                                const slang::SourceManager& sourceManager) {
+  auto source = findModuleSource(dependency.moduleName, dependency.location, &sourceManager);
+  if (!source) {
+    if (knownModules_.contains(dependency.moduleName))
+      return true;
+    reportError("mhdl::driver.missing-module",
+                "cannot find MetaHDL or SystemVerilog source for module '" +
+                    dependency.moduleName + "'",
+                dependency.location, &sourceManager);
+    return false;
+  }
+
+  if (isMetaHDLPath(*source))
+    return compileMetaHDL(*source, childDepth + 1, stack);
+  return loadSystemVerilogFile(*source, dependency.moduleName, dependency.location,
+                               &sourceManager);
+}
+
+bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
+                              std::vector<StackEntry>& stack) {
+  const std::string canonical = canonicalPath(path);
+  auto cached = cache_.find(canonical);
+  if (cached != cache_.end())
+    return cached->second.success;
+
+  const auto inStack = std::find_if(stack.begin(), stack.end(), [&](const StackEntry& entry) {
+    return entry.canonicalPath == canonical;
+  });
+  if (inStack != stack.end()) {
+    std::string chain;
+    for (auto it = inStack; it != stack.end(); ++it) {
+      if (!chain.empty())
+        chain += " -> ";
+      chain += it->displayName;
+    }
+    if (!chain.empty())
+      chain += " -> ";
+    chain += fileNameOf(path);
+    reportError("mhdl::driver.cycle", "instantiation cycle: " + chain);
+    return false;
+  }
+
+  stack.push_back(StackEntry{canonical, fileNameOf(path)});
+
+  std::unique_ptr<ParsedMetaHDLFile> parsed;
+  try {
+    parsed = ParsedMetaHDLFile::parse(path, opt_);
+  }
+  catch (const std::exception& e) {
+    reportError("mhdl::driver.parse", e.what());
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  const slang::syntax::MetaHDLModuleSyntax* unit = parsed->module();
+  if (!unit) {
+    reportError("mhdl::driver.parse", "source file '" + path + "' has no MetaHDL module body");
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  const std::string defaultName = stemOf(path);
+  const ModuleSettings settings = parseModuleSettings(*unit, defaultName);
+
+  if (parsed->hasErrors()) {
+    printSlangDiagnostics(parsed->sourceManager(), parsed->diagnostics());
+    hadError_ = true;
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  std::vector<DependencyRef> dependencies;
+  collectDependencies(*unit, dependencies);
+
+  bool dependencyFailed = false;
+  for (const auto& dependency : dependencies) {
+    if (depth + 1 > static_cast<size_t>(settings.hierarchyDepth)) {
+      reportError("mhdl::driver.hierarchy-depth",
+                  "module hierarchy depth limitation (" +
+                      std::to_string(settings.hierarchyDepth) +
+                      " levels) exceeded at instance of module '" + dependency.moduleName +
+                      "' (possible instantiation loop)",
+                  dependency.location, &parsed->sourceManager());
+      dependencyFailed = true;
+      continue;
+    }
+    if (!ensureDependency(dependency, depth, stack, parsed->sourceManager())) {
+      dependencyFailed = true;
+    }
+  }
+
+  if (dependencyFailed) {
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  infer::InferredModule inferred;
+  try {
+    inferred = infer::inferModule(*unit, settings.modname, moduleDb_);
+  }
+  catch (const std::exception& e) {
+    reportError("mhdl::driver.infer", "inference failed for module '" + settings.modname +
+                                         "': " + e.what());
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  reportInferDiagnostics(inferred, parsed->sourceManager());
+  if (infer::hasErrors(inferred.diagnostics)) {
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  std::string text;
+  try {
+    text = opt_.verilog
+               ? lower::lowerToVerilog(*unit, inferred, opt_, &parsed->sourceManager())
+               : lower::lowerToSystemVerilog(*unit, inferred, opt_, &parsed->sourceManager());
+  }
+  catch (const lower::LowerError& e) {
+    reportLowerError(e, parsed->sourceManager());
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  if (!writeOutput(path, settings.outfile, text)) {
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  ModuleInterface iface = inferred.iface;
+  iface.sourcePath = path;
+  logInterfaces(opt_, {iface});
+  registerInterface(iface, stemOf(path));
+
+  ModuleCacheEntry entry;
+  entry.success = true;
+  entry.iface = std::move(iface);
+  cache_[canonical] = std::move(entry);
+  stack.pop_back();
+  return true;
+}
+
+int Compiler::run() {
+  indexSources();
+  const std::vector<std::string> inputs = resolveInputs(expandFileLists());
+  indexExplicitSources(inputs);
+
+  // Load explicit SystemVerilog inputs first so MetaHDL modules can instantiate
+  // them regardless of command-line order. Parse errors are aggregated.
+  for (const auto& path : inputs) {
+    if (!isSystemVerilogPath(path))
+      continue;
+    loadSystemVerilogFile(path, {}, {}, nullptr);
+  }
+
+  std::vector<StackEntry> stack;
+  for (const auto& path : inputs) {
+    if (isMetaHDLPath(path)) {
+      compileMetaHDL(path, /* depth */ 0, stack);
+      continue;
+    }
+    if (isSystemVerilogPath(path))
+      continue;
+    std::fprintf(stderr, "slang-mhdlc: unsupported source file '%s'\n", path.c_str());
+    hadError_ = true;
+  }
+
+  if (hadError_)
+    return 1;
+  return 0;
+}
+
 } // namespace
 
 int runCompiler(const Options& opt) {
   InputResolver resolver(opt.mhdlBase, opt.ipBases, opt.includePaths, opt.fastDepend);
   resolver.scan();
   ModuleDB moduleDb(resolver);
-
-  int status = 0;
-  for (const auto& file : opt.files) {
-    auto resolved = resolver.findFile(file);
-    if (!resolved) {
-      std::fprintf(stderr, "slang-mhdlc: cannot find file '%s'\n", file.c_str());
-      status = 1;
-      continue;
-    }
-
-    const std::string extension = fs::path(*resolved).extension().string();
-    if (extension == ".mhdl") {
-      std::fprintf(stderr, "slang-mhdlc: MetaHDL parsing is not implemented yet (M1)\n");
-      status = 1;
-    }
-    else if (extension == ".v" || extension == ".sv") {
-      try {
-        auto interfaces = parseIbInterfaces(*resolved);
-        for (auto& interface : interfaces)
-          moduleDb.add(interface);
-        logInterfaces(opt, interfaces);
-      }
-      catch (const std::exception& e) {
-        std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
-        status = 1;
-      }
-    }
-    else {
-      std::fprintf(stderr, "slang-mhdlc: unsupported source file '%s'\n", resolved->c_str());
-      status = 1;
-    }
-  }
-  return status;
+  Compiler compiler(opt, resolver, moduleDb);
+  return compiler.run();
 }
 
 } // namespace mhdlc

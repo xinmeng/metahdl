@@ -8,6 +8,7 @@
 
 #include "mhdlc/lower/lower_internal.hh"
 #include "slang/syntax/SyntaxPrinter.h"
+#include "slang/text/SourceManager.h"
 
 namespace mhdlc::lower {
 
@@ -163,6 +164,20 @@ std::string endOfFileTrailingComment(const slang::syntax::MetaHDLModuleSyntax& u
     return {};
   return sameLineTrailingComment(
       parent->as<slang::syntax::CompilationUnitSyntax>().endOfFile);
+}
+
+/// `-CL`: a comment linking a generated construct to its `.mhdl` source line.
+/// This mirrors the legacy compiler's `PrintLoc` (`// <file>:<line>`).
+void appendCodeLocation(std::string& out, const EmitContext& ctx,
+                        slang::SourceLocation location) {
+  if (!ctx.options.codeLocation || !ctx.sourceManager || !location.valid())
+    return;
+  const slang::SourceManager& sourceManager = *ctx.sourceManager;
+  out += "// ";
+  out += std::string(sourceManager.getFileName(location));
+  out += ':';
+  out += std::to_string(sourceManager.getLineNumber(location));
+  out += '\n';
 }
 
 } // namespace
@@ -406,6 +421,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                         const infer::InferredModule& inferred,
                         const EmitContext& ctx) {
   std::string out;
+  if (ctx.options.codeLocation && ctx.sourceManager && !unit.members.empty())
+    appendCodeLocation(out, ctx, unit.getFirstToken().location());
   appendModuleHeader(out, inferred);
 
   // Tasks 28/29 replace ff/fsm members; top-level FSM blocks additionally
@@ -467,6 +484,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
             member->getFirstToken().location()});
       }
       std::string body;
+      appendCodeLocation(out, ctx, member->getFirstToken().location());
       appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index], ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
@@ -476,6 +494,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLFFStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
+      appendCodeLocation(out, ctx, member->getFirstToken().location());
       appendFfBlock(body, member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
                     inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
@@ -487,6 +506,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
         member->kind == slang::syntax::SyntaxKind::MetaHDLFSMNCStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
+      appendCodeLocation(out, ctx, member->getFirstToken().location());
       appendFsmBlock(body, member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
                      inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
@@ -495,6 +515,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLRawCode) {
+      appendCodeLocation(out, ctx, member->getFirstToken().location());
       appendSynthesizedChunk(
           out, synthesizedLeading(),
           rawCodeText(member->as<slang::syntax::MetaHDLRawCodeSyntax>()), firstChunk);
@@ -524,8 +545,9 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
 
 std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                                  const infer::InferredModule& inferred,
-                                 const Options& opt) {
-  return lowerModule(unit, inferred, EmitContext{Dialect::SystemVerilog, opt});
+                                 const Options& opt,
+                                 const slang::SourceManager* sourceManager) {
+  return lowerModule(unit, inferred, EmitContext{Dialect::SystemVerilog, opt, sourceManager});
 }
 
 } // namespace mhdlc::lower

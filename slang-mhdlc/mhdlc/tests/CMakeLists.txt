@@ -4,7 +4,7 @@ add_executable(mhdlc_tests options_test.cpp input_resolver_test.cpp ib_parser_te
                              infer_oracle_test.cpp infer_params_test.cpp infer_fsm_test.cpp
                              lower_skeleton_test.cpp lower_ff_test.cpp lower_fsm_test.cpp
                              lower_inst_test.cpp lower_fidelity_test.cpp
-                             lower_verilog_test.cpp)
+                             lower_verilog_test.cpp e2e_compile_test.cpp)
 target_link_libraries(mhdlc_tests PRIVATE mhdlc_core Catch2::Catch2WithMain)
 target_compile_definitions(mhdlc_tests PRIVATE MHDLC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME options COMMAND mhdlc_tests "[options]")
@@ -25,6 +25,7 @@ add_test(NAME lower-fsm COMMAND mhdlc_tests "[lower][fsm]")
 add_test(NAME lower-inst COMMAND mhdlc_tests "[lower][inst]")
 add_test(NAME lower-fidelity COMMAND mhdlc_tests "[lower][fidelity]")
 add_test(NAME lower-verilog COMMAND mhdlc_tests "[lower][verilog]")
+add_test(NAME e2e-compile COMMAND mhdlc_tests "[e2e][compile]")
 
 add_test(
   NAME analysis-dispatch
@@ -35,3 +36,9 @@ add_test(
   NAME driver
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/driver_test.sh
           $<TARGET_FILE:slang-mhdlc>)
+
+add_test(
+  NAME e2e-basic
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e_basic_test.sh
+          $<TARGET_FILE:slang-mhdlc>)
+set_tests_properties(e2e-basic PROPERTIES TIMEOUT 60)

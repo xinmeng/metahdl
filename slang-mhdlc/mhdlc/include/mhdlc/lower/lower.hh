@@ -9,6 +9,10 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceLocation.h"
 
+namespace slang {
+class SourceManager;
+} // namespace slang
+
 namespace mhdlc::lower {
 
 /// A fatal lowering diagnostic.
@@ -44,9 +48,14 @@ private:
 /// one global alphabetical port list (legacy mhdlc symbol-table order);
 /// synthesized declarations are sorted by name; no timestamps or source paths
 /// are embedded.
+///
+/// When @a sourceManager is provided and `Options::codeLocation` is set, each
+/// replaced member is preceded by a `// <file>:<line>` comment pointing back to
+/// the `.mhdl` source (`-CL`). Without a source manager no comments are emitted.
 std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                                  const infer::InferredModule& inferred,
-                                 const Options& opt);
+                                 const Options& opt,
+                                 const slang::SourceManager* sourceManager = nullptr);
 
 /// Verilog-2001 lowering (Task 32).
 ///
@@ -62,6 +71,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
 /// unnamed-block declarations, and any member the emitter cannot translate).
 std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const infer::InferredModule& inferred,
-                           const Options& opt);
+                           const Options& opt,
+                           const slang::SourceManager* sourceManager = nullptr);
 
 } // namespace mhdlc::lower

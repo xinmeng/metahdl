@@ -708,9 +708,10 @@ std::string dialectTextWithGoto(const SyntaxNode& node, std::string_view nsName,
 
 std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const infer::InferredModule& inferred,
-                           const Options& opt) {
+                           const Options& opt,
+                           const slang::SourceManager* sourceManager) {
   validateVerilogSupport(unit, inferred);
-  return lowerModule(unit, inferred, EmitContext{Dialect::Verilog2001, opt});
+  return lowerModule(unit, inferred, EmitContext{Dialect::Verilog2001, opt, sourceManager});
 }
 
 } // namespace mhdlc::lower
