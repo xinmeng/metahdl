@@ -1,6 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -477,6 +480,87 @@ TEST_CASE("MetaHDL instances parse implicit and extended connections", "[mhdl-pa
     CHECK(x1m.items.empty());
 
     CHECK(f.print(cu) == text);
+}
+
+namespace {
+
+std::string readFixture(std::string_view name) {
+    namespace fs = std::filesystem;
+    fs::path path = fs::path(MHDLC_FIXTURE_DIR) / "metahdl" / name;
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        throw std::runtime_error("failed to open fixture " + path.string());
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+TEST_CASE("MetaHDL dialect fixtures parse without diagnostics", "[mhdl-parser][fixtures]") {
+    for (std::string_view name : {"ff.mhdl", "fsm.mhdl", "rawcode.mhdl", "metahdl.mhdl",
+                                  "inst.mhdl", "mixed.mhdl"}) {
+        std::string text = readFixture(name);
+        ParseFixture f(text, name);
+        auto& cu = f.parseMetaHDL();
+        INFO(std::string(name));
+        INFO(f.diagSummary());
+
+        CHECK(f.diagnostics().empty());
+        REQUIRE(cu.members.size() == 1);
+        CHECK(cu.members[0]->kind == SyntaxKind::MetaHDLModule);
+        CHECK(f.print(cu) == text);
+    }
+}
+
+TEST_CASE("MetaHDL parse directive fixture reports not supported", "[mhdl-parser][fixtures]") {
+    std::string text = readFixture("parse.mhdl");
+    ParseFixture f(text, "parse.mhdl");
+    f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    CHECK(f.hasDiag(slang::diag::MetaHDLParseNotSupported));
+}
+
+TEST_CASE("MetaHDL mixed fixture contains standard SV and dialect members",
+          "[mhdl-parser][fixtures]") {
+    std::string text = readFixture("mixed.mhdl");
+    ParseFixture f(text, "mixed.mhdl");
+    auto& cu = f.parseMetaHDL();
+    INFO(f.diagSummary());
+
+    REQUIRE(f.diagnostics().empty());
+    auto& module = cu.members[0]->as<MetaHDLModuleSyntax>();
+
+    auto hasKind = [&](SyntaxKind kind) {
+        for (auto* member : module.members) {
+            if (member->kind == kind)
+                return true;
+        }
+        return false;
+    };
+
+    CHECK(hasKind(SyntaxKind::PackageDeclaration));
+    CHECK(hasKind(SyntaxKind::PackageImportDeclaration));
+    CHECK(hasKind(SyntaxKind::ParameterDeclarationStatement));
+    CHECK(hasKind(SyntaxKind::PortDeclaration));
+    CHECK(hasKind(SyntaxKind::DataDeclaration));
+    CHECK(hasKind(SyntaxKind::AlwaysCombBlock));
+    CHECK(hasKind(SyntaxKind::MetaHDLFFStatement));
+    CHECK(hasKind(SyntaxKind::MetaHDLInstance));
+
+    // The always_comb body has a block-local declaration followed by statements.
+    const MemberSyntax* alwaysMember = nullptr;
+    for (auto* member : module.members) {
+        if (member->kind == SyntaxKind::AlwaysCombBlock)
+            alwaysMember = member;
+    }
+    REQUIRE(alwaysMember);
+    auto& alwaysComb = alwaysMember->as<ProceduralBlockSyntax>();
+    REQUIRE(alwaysComb.statement->kind == SyntaxKind::SequentialBlockStatement);
+    auto& block = alwaysComb.statement->as<BlockStatementSyntax>();
+    REQUIRE(block.items.size() == 3);
+    CHECK(block.items[0]->kind == SyntaxKind::DataDeclaration);
+    CHECK(block.items[1]->kind == SyntaxKind::ExpressionStatement);
+    CHECK(block.items[2]->kind == SyntaxKind::ConditionalStatement);
 }
 
 TEST_CASE("MetaHDL keywords remain identifiers in .sv files", "[mhdl-parser][keywords]") {

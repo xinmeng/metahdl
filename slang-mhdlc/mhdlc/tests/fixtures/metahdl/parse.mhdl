@@ -1,0 +1,1 @@
+metahdl parse "mkhdl -o out";

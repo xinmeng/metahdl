@@ -1,0 +1,7 @@
+moda;
+moda x1_moda ( x1_ + );
+moda x2_moda ( x2_ + , + _22 );
+moda x3_moda ( "s/o/out/g", "s/i/in/g" );
+moda x4_moda ( .i1(a), .o1(b), x_ +, + _y );
+modc #( .A(2), .B(3) ) x0_modc ( x0_ + );
+modc #( SETA, SETB ) x1_modc;

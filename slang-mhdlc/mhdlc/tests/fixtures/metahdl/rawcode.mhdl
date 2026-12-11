@@ -1,0 +1,8 @@
+rawcode
+// raw content is not parsed or preprocessed
+`ifdef UNDEFINED_MACRO
+assign x = 1'b1;
+`endif
+module not_a_real_module;
+endmodule
+endrawcode

@@ -1,0 +1,20 @@
+input clk;
+input rst_n;
+input req;
+output ack;
+fsm cmdrx, clk, rst_n;
+ack = 1'b0;
+IDLE: begin
+  if (req) goto DATA;
+  else goto IDLE;
+end
+DATA: begin
+  ack = 1'b1;
+  goto IDLE;
+end
+endfsm
+fsm_nc manual, clk, rst_n;
+S0: begin
+  goto S0;
+end
+endfsm
