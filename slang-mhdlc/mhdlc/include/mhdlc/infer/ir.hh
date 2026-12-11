@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -168,6 +169,9 @@ struct BlockIR {
   const slang::syntax::MemberSyntax* syntax = nullptr;
   /// Scope for the body of a procedural block (Always/Initial/Final).
   std::unique_ptr<Scope> scope;
+  /// Position in the module body, monotonic in source order. Used for EVAR
+  /// (`metahdl clock/reset = ...;`) position semantics.
+  size_t order = 0;
 };
 
 /// A MetaHDL instance, either parsed as a dialect instance or as a
@@ -194,6 +198,8 @@ struct SubroutineIR {
   std::string name;
   const slang::syntax::DataTypeSyntax* returnType = nullptr;
   std::unique_ptr<Scope> scope;
+  /// Declaration syntax; the body is walked as part of the net graph.
+  const slang::syntax::FunctionDeclarationSyntax* syntax = nullptr;
 };
 
 /// A `metahdl` control statement (`metahdl portchk;`,
@@ -206,6 +212,8 @@ struct ControlIR {
   std::optional<int64_t> number;
   std::string text;
   slang::SourceLocation location;
+  /// Position in the module body, monotonic in source order (EVAR semantics).
+  size_t order = 0;
 };
 
 /// Per-module intermediate representation built from the MetaHDL CST.

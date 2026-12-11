@@ -297,6 +297,13 @@ public:
     for (const auto& block : ir_.blocks)
       walkBlock(block);
 
+    // Subroutine bodies are walked unconditionally: every read/write of a
+    // module signal inside a function/task contributes, whether or not the
+    // subroutine is called. Calls are not traced (no argument mapping); see
+    // the W3 Fix B report for the documented semantics.
+    for (const auto& subroutine : ir_.subroutines)
+      walkSubroutine(subroutine);
+
     if (!instances_)
       return;
     for (const auto& instance : *instances_) {
@@ -329,6 +336,26 @@ public:
   }
 
 private:
+  /// Resolves an EVAR-like control (`metahdl clock = X;`) as of @a blockOrder.
+  /// Assignments take effect from their source position onward, so a block only
+  /// sees assignments that precede it. Without one, @a fallback applies.
+  std::string effectiveControlName(std::string_view name, size_t blockOrder,
+                                   std::string_view fallback) const {
+    const ControlIR* selected = nullptr;
+    for (const auto& control : ir_.controls) {
+      if (std::string_view(control.name) != name ||
+          control.op != ControlIR::Op::Assign || control.order > blockOrder ||
+          !control.value || control.value->kind != SyntaxKind::IdentifierName)
+        continue;
+      if (!selected || control.order >= selected->order)
+        selected = &control;
+    }
+    if (!selected)
+      return std::string(fallback);
+    return std::string(
+        selected->value->as<IdentifierNameSyntax>().identifier.valueText());
+  }
+
   void walkBlock(const BlockIR& block) {
     if (!block.syntax)
       return;
@@ -352,10 +379,17 @@ private:
       }
       case BlockIR::Kind::FF: {
         auto& ff = block.syntax->as<MetaHDLFFStatementSyntax>();
+        const auto keyword = ff.keyword.location();
         if (ff.clock)
           graph_.addSink(std::string(ff.clock.valueText()), ff.clock.location());
+        else
+          graph_.addSink(effectiveControlName("clock", block.order, "clock"),
+                         keyword);
         if (ff.reset)
           graph_.addSink(std::string(ff.reset.valueText()), ff.reset.location());
+        else
+          graph_.addSink(effectiveControlName("reset", block.order, "reset_n"),
+                         keyword);
         for (auto* item : ff.items) {
           if (!item)
             continue;
@@ -370,12 +404,17 @@ private:
       }
       case BlockIR::Kind::FSM: {
         auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
-        const auto kind = block.syntax->kind;
-        (void)kind;
+        const auto keyword = fsm.keyword.location();
         if (fsm.clock)
           graph_.addSink(std::string(fsm.clock.valueText()), fsm.clock.location());
+        else
+          graph_.addSink(effectiveControlName("clock", block.order, "clock"),
+                         keyword);
         if (fsm.reset)
           graph_.addSink(std::string(fsm.reset.valueText()), fsm.reset.location());
+        else
+          graph_.addSink(effectiveControlName("reset", block.order, "reset_n"),
+                         keyword);
         for (auto* statement : fsm.statements) {
           if (statement)
             walkStatement(*statement, *ir_.moduleScope, block.syntax);
@@ -392,6 +431,33 @@ private:
       case BlockIR::Kind::RawCode:
       case BlockIR::Kind::Control:
         return;
+    }
+  }
+
+  /// Walks a function/task body with its own scope, so subroutine locals,
+  /// arguments and the function return variable never become module signals.
+  void walkSubroutine(const SubroutineIR& subroutine) {
+    if (!subroutine.syntax)
+      return;
+    const Scope& scope =
+        subroutine.scope ? *subroutine.scope : *ir_.moduleScope;
+    const void* site = subroutine.syntax;
+    for (auto* item : subroutine.syntax->items) {
+      if (!item)
+        continue;
+      switch (item->kind) {
+        case SyntaxKind::DataDeclaration:
+        case SyntaxKind::NetDeclaration:
+        case SyntaxKind::TypedefDeclaration:
+        case SyntaxKind::ParameterDeclarationStatement:
+          continue;
+        default:
+          break;
+      }
+      if (ExpressionSyntax::isKind(item->kind))
+        handleExpression(item->as<ExpressionSyntax>(), scope, site);
+      else if (StatementSyntax::isKind(item->kind))
+        walkStatement(item->as<StatementSyntax>(), scope, site);
     }
   }
 

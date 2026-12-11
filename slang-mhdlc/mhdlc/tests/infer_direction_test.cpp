@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -346,4 +347,214 @@ TEST_CASE("unknown instantiated modules produce a warning", "[infer][direction][
   InferredModule inferred = inferModule(unit, "unknown", fixture.db());
   CHECK(hasCode(inferred.diagnostics, "mhdl::infer.unknown-module"));
   CHECK(inferred.findSignal("a") == nullptr);
+}
+
+TEST_CASE("function bodies contribute reads to the net graph",
+          "[infer][direction][subroutine]") {
+  MetaHDLParser parser(
+      "logic [7:0] seed;\n"
+      "function logic [7:0] add_seed(input logic [7:0] value);\n"
+      "  logic local_tmp;\n"
+      "  local_tmp = value[0];\n"
+      "  add_seed = value + seed + local_tmp;\n"
+      "endfunction\n"
+      "assign o = add_seed(8'h1);\n",
+      "directions_function_read.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "function_read", fixture.db());
+
+  // `seed` is only read inside the function body; it must still be a load.
+  CHECK(directionOf(inferred, "seed") == PortDir::Input);
+  CHECK(directionOf(inferred, "o") == PortDir::Output);
+  // Function locals, ports and the return variable never become signals.
+  CHECK(inferred.findSignal("local_tmp") == nullptr);
+  CHECK(inferred.findSignal("value") == nullptr);
+  CHECK(inferred.findSignal("add_seed") == nullptr);
+  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdl::infer.unused-signal"));
+}
+
+TEST_CASE("implicit nets read only inside a function keep Phase B widths",
+          "[infer][direction][subroutine][oracle]") {
+  MetaHDLParser parser(
+      "function logic [7:0] masked(input logic [7:0] value);\n"
+      "  masked = value & gate;\n"
+      "endfunction\n"
+      "assign o = masked(i);\n",
+      "directions_function_implicit.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "function_implicit", fixture.db());
+
+  // Without the function body read, `gate` has no tentative declaration and
+  // the oracle module fails to elaborate, losing every Phase B width.
+  REQUIRE(inferred.findSignal("gate"));
+  CHECK(inferred.findSignal("gate")->direction == PortDir::Input);
+  CHECK_FALSE(hasCode(inferred.diagnostics, "mhdl::infer.oracle-failed"));
+  CHECK_FALSE(inferred.stats.oracleFailed);
+  CHECK(inferred.stats.usedOracle);
+}
+
+TEST_CASE("task bodies contribute drivers to the net graph",
+          "[infer][direction][subroutine]") {
+  MetaHDLParser parser(
+      "output o;\n"
+      "task drive_o;\n"
+      "  logic tmp;\n"
+      "  tmp = 1'b1;\n"
+      "  o = tmp;\n"
+      "endtask\n"
+      "always_comb begin\n"
+      "  drive_o();\n"
+      "end\n",
+      "directions_task_write.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "task_write", fixture.db());
+
+  REQUIRE(inferred.findSignal("o"));
+  CHECK(inferred.findSignal("o")->direction == PortDir::Output);
+  // The write in the task body is a driver.
+  CHECK_FALSE(inferred.findSignal("o")->drivers.empty());
+  CHECK(inferred.findSignal("tmp") == nullptr);
+  CHECK(inferred.findSignal("drive_o") == nullptr);
+}
+
+TEST_CASE("bare ff blocks load the default clock and reset",
+          "[infer][direction][ff]") {
+  MetaHDLParser parser(
+      "ff;\n"
+      "  q, d;\n"
+      "endff\n",
+      "directions_ff_default.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "ff_default", fixture.db());
+
+  CHECK(directionOf(inferred, "clock") == PortDir::Input);
+  CHECK(directionOf(inferred, "reset_n") == PortDir::Input);
+  CHECK(directionOf(inferred, "d") == PortDir::Input);
+  CHECK(directionOf(inferred, "q") == PortDir::Output);
+  CHECK(inferred.findSignal("clk") == nullptr);
+  CHECK(inferred.findSignal("rst_n") == nullptr);
+}
+
+TEST_CASE("clock and reset control variables apply from their source position",
+          "[infer][direction][ff]") {
+  MetaHDLParser parser(
+      "ff;\n"
+      "  q0, d0;\n"
+      "endff\n"
+      "metahdl clock = clk_a;\n"
+      "metahdl reset = rst_a;\n"
+      "ff;\n"
+      "  q1, d1;\n"
+      "endff\n"
+      "metahdl clock = clk_b;\n"
+      "ff;\n"
+      "  q2, d2;\n"
+      "endff\n",
+      "directions_ff_evar.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "ff_evar", fixture.db());
+
+  // The first block precedes every assignment, so the defaults apply.
+  CHECK(directionOf(inferred, "clock") == PortDir::Input);
+  CHECK(directionOf(inferred, "reset_n") == PortDir::Input);
+  // Assignments before a block change its effective clock/reset.
+  CHECK(directionOf(inferred, "clk_a") == PortDir::Input);
+  CHECK(directionOf(inferred, "rst_a") == PortDir::Input);
+  // A later clock assignment does not retroactively change earlier blocks.
+  CHECK(directionOf(inferred, "clk_b") == PortDir::Input);
+  // `reset` still carries the rst_a value from before the second block, so
+  // both later blocks load it.
+  REQUIRE(inferred.findSignal("rst_a"));
+  CHECK(inferred.findSignal("rst_a")->sinks.size() == 2);
+  CHECK(inferred.findSignal("rst_b") == nullptr);
+}
+
+TEST_CASE("bare fsm blocks load the default clock and reset",
+          "[infer][direction][fsm]") {
+  MetaHDLParser parser(
+      "fsm f;\n"
+      "IDLE: begin\n"
+      "  busy = 1'b1;\n"
+      "  goto RUN;\n"
+      "end\n"
+      "RUN: begin\n"
+      "  busy = 1'b0;\n"
+      "  goto IDLE;\n"
+      "end\n"
+      "endfsm\n",
+      "directions_fsm_default.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "fsm_default", fixture.db());
+
+  CHECK(directionOf(inferred, "clock") == PortDir::Input);
+  CHECK(directionOf(inferred, "reset_n") == PortDir::Input);
+  CHECK(directionOf(inferred, "busy") == PortDir::Output);
+}
+
+TEST_CASE("inferred PortInfo keeps type text and width range separate",
+          "[infer][direction][port]") {
+  MetaHDLParser parser(
+      "typedef logic [7:0] byte_t;\n"
+      "input logic [7:0] i;\n"
+      "input [3:0] raw;\n"
+      "input byte_t named;\n"
+      "output logic [7:0] o;\n"
+      "assign o = i + raw;\n"
+      "assign o2 = named;\n",
+      "directions_port_info.mhdl");
+  auto& unit = parser.module();
+  INFO(parser.diagnosticSummary());
+  REQUIRE_FALSE(parser.hasErrors());
+
+  InferFixture fixture;
+  InferredModule inferred = inferModule(unit, "port_info", fixture.db());
+
+  // Keyword types keep only the keyword; the packed range is in widthExpr.
+  REQUIRE(inferred.findPort("i"));
+  CHECK(inferred.findPort("i")->info.typeText == "logic");
+  CHECK(inferred.findPort("i")->info.widthExpr == "7:0");
+  REQUIRE(inferred.findPort("o"));
+  CHECK(inferred.findPort("o")->info.typeText == "logic");
+  CHECK(inferred.findPort("o")->info.widthExpr == "7:0");
+
+  // An implicit type has no type text; the range stays in widthExpr.
+  REQUIRE(inferred.findPort("raw"));
+  CHECK(inferred.findPort("raw")->info.typeText.empty());
+  CHECK(inferred.findPort("raw")->info.widthExpr == "3:0");
+
+  // A named type keeps its base name.
+  REQUIRE(inferred.findPort("named"));
+  CHECK(inferred.findPort("named")->info.typeText == "byte_t");
+
+  // W4 can print typeText and widthExpr together without repeating a range.
+  for (const auto& port : inferred.iface.ports) {
+    CHECK(port.typeText.find('[') == std::string::npos);
+    CHECK(port.typeText.find(']') == std::string::npos);
+    CHECK(port.widthExpr.find('[') == std::string::npos);
+    CHECK(port.widthExpr.find(']') == std::string::npos);
+  }
 }

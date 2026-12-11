@@ -110,6 +110,8 @@ TEST_CASE("infer IR treats for loop variables and function locals as local",
   REQUIRE(ir.subroutines[0].scope);
   CHECK(ir.resolveName("local_tmp", *ir.subroutines[0].scope) == NameClass::Local);
   CHECK(ir.resolveName("value", *ir.subroutines[0].scope) == NameClass::Local);
+  // The function name is the return variable, never a module signal.
+  CHECK(ir.resolveName("inc", *ir.subroutines[0].scope) == NameClass::Local);
   // Module signals are still visible from the subroutine body.
   CHECK(ir.resolveName("acc", *ir.subroutines[0].scope) == NameClass::ModuleSignal);
 

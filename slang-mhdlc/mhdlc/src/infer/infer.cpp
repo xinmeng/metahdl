@@ -258,6 +258,71 @@ std::string logicDataTypeText(const DataTypeSyntax& type) {
   return printCompact(type);
 }
 
+/// Type keyword/base name used for PortInfo.typeText.
+///
+/// The M0/IB convention keeps packed dimensions out of typeText: widthExpr
+/// carries the range text. W4 prints the two fields independently, so keeping
+/// the range in one place avoids duplicate dimensions in generated ports.
+std::string portTypeText(const DataTypeSyntax& type) {
+  if (type.kind == SyntaxKind::ImplicitType) {
+    const auto& implicit = type.as<ImplicitTypeSyntax>();
+    return implicit.signing ? std::string(implicit.signing.valueText())
+                            : std::string();
+  }
+  if (type.kind == SyntaxKind::NamedType) {
+    // A packed dimension on a named type is parsed as part of the type name,
+    // e.g. `byte_t [3:0] x`; only the base name belongs in typeText.
+    const auto& name = *type.as<NamedTypeSyntax>().name;
+    if (name.kind == SyntaxKind::IdentifierSelectName)
+      return std::string(
+          name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    return printCompact(name);
+  }
+  if (IntegerTypeSyntax::isKind(type.kind))
+    return std::string(type.as<IntegerTypeSyntax>().keyword.valueText());
+  if (KeywordTypeSyntax::isKind(type.kind))
+    return std::string(type.as<KeywordTypeSyntax>().keyword.valueText());
+
+  // Struct/union/enum types may carry packed dimensions after the type body.
+  const SyntaxList<VariableDimensionSyntax>* dimensions = nullptr;
+  switch (type.kind) {
+    case SyntaxKind::StructType:
+    case SyntaxKind::UnionType:
+      dimensions = &type.as<StructUnionTypeSyntax>().dimensions;
+      break;
+    case SyntaxKind::EnumType:
+      dimensions = &type.as<EnumTypeSyntax>().dimensions;
+      break;
+    default:
+      break;
+  }
+  if (!dimensions || dimensions->empty())
+    return printCompact(type);
+
+  std::string result;
+  const SyntaxNode* stop = *dimensions->begin();
+  auto append = [&result](std::string_view text) {
+    if (text.empty())
+      return;
+    if (!result.empty())
+      result.push_back(' ');
+    result += text;
+  };
+  for (uint32_t i = 0; i < type.getChildCount(); ++i) {
+    if (const SyntaxNode* child = type.childNode(i)) {
+      if (child == stop)
+        break;
+      append(printCompact(*child));
+      continue;
+    }
+    const auto token = type.childToken(i);
+    if (token.isMissing() || token.rawText().empty())
+      continue;
+    append(token.rawText());
+  }
+  return result;
+}
+
 /// Rewrites a MetaHDL port declaration as an internal variable declaration so
 /// the oracle module does not need ANSI ports.
 std::string oraclePortDeclaration(const PortDeclarationSyntax& declaration) {
@@ -701,7 +766,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         port.info.typeText = decl->typeText;
       }
       else if (decl->type) {
-        port.info.typeText = printCompact(*decl->type);
+        port.info.typeText = portTypeText(*decl->type);
       }
     }
     result.iface.ports.push_back(port.info);

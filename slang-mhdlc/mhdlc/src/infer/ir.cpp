@@ -164,15 +164,22 @@ void addSubroutine(ModuleIR& ir, const FunctionDeclarationSyntax& fn) {
                                                      : SubroutineIR::Kind::Function;
   info.name = std::string(fn.prototype->name->getFirstToken().valueText());
   info.returnType = fn.prototype->returnType;
+  info.syntax = &fn;
   info.scope = createSubroutineScope(fn, *ir.moduleScope);
+  if (info.kind == SubroutineIR::Kind::Function && !info.name.empty()) {
+    // A function's name is its return variable inside the body: assignments to
+    // it are locals, not module-level drivers.
+    info.scope->addLocal(info.name, info.returnType);
+  }
   ir.moduleScope->addSubroutine(info.name, info.returnType);
   ir.subroutines.push_back(std::move(info));
 }
 
-void addControl(ModuleIR& ir, const MetaHDLControlStatementSyntax& stmt) {
+void addControl(ModuleIR& ir, const MetaHDLControlStatementSyntax& stmt, size_t order) {
   ControlIR control;
   control.name = std::string(stmt.name.valueText());
   control.location = stmt.name.location();
+  control.order = order;
   if (stmt.op) {
     control.op = stmt.op.kind == parsing::TokenKind::Plus ? ControlIR::Op::Plus : ControlIR::Op::Minus;
   }
@@ -418,10 +425,13 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
     const MemberSyntax* member;
     const StatementSyntax* body;
     BlockIR::Kind kind;
+    size_t order;
   };
   std::vector<PendingProcedure> pendingProcedures;
+  size_t nextOrder = 0;
 
   auto processMember = [&](auto&& self, const MemberSyntax& member) -> void {
+    const size_t order = nextOrder++;
     switch (member.kind) {
       case SyntaxKind::PortDeclaration:
         addPortDeclaration(ir, member.as<PortDeclarationSyntax>());
@@ -483,6 +493,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         BlockIR block;
         block.kind = BlockIR::Kind::ContinuousAssign;
         block.syntax = &member;
+        block.order = order;
         ir.blocks.push_back(std::move(block));
         return;
       }
@@ -492,24 +503,26 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
       case SyntaxKind::AlwaysLatchBlock: {
         auto& procedural = member.as<ProceduralBlockSyntax>();
         pendingProcedures.push_back(
-            {&member, procedural.statement, BlockIR::Kind::Always});
+            {&member, procedural.statement, BlockIR::Kind::Always, order});
         return;
       }
       case SyntaxKind::InitialBlock: {
         auto& procedural = member.as<ProceduralBlockSyntax>();
         pendingProcedures.push_back(
-            {&member, procedural.statement, BlockIR::Kind::Initial});
+            {&member, procedural.statement, BlockIR::Kind::Initial, order});
         return;
       }
       case SyntaxKind::FinalBlock: {
         auto& procedural = member.as<ProceduralBlockSyntax>();
-        pendingProcedures.push_back({&member, procedural.statement, BlockIR::Kind::Final});
+        pendingProcedures.push_back(
+            {&member, procedural.statement, BlockIR::Kind::Final, order});
         return;
       }
       case SyntaxKind::MetaHDLFFStatement: {
         BlockIR block;
         block.kind = BlockIR::Kind::FF;
         block.syntax = &member;
+        block.order = order;
         ir.blocks.push_back(std::move(block));
         return;
       }
@@ -518,11 +531,12 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         BlockIR block;
         block.kind = BlockIR::Kind::FSM;
         block.syntax = &member;
+        block.order = order;
         ir.blocks.push_back(std::move(block));
         return;
       }
       case SyntaxKind::MetaHDLControlStatement:
-        addControl(ir, member.as<MetaHDLControlStatementSyntax>());
+        addControl(ir, member.as<MetaHDLControlStatementSyntax>(), order);
         return;
       case SyntaxKind::MetaHDLMessageStatement:
       case SyntaxKind::MetaHDLExitStatement:
@@ -531,6 +545,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         BlockIR block;
         block.kind = BlockIR::Kind::RawCode;
         block.syntax = &member;
+        block.order = order;
         ir.blocks.push_back(std::move(block));
         return;
       }
@@ -562,6 +577,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
     BlockIR block;
     block.kind = pending.kind;
     block.syntax = pending.member;
+    block.order = pending.order;
     block.scope = createStatementScope(*pending.body, *ir.moduleScope);
     if (!block.scope)
       block.scope = std::make_unique<Scope>(ir.moduleScope.get());
