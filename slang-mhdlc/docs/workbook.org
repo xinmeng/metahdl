@@ -831,8 +831,8 @@ ctest --test-dir mhdlc/build --output-on-failure
 
 ** M1 完成项
 
-M0 内容保留在上方作为历史记录。M1 在 M0 共享接口不变的前提下交付 mhdlc
-兼容编译器模式：`.mhdl` 方言（预处理指令 + parser 产生式 + CST 节点）、
+M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、不改名的前提下
+交付 mhdlc 兼容编译器模式：`.mhdl` 方言（预处理指令 + parser 产生式 + CST 节点）、
 方向/宽度/参数/FSM 推断、SV/Verilog 降级与 CST 保真打印、依赖调度与用户
 控制变量、golden 回归和 DWC 复杂 SV 集成。Task 37 只做 vendor 快照与本
 节记录，不改代码。
