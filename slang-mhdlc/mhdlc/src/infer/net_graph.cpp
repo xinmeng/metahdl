@@ -71,6 +71,15 @@ NetTarget baseNet(const ExpressionSyntax& expr) {
       auto& paren = expr.as<ParenthesizedExpressionSyntax>();
       return baseNet(*paren.expression);
     }
+    case SyntaxKind::IdentifierSelectName: {
+      // slang parses `v[3:0]` as a select name rather than an element select.
+      auto& selectName = expr.as<IdentifierSelectNameSyntax>();
+      NetTarget target;
+      target.name = std::string(selectName.identifier.valueText());
+      target.hasSlice = !selectName.selectors.empty();
+      target.plain = !target.hasSlice;
+      return target;
+    }
     case SyntaxKind::ElementSelectExpression: {
       auto& select = expr.as<ElementSelectExpressionSyntax>();
       NetTarget target = baseNet(*select.left);

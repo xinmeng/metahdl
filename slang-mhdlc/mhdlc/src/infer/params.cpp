@@ -1,0 +1,342 @@
+#include "mhdlc/infer/params.hh"
+
+#include <memory>
+#include <optional>
+#include <utility>
+
+#include "mhdlc/infer/type_oracle.hh"
+#include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxTree.h"
+#include "slang/text/SourceManager.h"
+
+namespace mhdlc::infer {
+namespace {
+
+using namespace slang;
+using namespace slang::syntax;
+
+constexpr int MaxSubstituteDepth = 16;
+
+WidthExpr unknown() { return WidthExpr::unknown(); }
+
+/// Scope::WidthLookup view over a ParamEnv: parameters resolve, signals do not.
+class ParamLookup final : public Scope::WidthLookup {
+public:
+  explicit ParamLookup(const ParamEnv& params) : params_(params) {}
+
+  const WidthExpr* findSignalWidth(std::string_view) const override { return nullptr; }
+  const WidthExpr* findParamValue(std::string_view name) const override {
+    return params_.find(name);
+  }
+
+private:
+  const ParamEnv& params_;
+};
+
+WidthExpr evalExpression(const ExpressionSyntax& expr, const ParamEnv& params) {
+  Scope scope;
+  ParamLookup lookup(params);
+  scope.setWidthLookup(&lookup);
+  return evalConstant(expr, scope);
+}
+
+/// Parses @a text as an SV module and returns its first module member.
+///
+/// The SourceManager and tree are local; callers must consume the returned
+/// node inside the callback.
+template<typename Callback>
+bool withModule(std::string_view text, Callback&& callback) {
+  std::string moduleText(text);
+  auto sourceManager = std::make_shared<SourceManager>();
+  auto tree = SyntaxTree::fromFileInMemory(moduleText, *sourceManager,
+                                           "mhdlc_params.sv");
+  if (!tree)
+    return false;
+  for (const auto& diagnostic : tree->diagnostics()) {
+    if (diagnostic.isError())
+      return false;
+  }
+  const SyntaxNode& root = tree->root();
+  if (root.kind != SyntaxKind::CompilationUnit)
+    return false;
+  const auto& unit = root.as<CompilationUnitSyntax>();
+  if (unit.members.empty())
+    return false;
+  if (unit.members[0]->kind != SyntaxKind::ModuleDeclaration)
+    return false;
+  callback(unit.members[0]->as<ModuleDeclarationSyntax>());
+  return true;
+}
+
+/// Evaluates an expression text (`A + B`) in @a params.
+WidthExpr evalText(std::string_view text, const ParamEnv& params) {
+  std::string moduleText = "module __mhdlc_param;\n  localparam __mhdlc_param_value = ";
+  moduleText += text;
+  moduleText += ";\nendmodule\n";
+
+  WidthExpr result = unknown();
+  withModule(moduleText, [&](const ModuleDeclarationSyntax& module) {
+    for (auto* member : module.members) {
+      if (member->kind != SyntaxKind::ParameterDeclarationStatement)
+        continue;
+      const auto& parameter =
+          *member->as<ParameterDeclarationStatementSyntax>().parameter;
+      if (parameter.kind != SyntaxKind::ParameterDeclaration)
+        continue;
+      for (auto* declarator : parameter.as<ParameterDeclarationSyntax>().declarators) {
+        if (!declarator || !declarator->initializer)
+          continue;
+        result = evalExpression(*declarator->initializer->expr, params);
+        return;
+      }
+    }
+  });
+  return result;
+}
+
+/// Evaluates an IB port range (`A-1:0`) in @a params.
+WidthExpr evalRangeText(std::string_view rangeText, const ParamEnv& params) {
+  std::string moduleText = "module __mhdlc_range;\n  logic [";
+  moduleText += rangeText;
+  moduleText += "] __mhdlc_range_value;\nendmodule\n";
+
+  WidthExpr result = unknown();
+  withModule(moduleText, [&](const ModuleDeclarationSyntax& module) {
+    for (auto* member : module.members) {
+      if (member->kind != SyntaxKind::DataDeclaration)
+        continue;
+      const auto& declaration = member->as<DataDeclarationSyntax>();
+      if (!declaration.type || !IntegerTypeSyntax::isKind(declaration.type->kind))
+        continue;
+      const auto& type = declaration.type->as<IntegerTypeSyntax>();
+      if (type.dimensions.empty())
+        continue;
+      Scope scope;
+      ParamLookup lookup(params);
+      scope.setWidthLookup(&lookup);
+      WidthExpr total = WidthExpr::constant(1);
+      for (auto* dimension : type.dimensions) {
+        if (!dimension) {
+          total = unknown();
+          break;
+        }
+        WidthExpr width = dimensionWidth(*dimension, scope);
+        if (width.isUnknown()) {
+          total = unknown();
+          break;
+        }
+        total = WidthExpr::mul(std::move(total), std::move(width));
+      }
+      result = std::move(total);
+      return;
+    }
+  });
+  return result;
+}
+
+/// Folds a fully concrete range with slang, per spec 5.4.
+std::optional<WidthExpr> slangPortWidth(const mhdlc::PortInfo& port,
+                                        const ParamEnv& params) {
+  std::vector<TypeOracle::ProbeParam> probeParams;
+  for (const auto& [name, value] : params.values()) {
+    const std::optional<int64_t> constant = value.constantValue();
+    if (!constant)
+      return std::nullopt;
+    probeParams.push_back({name, std::to_string(*constant)});
+  }
+
+  const OracleResult result = TypeOracle::probeWidths(
+      probeParams, {{port.name, port.widthExpr}});
+  if (!result.ok)
+    return std::nullopt;
+  auto it = result.widths.find(port.name);
+  if (it == result.widths.end() || it->second <= 0)
+    return std::nullopt;
+  return WidthExpr::constant(it->second);
+}
+
+WidthExpr substituteImpl(const ParamEnv& params, const WidthExpr& value, int depth) {
+  if (depth > MaxSubstituteDepth)
+    return unknown();
+
+  if (value.kind == WidthExpr::Kind::Symbol) {
+    const WidthExpr* bound = params.find(value.name);
+    if (!bound || bound == &value)
+      return value;
+    return substituteImpl(params, *bound, depth + 1);
+  }
+
+  if (value.args.empty())
+    return value;
+
+  WidthExpr result = value;
+  for (auto& arg : result.args)
+    arg = substituteImpl(params, arg, depth + 1);
+
+  switch (result.kind) {
+    case WidthExpr::Kind::Add:
+    case WidthExpr::Kind::Sub:
+    case WidthExpr::Kind::Mul:
+    case WidthExpr::Kind::Div:
+    case WidthExpr::Kind::Mod:
+    case WidthExpr::Kind::Power:
+      if (result.args.size() == 2)
+        return WidthExpr::binary(result.kind, std::move(result.args[0]),
+                                 std::move(result.args[1]));
+      break;
+    case WidthExpr::Kind::Max:
+      if (result.args.size() == 2)
+        return WidthExpr::max(std::move(result.args[0]), std::move(result.args[1]));
+      break;
+    default:
+      break;
+  }
+  return result;
+}
+
+void bindOverride(ParamEnv& params, const mhdlc::ModuleInterface& interface,
+                  std::vector<bool>& overridden, std::string_view name,
+                  WidthExpr value, slang::SourceLocation location,
+                  std::vector<Diagnostic>& diagnostics) {
+  size_t index = interface.params.size();
+  for (size_t i = 0; i < interface.params.size(); ++i) {
+    if (interface.params[i].name == name) {
+      index = i;
+      break;
+    }
+  }
+  if (index == interface.params.size()) {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdlc::infer.unknown-param",
+        "module '" + interface.name + "' has no parameter '" + std::string(name) + "'",
+        location));
+    return;
+  }
+  if (overridden[index]) {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdlc::infer.duplicate-param",
+        "parameter '" + std::string(name) + "' of module '" + interface.name +
+            "' is overridden more than once",
+        location));
+    return;
+  }
+  overridden[index] = true;
+  params.bind(std::string(name), std::move(value));
+}
+
+} // namespace
+
+void ParamEnv::bind(std::string name, WidthExpr value) {
+  values_[std::move(name)] = std::move(value);
+}
+
+const WidthExpr* ParamEnv::find(std::string_view name) const {
+  auto it = values_.find(std::string(name));
+  return it == values_.end() ? nullptr : &it->second;
+}
+
+WidthExpr ParamEnv::substitute(const WidthExpr& value) const {
+  return substituteImpl(*this, value, 0);
+}
+
+ParamEnv moduleParamEnv(const ModuleIR& ir) {
+  ParamEnv result;
+  for (const auto& param : ir.params) {
+    // Preserve the parameter name: the generated module keeps its symbolic
+    // parameters instead of inlining defaults.
+    result.bind(param.name, WidthExpr::symbol(param.name));
+  }
+  return result;
+}
+
+ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
+                          const InstanceIR& instance, const ParamEnv& parent,
+                          std::vector<Diagnostic>& diagnostics) {
+  ParamEnv result;
+  if (interface.params.empty())
+    return result;
+
+  std::vector<bool> overridden(interface.params.size(), false);
+  size_t positional = 0;
+  if (instance.parameters) {
+    for (auto* assignment : instance.parameters->parameters) {
+      if (!assignment)
+        continue;
+      if (assignment->kind == SyntaxKind::NamedParamAssignment) {
+        const auto& named = assignment->as<NamedParamAssignmentSyntax>();
+        WidthExpr value =
+            named.expr ? evalExpression(*named.expr, parent) : unknown();
+        bindOverride(result, interface, overridden, named.name.valueText(),
+                     std::move(value), named.name.location(), diagnostics);
+        continue;
+      }
+      if (assignment->kind == SyntaxKind::OrderedParamAssignment) {
+        const auto& ordered = assignment->as<OrderedParamAssignmentSyntax>();
+        const ExpressionSyntax* expr = ordered.expr;
+        // The MetaHDL dialect spells named overrides as `A = 2`; the parser
+        // represents them as an assignment expression in an ordered slot.
+        if (expr && expr->kind == SyntaxKind::AssignmentExpression) {
+          const auto& assign = expr->as<BinaryExpressionSyntax>();
+          if (assign.left && assign.left->kind == SyntaxKind::IdentifierName &&
+              assign.right) {
+            WidthExpr value = evalExpression(*assign.right, parent);
+            bindOverride(result, interface, overridden,
+                         assign.left->as<IdentifierNameSyntax>().identifier.valueText(),
+                         std::move(value), assign.left->getFirstToken().location(),
+                         diagnostics);
+            continue;
+          }
+        }
+        if (positional >= interface.params.size()) {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdlc::infer.param-override",
+              "too many positional parameter overrides for module '" +
+                  interface.name + "'"));
+          continue;
+        }
+        const size_t index = positional++;
+        overridden[index] = true;
+        WidthExpr value = expr ? evalExpression(*expr, parent) : unknown();
+        result.bind(interface.params[index].name, std::move(value));
+      }
+    }
+  }
+
+  for (size_t i = 0; i < interface.params.size(); ++i) {
+    if (overridden[i])
+      continue;
+    const auto& param = interface.params[i];
+    WidthExpr value =
+        param.defaultExpr.empty() ? unknown() : evalText(param.defaultExpr, result);
+    result.bind(param.name, std::move(value));
+  }
+
+  // Resolve defaults that reference parameters declared later.
+  for (int round = 0; round < 8; ++round) {
+    bool changed = false;
+    const auto values = result.values();
+    for (const auto& [name, value] : values) {
+      WidthExpr updated = result.substitute(value);
+      if (!(updated == value)) {
+        result.bind(name, std::move(updated));
+        changed = true;
+      }
+    }
+    if (!changed)
+      break;
+  }
+  return result;
+}
+
+WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params) {
+  if (port.widthExpr.empty())
+    return WidthExpr::constant(1);
+  if (std::optional<WidthExpr> folded = slangPortWidth(port, params))
+    return *folded;
+  WidthExpr width = evalRangeText(port.widthExpr, params);
+  if (width.isUnknown())
+    return width;
+  return params.substitute(width);
+}
+
+} // namespace mhdlc::infer

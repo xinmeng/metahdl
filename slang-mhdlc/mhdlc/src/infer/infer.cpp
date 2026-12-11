@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "mhdlc/infer/type_oracle.hh"
+#include "mhdlc/infer/params.hh"
 
 namespace mhdlc::infer {
 namespace {
@@ -88,21 +89,26 @@ void appendDiagnostics(std::vector<Diagnostic>& destination,
   }
 }
 
-/// Width lookup backed by the Phase A width table.
+/// Width lookup backed by the Phase A width table and the module's symbolic
+/// parameter environment.
 class SignalWidthLookup final : public Scope::WidthLookup {
 public:
-  explicit SignalWidthLookup(const std::map<std::string, WidthExpr>& widths) :
-      widths_(widths) {}
+  SignalWidthLookup(const std::map<std::string, WidthExpr>& widths,
+                    const ParamEnv& params) :
+      widths_(widths), params_(params) {}
 
   const WidthExpr* findSignalWidth(std::string_view name) const override {
     auto it = widths_.find(std::string(name));
     return it == widths_.end() ? nullptr : &it->second;
   }
 
-  const WidthExpr* findParamValue(std::string_view) const override { return nullptr; }
+  const WidthExpr* findParamValue(std::string_view name) const override {
+    return params_.find(name);
+  }
 
 private:
   const std::map<std::string, WidthExpr>& widths_;
+  const ParamEnv& params_;
 };
 
 /// Width constraints are snapshotted while the lexical scope is alive:
@@ -111,6 +117,12 @@ private:
 struct WidthConstraint {
   std::vector<std::string> targets;
   const ExpressionSyntax* rhs = nullptr;
+  /// Set for constraints whose width is already known (instance ports and
+  /// explicit connection slices).
+  std::optional<WidthExpr> fixed;
+  /// Description used in conflict diagnostics; empty means an assignment.
+  std::string source;
+  slang::SourceLocation location;
 };
 
 void collectLValueNames(const ExpressionSyntax& expr, const Scope& scope,
@@ -343,6 +355,59 @@ std::vector<TentativeDecl> tentativeDeclarations(
   return result;
 }
 
+/// Builds the width constraints contributed by instance connections:
+/// a plain net takes the instantiated port's width (with parameter overrides
+/// substituted); an explicit slice keeps the slice's width and parameterizes
+/// nothing (manual modd example).
+std::vector<WidthConstraint> instanceWidthConstraints(
+    const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
+    const ParamEnv& moduleParams, std::vector<Diagnostic>& diagnostics) {
+  std::vector<WidthConstraint> result;
+  for (const auto& resolved : instances) {
+    if (!resolved.interface || !resolved.instance)
+      continue;
+    const ParamEnv instanceParams = buildInstanceEnv(
+        *resolved.interface, *resolved.instance, moduleParams, diagnostics);
+    for (const auto& connection : resolved.connections) {
+      if (connection.unconnected || connection.netName.empty() ||
+          connection.direction == mhdlc::PortDir::Interface)
+        continue;
+
+      WidthExpr width;
+      if (connection.explicitSlice) {
+        if (!connection.expr)
+          continue;
+        width = inferWidth(*connection.expr, *ir.moduleScope);
+      }
+      else if (connection.plainNet) {
+        const mhdlc::PortInfo* port = nullptr;
+        for (const auto& candidate : resolved.interface->ports) {
+          if (candidate.name == connection.portName) {
+            port = &candidate;
+            break;
+          }
+        }
+        if (!port)
+          continue;
+        width = instancePortWidth(*port, instanceParams);
+      }
+      else {
+        continue;
+      }
+      if (width.isUnknown())
+        continue;
+
+      WidthConstraint constraint;
+      constraint.targets.push_back(connection.netName);
+      constraint.fixed = std::move(width);
+      constraint.source = "instance port '" + connection.portName + "'";
+      constraint.location = connection.location;
+      result.push_back(std::move(constraint));
+    }
+  }
+  return result;
+}
+
 } // namespace
 
 const InferredSignal* InferredModule::findSignal(std::string_view name) const {
@@ -385,10 +450,14 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       explicitWidths.insert(decl.name);
   }
 
-  SignalWidthLookup lookup(widths);
+  const ParamEnv moduleParams = moduleParamEnv(result.ir);
+  SignalWidthLookup lookup(widths, moduleParams);
   result.ir.moduleScope->setWidthLookup(&lookup);
 
-  std::vector<WidthConstraint> constraints;
+  std::vector<WidthConstraint> constraints = instanceWidthConstraints(
+      result.ir, instances, moduleParams, result.diagnostics);
+  const size_t instanceConstraintCount = constraints.size();
+
   const AssignmentCallback recordConstraint =
       [&constraints](const ExpressionSyntax& lhs, const ExpressionSyntax& rhs,
                      const Scope& scope) {
@@ -415,8 +484,11 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       bool changed = false;
       constraintDiagnostics.clear();
       for (const auto& constraint : constraints) {
-        const WidthExpr rhs = inferWidth(*constraint.rhs, *result.ir.moduleScope,
-                                         constraintDiagnostics);
+        const WidthExpr rhs =
+            constraint.fixed
+                ? *constraint.fixed
+                : inferWidth(*constraint.rhs, *result.ir.moduleScope,
+                             constraintDiagnostics);
         if (rhs.isUnknown())
           continue;
         for (const auto& name : constraint.targets) {
@@ -428,13 +500,16 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                 rhs.value > it->second.value &&
                 reportedConflicts.insert(name).second) {
               const DeclIR* decl = directionDecl(result.ir, name);
+              const std::string source =
+                  constraint.source.empty() ? "an assignment" : constraint.source;
               result.diagnostics.push_back(Diagnostic::error(
                   "mhdlc::infer.width-conflict",
                   "explicit width of '" + name + "' is " +
-                      std::to_string(it->second.value) +
-                      " bit(s) but an assignment needs " + std::to_string(rhs.value) +
-                      " bit(s)",
-                  decl ? decl->location : slang::SourceLocation()));
+                      std::to_string(it->second.value) + " bit(s) but " + source +
+                      " needs " + std::to_string(rhs.value) + " bit(s)",
+                  constraint.location.valid() ? constraint.location
+                                              : (decl ? decl->location
+                                                      : slang::SourceLocation())));
             }
             continue;
           }
@@ -501,6 +576,31 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       break;
     runPhaseA();
     appendDiagnostics(result.diagnostics, constraintDiagnostics);
+  }
+
+  // Distinct instance overrides feeding one implicit net must agree.
+  std::map<std::string, const WidthConstraint*> firstInstanceWidth;
+  std::set<std::string> reportedInstanceConflicts;
+  for (size_t i = 0; i < instanceConstraintCount; ++i) {
+    const WidthConstraint& constraint = constraints[i];
+    if (!constraint.fixed)
+      continue;
+    for (const auto& name : constraint.targets) {
+      if (explicitWidths.contains(name))
+        continue;
+      auto [it, inserted] = firstInstanceWidth.emplace(name, &constraint);
+      if (inserted)
+        continue;
+      if (!it->second->fixed || *it->second->fixed == *constraint.fixed)
+        continue;
+      if (!reportedInstanceConflicts.insert(name).second)
+        continue;
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdlc::infer.instance-width-conflict",
+          "net '" + name + "' is connected to instance ports with widths " +
+              it->second->fixed->toString() + " and " + constraint.fixed->toString(),
+          constraint.location));
+    }
   }
 
   result.ir.moduleScope->setWidthLookup(nullptr);
