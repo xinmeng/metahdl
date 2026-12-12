@@ -239,6 +239,53 @@ WidthExpr ParamEnv::substitute(const WidthExpr& value) const {
   return substituteImpl(*this, value, 0);
 }
 
+std::optional<std::string> interfaceArrayRange(std::string_view rangeText,
+                                               const ParamEnv& params) {
+  if (rangeText.empty())
+    return std::nullopt;
+
+  std::string moduleText = "module __mhdlc_array_range;\n  logic [";
+  moduleText += rangeText;
+  moduleText += "] __mhdlc_array_range_probe;\nendmodule\n";
+
+  std::optional<std::string> result;
+  withModule(moduleText, [&](const ModuleDeclarationSyntax& module) {
+    for (auto* member : module.members) {
+      if (member->kind != SyntaxKind::DataDeclaration)
+        continue;
+      const auto& declaration = member->as<DataDeclarationSyntax>();
+      if (!declaration.type || !IntegerTypeSyntax::isKind(declaration.type->kind))
+        continue;
+      const auto& type = declaration.type->as<IntegerTypeSyntax>();
+      if (type.dimensions.size() != 1)
+        continue;
+      const VariableDimensionSyntax* dimension = *type.dimensions.begin();
+      if (!dimension || !dimension->specifier ||
+          dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+        continue;
+      const SelectorSyntax* selector =
+          dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+      if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect)
+        continue;
+      const auto& range = selector->as<RangeSelectSyntax>();
+      if (!range.left || !range.right)
+        continue;
+
+      // Evaluate the endpoints separately: WidthExpr folding is constant-only,
+      // so a partially substituted expression cannot leak into the output.
+      const WidthExpr left = evalExpression(*range.left, params);
+      const WidthExpr right = evalExpression(*range.right, params);
+      const std::optional<int64_t> leftValue = left.constantValue();
+      const std::optional<int64_t> rightValue = right.constantValue();
+      if (!leftValue || !rightValue)
+        continue;
+      result = std::to_string(*leftValue) + ":" + std::to_string(*rightValue);
+      return;
+    }
+  });
+  return result;
+}
+
 ParamEnv moduleParamEnv(const ModuleIR& ir) {
   ParamEnv result;
   for (const auto& param : ir.params) {

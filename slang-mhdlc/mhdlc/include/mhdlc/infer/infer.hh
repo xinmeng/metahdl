@@ -106,6 +106,11 @@ struct InferredInstance {
 struct InferredInterfaceInstance {
   std::string interfaceName;
   std::string instanceName;
+  /// Array range inner text derived from the module interface port that
+  /// connects to this instance, after substituting the module instance's
+  /// parameters (`7:0`). Empty for a scalar interface instance, including one
+  /// no port uses.
+  std::string arrayRange;
   const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
   slang::SourceLocation location;
   /// Declaration CST. Lowering uses it for leading comment trivia; null for a

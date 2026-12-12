@@ -168,6 +168,12 @@ void appendInterfaceInstance(std::string& out,
   }
   text += ' ';
   text += instance.instanceName;
+  if (!instance.arrayRange.empty()) {
+    // Derived from the module interface port during inference (Task 5).
+    text += '[';
+    text += instance.arrayRange;
+    text += ']';
+  }
   text += "();";
   appendLine(out, kModuleIndent, text);
 }
@@ -182,12 +188,11 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
                                 instance.location});
   }
 
-  // Interface connections are validated during inference (M2 Task 4): a
+  // Interface connections are validated during inference (M2 Tasks 4/5): a
   // resolved connection carries the interface instance name, so it prints as a
-  // plain `.port(instance)`. An arrayed interface port keeps the M1 unconnected
-  // behavior until Task 5 and prints as `.port()`. Verilog-2001 has no
-  // interfaces at all, so any interface connection is a fatal diagnostic there
-  // (validation rejects it before emission).
+  // plain `.port(instance)` for scalar and arrayed ports alike. Verilog-2001
+  // has no interfaces at all, so any interface connection is a fatal
+  // diagnostic there (validation rejects it before emission).
   //
   // Legacy mhdlc prints connections in the alphabetical order of its port map,
   // independent of the module's declaration order.

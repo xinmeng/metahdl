@@ -446,16 +446,101 @@ std::optional<std::string> simpleIdentifier(const ExpressionSyntax& expr) {
   return std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
 }
 
+/// Array dimension state of one declared interface instance while module
+/// instances are resolved. An interface instance starts scalar and stays that
+/// way unless an arrayed interface port claims a dimension.
+struct InterfaceArrayState {
+  size_t instanceIndex = 0;
+  bool scalar = false;
+  bool array = false;
+  bool conflicted = false;
+  std::string range;
+};
+
+/// Records the array dimensions that interface ports impose on the interface
+/// instances declared in one module body (M2 Task 5).
+///
+/// The module port is the only source of an interface instance's dimension, so
+/// a later port can only agree or conflict: a different range, or a scalar use
+/// of an instance already used as an array (and vice versa), is fatal.
+class InterfaceArrayRegistry {
+public:
+  explicit InterfaceArrayRegistry(std::vector<InferredInterfaceInstance>& instances) :
+      instances_(&instances) {
+    for (size_t i = 0; i < instances.size(); ++i)
+      states_.try_emplace(instances[i].instanceName, InterfaceArrayState{i});
+  }
+
+  InterfaceArrayRegistry(const InterfaceArrayRegistry&) = delete;
+  InterfaceArrayRegistry& operator=(const InterfaceArrayRegistry&) = delete;
+
+  void record(std::string_view instanceName, const std::optional<std::string>& range,
+              std::vector<Diagnostic>& diagnostics) {
+    auto it = states_.find(std::string(instanceName));
+    if (it == states_.end() || it->second.conflicted)
+      return;
+    InterfaceArrayState& state = it->second;
+    InferredInterfaceInstance& instance = (*instances_)[state.instanceIndex];
+
+    if (!range) {
+      if (!state.array) {
+        state.scalar = true;
+        return;
+      }
+      state.conflicted = true;
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.interface-array-unresolved",
+          "interface instance '" + instance.instanceName +
+              "' is connected to both an arrayed interface port ('" + state.range +
+              "') and a scalar interface port",
+          instance.location));
+      return;
+    }
+
+    if (state.scalar) {
+      state.conflicted = true;
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.interface-array-unresolved",
+          "interface instance '" + instance.instanceName +
+              "' is connected to both a scalar interface port and an arrayed "
+              "interface port ('" + *range + "')",
+          instance.location));
+      return;
+    }
+    if (state.array && state.range != *range) {
+      state.conflicted = true;
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.interface-array-unresolved",
+          "interface instance '" + instance.instanceName +
+              "' is connected to interface ports with conflicting array dimensions '" +
+              state.range + "' and '" + *range + "'",
+          instance.location));
+      return;
+    }
+
+    state.array = true;
+    state.range = *range;
+    instance.arrayRange = *range;
+  }
+
+private:
+  std::vector<InferredInterfaceInstance>* instances_;
+  std::map<std::string, InterfaceArrayState> states_;
+};
+
 /// Resolves the interface connections of one module instance and tags the
 /// validated ones with @c isInterface / the instance name.
 ///
-/// Arrayed interface ports keep the M1 unconnected behavior until Task 5 adds
-/// array sizing and connections: they are not validated, consume no declared
-/// interface instance and emit no diagnostic.
+/// Arrayed interface ports are validated exactly like scalar ones and then
+/// claim an array range on the interface instance, derived from the module
+/// port's unpacked dimension after substituting @a params. A dimension that
+/// does not fold to constants, or that the IB parser could not reduce to one
+/// simple range, is fatal (`mhdl::infer.interface-array-unresolved`).
 void resolveInterfaceConnections(
     const mhdlc::ModuleInterface& moduleInterface,
     std::vector<InstanceConnection>& connections,
     const std::map<std::string, std::string>& interfaceInstanceTypes,
+    const ParamEnv& params, InterfaceArrayRegistry& arrays,
     const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics) {
   for (auto& connection : connections) {
     if (connection.direction != mhdlc::PortDir::Interface)
@@ -463,9 +548,6 @@ void resolveInterfaceConnections(
     const mhdlc::PortInfo* port =
         findInstancePort(moduleInterface, connection.portName);
     if (!port)
-      continue;
-    // Staged: Task 5 replaces this branch with array sizing and connections.
-    if (!port->arrayDimExpr.empty())
       continue;
 
     const std::string portType = interfacePortType(*port);
@@ -525,6 +607,35 @@ void resolveInterfaceConnections(
       }
     }
 
+    // The module port is the only source of an interface instance's array
+    // dimension: there is no explicit dimension syntax in the MetaHDL
+    // instance grammar. A missing/unsupported dimension stays unresolved.
+    std::optional<std::string> arrayRange;
+    if (port->arrayDimUnknown) {
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.interface-array-unresolved",
+          "interface port '" + connection.portName + "' of module '" +
+              moduleInterface.name +
+              "' has a multi-dimensional or unsupported unpacked array dimension; "
+              "the interface instance dimension cannot be derived",
+          connection.location));
+      continue;
+    }
+    if (!port->arrayDimExpr.empty()) {
+      arrayRange = interfaceArrayRange(port->arrayDimExpr, params);
+      if (!arrayRange) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-array-unresolved",
+            "interface port '" + connection.portName + "' of module '" +
+                moduleInterface.name + "' requires the array dimension '" +
+                port->arrayDimExpr +
+                "', but it does not fold to constants after substituting the "
+                "instance parameters",
+            connection.location));
+        continue;
+      }
+    }
+
     connection.isInterface = true;
     connection.netName = instanceName;
     connection.expr = nullptr;
@@ -532,6 +643,7 @@ void resolveInterfaceConnections(
     connection.plainNet = false;
     connection.explicitSlice = false;
     connection.unconnected = false;
+    arrays.record(instanceName, arrayRange, diagnostics);
   }
 }
 
@@ -610,16 +722,16 @@ std::vector<TentativeDecl> tentativeDeclarations(
 /// nothing (manual modd example).
 std::vector<WidthConstraint> instanceWidthConstraints(
     const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
-    const ParamEnv& moduleParams, std::vector<Diagnostic>& diagnostics) {
+    const std::vector<ParamEnv>& instanceEnvs, std::vector<Diagnostic>& diagnostics) {
   std::vector<WidthConstraint> result;
   // One warning per (module, port), not per connection: the same unknown port
   // width typically appears on every instance and every net it touches.
   std::set<std::pair<std::string, std::string>> reportedUnknownPorts;
-  for (const auto& resolved : instances) {
+  for (size_t instanceIndex = 0; instanceIndex < instances.size(); ++instanceIndex) {
+    const ResolvedInstance& resolved = instances[instanceIndex];
     if (!resolved.interface || !resolved.instance)
       continue;
-    const ParamEnv instanceParams = buildInstanceEnv(
-        *resolved.interface, *resolved.instance, moduleParams, diagnostics);
+    const ParamEnv& instanceParams = instanceEnvs[instanceIndex];
     for (const auto& connection : resolved.connections) {
       if (connection.unconnected || connection.netName.empty() ||
           connection.direction == mhdlc::PortDir::Interface)
@@ -755,6 +867,22 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         location));
   }
 
+  // Parameter environments of every module instance. One environment per
+  // resolved instance is built once and shared by interface array sizing and
+  // port-width constraints, so override diagnostics are reported once.
+  const ParamEnv moduleParams = moduleParamEnv(result.ir);
+  std::vector<ParamEnv> instanceEnvs;
+  instanceEnvs.reserve(instances.size());
+  for (const auto& resolved : instances) {
+    if (resolved.interface && resolved.instance) {
+      instanceEnvs.push_back(buildInstanceEnv(*resolved.interface, *resolved.instance,
+                                              moduleParams, result.diagnostics));
+    }
+    else {
+      instanceEnvs.emplace_back();
+    }
+  }
+
   // M2 Task 4: classify interface instances. An entry names an interface
   // instance when ModuleDB knows no module of that name but does know an
   // interface definition. Interface instances are stored separately and never
@@ -786,11 +914,16 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     result.interfaceInstances.push_back(std::move(interfaceInstance));
   }
 
+  // Array dimensions claimed by interface ports on the declared interface
+  // instances. A single instance must agree with every use (Task 5).
+  InterfaceArrayRegistry interfaceArrays(result.interfaceInstances);
+
   // Retain the resolved connections for W4 lowering: instance rules and
   // parameter substitution must not be re-derived there (Task 30). Interface
   // instances are excluded here; lowering prints them from
   // @c interfaceInstances instead.
-  for (const auto& resolved : instances) {
+  for (size_t instanceIndex = 0; instanceIndex < instances.size(); ++instanceIndex) {
+    const ResolvedInstance& resolved = instances[instanceIndex];
     if (!resolved.instance || interfaceInstanceIRs.contains(resolved.instance))
       continue;
     InferredInstance instance;
@@ -804,7 +937,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     instance.location = resolved.instance->location;
     if (resolved.interface) {
       resolveInterfaceConnections(*resolved.interface, instance.connections,
-                                  interfaceInstanceTypes, db, result.diagnostics);
+                                  interfaceInstanceTypes, instanceEnvs[instanceIndex],
+                                  interfaceArrays, db, result.diagnostics);
     }
     result.instances.push_back(std::move(instance));
   }
@@ -824,12 +958,11 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       explicitWidths.insert(decl.name);
   }
 
-  const ParamEnv moduleParams = moduleParamEnv(result.ir);
   SignalWidthLookup lookup(widths, moduleParams);
   result.ir.moduleScope->setWidthLookup(&lookup);
 
   std::vector<WidthConstraint> constraints = instanceWidthConstraints(
-      result.ir, instances, moduleParams, result.diagnostics);
+      result.ir, instances, instanceEnvs, result.diagnostics);
   const size_t instanceConstraintCount = constraints.size();
 
   const AssignmentCallback recordConstraint =
