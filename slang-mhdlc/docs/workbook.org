@@ -653,6 +653,29 @@ AnnotateMacros = 1 << 5
   `/Users/zh0019/works/h/naqu/src/naqu/design/pcie/mhdl`、
   `.../security/design/mhdl`、`.../smmu/mhdl`。
 
+*** 领域测试补充（2026-12-12）
+
+只新增本地测试（`tests/` git-ignored），未改产品代码；完整 ctest 37/37。
+
+- `preprocessor/legacy_directives/`（ctest `preprocessor-legacy`）：
+  `` `timescale ``/`` `celldefine ``/`` `endcelldefine `` 编译成功，并从生成 SV
+  与 `.postpp` 中剥离；`rawcode` 内原样保留。`` `protect ``/`` `endprotect ``、
+  `` `protected ``/`` `endprotected ``、`` `unprotected `` 仍报
+  `UnknownDirective`（legacy-protect lexer 未开启，`unprotected` 也不在
+  slang 指令表中），逐条快照记录为兼容缺口。
+- `parameter/params_domain_test.cpp`（ctest `parameter-domain`）：
+  function 返回/参数宽度保持模块参数；函数内 localparam 原样透传，仅用于声明
+  维时不外泄，但在语句中被读取时会误成为 implicit input port（记录为缺口）。
+  局部 `typedef struct packed` 的参数化成员宽度保持符号化且无诊断（R4c 边界）。
+  标量 parameter/localparam 用于 select 可 elaborate；unpacked array
+  localparam 的 packed range 与 unpacked 维在降级时丢失，生成 SV 报 slang
+  `AssignmentPatternNoContext`。interface 实例参数覆盖按源码原样输出，模块
+  实例参数覆盖折叠为 interface 实例数组端口宽度（`bus[7:0]`）。
+- `control/metahdl_vars_test.cpp`：modname/outfile 后者胜出，只生成最终
+  文件且模块名一致；fsm 的 clock/reset EVAR 按源码位置生效（ff 已有覆盖），
+  末尾赋值不产生端口；`metahdl filename = ...` 报
+  `mhdl::driver.unknown-control` 并保留默认输出名，没有 `outfile` 别名。
+
 ** pyslang / netlist
 - [ ] 为 pyslang_netlist 增加 NetlistSerializer 绑定（save/load）。
 - [ ] 增加 NetlistDiagnostics、DOT、寄存器/报表格式化绑定，或继续调用 CLI。
