@@ -1501,3 +1501,68 @@ assign mda_var[1:0][2:0] = mda_in[2][4:0];
   发射（关键字类型本身在 M1 就会被重写）。端口发射保留 `int [3:0]`。
 - **unpacked/declarator 维度**：`logic [7:0] mem [3:0]` 仍保持
   `m2-unsupported` warning + 未解析宽度，属于下一增量。
+
+* slang-mhdlc 编译器重写（M2-B 增量）：MDA 形状的增量校验
+
+M2-B 的未声明选择基形状推断只收集“链长 ≥2”的证据，单 select 基
+（如 `assign mda_var[1][2] = mda_in[2];`）退回 M1 的“最后一个选择符宽度”
+（bit-select 恒为 1 位），从而把 `mda_in` 发射成 1 位。本次把形状推断改为
+“先检查当前已推断形状，再扩展或报错”的增量模型，并用赋值左值的剩余形状
+为单 select 基提供精确约束。
+
+** 合并规则
+
+每个未声明基维护当前形状（由外到内的 `DimensionFact`，每个维度带
+lower-bound / exact 标记）与 `exactLength`：
+
+- **选择链下界证据**（bit-select 索引 i、range `[l:r]`、`[s +: w]`/
+  `[s -: w]`）只要求维度至少为对应下界：与当前常量维度取较大值，扩展
+  只增不减；两个不同的符号维度保留
+  `mhdl::infer.mda-shape-unresolved`。
+- **赋值上下文证据**：`lhs` 是显式多维 packed 选择链（全 bit-select）时，
+  其剩余形状是精确的。`assign var[1][2] = mda_in[2]` 中 `mda_var` 的
+  剩余形状 `{4,5}` 追加到 `mda_in[2]` 的索引下界 `{3}` 之后，要求
+  `mda_in = {3,4,5}`（60 位）；左值剩余形状为空（最内 1 位元素）时同时
+  固定维数。
+- **仅宽度已知**：左值被 part-select 展平、RHS 是单 bit-select 时，规范化
+  为 `{index+1, width}`（宽度 1 除外），并记为 exact + 固定维数。
+- **冲突**：exact 维度只能被相等或更大的 exact 覆盖；更小的 exact、两个
+  不同的 exact、已固定维数后追加/缩短维数，都报
+  `mhdl::infer.mda-shape-mismatch`，位置取新使用的 select。
+- **显式声明**不参与合并：多维 packed 声明的 select 越界报
+  `mhdl::infer.mda-select-out-of-bounds`；声明 RHS 选择链的剩余形状与
+  左值剩余形状不一致报 `mhdl::infer.mda-shape-mismatch`。单维/typed/
+  interface 声明行为不变。所有错误都阻止降级（不产生输出）。
+
+** 边界
+
+- 显式声明的越界检查只在“多维 packed 声明”（≥2 个 packed 维）上启用；
+  非零基范围按常量 LSB 计算 `[high:low]`，符号范围跳过越界检查（仍按
+  宽度参与形状推断）。
+- 形状比较按维数逐项进行；宽度相同但分解不同（`{20}` vs `{4,5}`）视为
+  冲突。这是“剩余形状一致”语义的直接结果。
+- 仅宽度已知的规范化 `{index+1, width}` 是一种 canonical 补全：后续若
+  出现同宽不同分解的形状证据会报冲突。
+- RHS 选择链含 part-select 时（`mda_in[2][4:0]`）只走维数下界证据，
+  不追加左值剩余形状；未声明基作左值、右侧形状已知的对称推断未启用。
+- 单 select 基若没有赋值上下文（例如仅 `if (net[3])`），保持 M1 旧宽度，
+  不会冻结实例端口或其它使用决定的隐式网宽度。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：成功，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：27/27。
+- 单元测试：`mhdlc_tests` → 2742 assertions / 315 test cases；新增 7 个
+  MDA 形状/方向用例。
+- golden runner：20/20；`mda` 从负例恢复为正向用例，输出
+  `input logic [2:0][3:0][4:0] mda_in;`、
+  `output logic [1:0][2:0][3:0][4:0] mda_var;`，elaborate 通过；
+  `mda_select` 不变。
+- DWC：942 端口展开与完整 elaborate 不变。
+- real-mhdl：75 文件 20 ok / 55 error，与基线一致，无 manifest 变更。
+- 用户命令（`-mb mhdl -o /tmp/mda_out -CL -ib <DWC src> -I <DWC src>
+  mhdl/mda.mhdl`）exit 0，生成上述形状。
+
+** 提交
+
+`fix(mhdlc): validate and extend MDA shapes incrementally`
