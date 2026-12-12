@@ -14,6 +14,26 @@ bool isSystemVerilogPath(const std::string& path) {
   return extension == ".v" || extension == ".sv";
 }
 
+bool sameType(const IbTypeInfo& a, const IbTypeInfo& b) {
+  return a.package == b.package && a.widthExpr == b.widthExpr &&
+         a.widthUnknown == b.widthUnknown && a.kind == b.kind;
+}
+
+bool sameInterface(const IbInterfaceInfo& a, const IbInterfaceInfo& b) {
+  if (a.params.size() != b.params.size() || a.modports.size() != b.modports.size())
+    return false;
+  for (size_t i = 0; i < a.params.size(); ++i) {
+    if (a.params[i].name != b.params[i].name ||
+        a.params[i].defaultExpr != b.params[i].defaultExpr)
+      return false;
+  }
+  for (size_t i = 0; i < a.modports.size(); ++i) {
+    if (a.modports[i].name != b.modports[i].name)
+      return false;
+  }
+  return true;
+}
+
 } // namespace
 
 const IbTypeInfo* ModuleInterface::findType(std::string_view name) const {
@@ -25,7 +45,7 @@ const IbTypeInfo* ModuleInterface::findType(std::string_view name) const {
       found = &type;
       continue;
     }
-    if (found->package != type.package || found->widthExpr != type.widthExpr)
+    if (!sameType(*found, type))
       return nullptr;
   }
   return found;
@@ -36,9 +56,12 @@ const IbInterfaceInfo* ModuleInterface::findInterface(std::string_view name) con
   for (const auto& iface : interfaces) {
     if (iface.name != name)
       continue;
-    if (found)
+    if (!found) {
+      found = &iface;
+      continue;
+    }
+    if (!sameInterface(*found, iface))
       return nullptr;
-    found = &iface;
   }
   return found;
 }
@@ -74,14 +97,12 @@ const ModuleInterface* ModuleDB::find(std::string_view name) {
 void ModuleDB::mergeMetadata(const ModuleInterface& iface) {
   for (const auto& type : iface.types) {
     auto [it, inserted] = types_.try_emplace(type.name, type);
-    if (!inserted &&
-        (it->second.package != type.package || it->second.widthExpr != type.widthExpr))
+    if (!inserted && !sameType(it->second, type))
       ambiguousTypes_.insert(type.name);
   }
   for (const auto& ifaceDef : iface.interfaces) {
     auto [it, inserted] = interfaces_.try_emplace(ifaceDef.name, ifaceDef);
-    (void)it;
-    if (!inserted)
+    if (!inserted && !sameInterface(it->second, ifaceDef))
       ambiguousInterfaces_.insert(ifaceDef.name);
   }
 }
