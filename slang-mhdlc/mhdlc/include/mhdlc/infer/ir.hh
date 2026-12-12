@@ -151,6 +151,21 @@ struct Scope::WidthLookup {
   virtual const std::vector<WidthExpr>* findSignalShape(std::string_view name) const {
     return nullptr;
   }
+  /// Typedef metadata of @a name, used to resolve `bus.field` and
+  /// package-qualified casts. @a package is empty for an unqualified lookup.
+  virtual const IbTypeInfo* findType(std::string_view name,
+                                     std::string_view package) const {
+    (void)name;
+    (void)package;
+    return nullptr;
+  }
+  /// Value of the package constant `package::name`, or nullptr when unbound.
+  virtual const WidthExpr* findScopedParamValue(std::string_view package,
+                                                std::string_view name) const {
+    (void)package;
+    (void)name;
+    return nullptr;
+  }
 };
 
 /// A module-level signal declaration.

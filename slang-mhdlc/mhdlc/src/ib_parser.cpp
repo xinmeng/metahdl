@@ -575,6 +575,64 @@ std::optional<int64_t> dimensionWidth(const VariableDimensionSyntax& dim) {
   return rangeWidth(*selector);
 }
 
+/// Packed range text of a data type, without brackets and with multiple
+/// dimensions joined by `][` (the PortInfo.widthExpr convention).
+///
+/// Built from token text so macro-expanded ranges stay deterministic. An
+/// unsupported dimension form yields empty text; callers keep the numeric
+/// width unknown instead of inventing a range.
+std::string packedRangeText(const DataTypeSyntax& type) {
+  const SyntaxList<VariableDimensionSyntax>* dims = nullptr;
+  if (IntegerTypeSyntax::isKind(type.kind))
+    dims = &type.as<IntegerTypeSyntax>().dimensions;
+  else {
+    switch (type.kind) {
+      case SyntaxKind::ImplicitType:
+        dims = &type.as<ImplicitTypeSyntax>().dimensions;
+        break;
+      case SyntaxKind::StructType:
+      case SyntaxKind::UnionType:
+        dims = &type.as<StructUnionTypeSyntax>().dimensions;
+        break;
+      case SyntaxKind::EnumType:
+        dims = &type.as<EnumTypeSyntax>().dimensions;
+        break;
+      case SyntaxKind::NamedType: {
+        const NameSyntax& name = *type.as<NamedTypeSyntax>().name;
+        if (name.kind != SyntaxKind::IdentifierSelectName)
+          return {};
+        std::string joined;
+        for (const ElementSelectSyntax* select :
+             name.as<IdentifierSelectNameSyntax>().selectors) {
+          if (!select || !select->selector)
+            return {};
+          if (!joined.empty())
+            joined += "][";
+          joined += tokenText(*select->selector);
+        }
+        return joined;
+      }
+      default:
+        return {};
+    }
+  }
+
+  std::string joined;
+  for (const VariableDimensionSyntax* dim : *dims) {
+    if (!dim || !dim->specifier ||
+        dim->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+      return {};
+    const SelectorSyntax* selector =
+        dim->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+    if (!selector)
+      return {};
+    if (!joined.empty())
+      joined += "][";
+    joined += tokenText(*selector);
+  }
+  return joined;
+}
+
 int64_t keywordWidth(parsing::TokenKind keyword) {
   switch (keyword) {
     case parsing::TokenKind::ByteKeyword:
@@ -598,6 +656,13 @@ struct ResolvedWidth {
   bool unknown = true;
   IbTypeKind kind = IbTypeKind::Unknown;
   int64_t width = 0;
+  /// Base-type width of an enum; 0 for every other kind.
+  int64_t baseWidth = 0;
+  /// Typedef name/package for a named type (empty for inline/keyword types).
+  std::string typeName;
+  std::string typePackage;
+  /// Packed struct/union member layout in source order.
+  std::vector<IbTypeMemberInfo> members;
 };
 
 ResolvedWidth makeResolved(int64_t width, IbTypeKind kind) {
@@ -832,39 +897,79 @@ ResolvedWidth resolveStructUnion(const StructUnionTypeSyntax& type, IbTypeKind k
                                  const TypeTable& table, const ResolveScope& scope,
                                  int depth) {
   ResolvedWidth result = unknownOfKind(kind);
-  if (!type.dimensions.empty())
-    return result;
-  // An unpacked struct has no packed bit width; M2 only handles packed ones.
+  // An unpacked struct has no packed bit width and no packed member layout.
   if (type.packed.kind == parsing::TokenKind::Unknown)
     return result;
 
+  const bool hasPackedDimensions = !type.dimensions.empty();
   int64_t total = 0;
+  bool allKnown = true;
   for (auto member : type.members) {
-    ResolvedWidth memberWidth =
+    if (!member || !member->type) {
+      allKnown = false;
+      continue;
+    }
+    const ResolvedWidth memberWidth =
         resolveDataType(*member->type, table, scope, depth + 1);
-    if (memberWidth.unknown)
-      return result;
+    bool unpackedMember = false;
     for (auto declarator : member->declarators) {
-      if (!declarator->dimensions.empty())
-        return result; // unpacked array member
+      if (declarator && !declarator->dimensions.empty()) {
+        unpackedMember = true;
+        break;
+      }
+    }
+
+    const std::string rangeText = packedRangeText(*member->type);
+    auto appendMember = [&](const DeclaratorSyntax* declarator) {
+      IbTypeMemberInfo info;
+      if (declarator)
+        info.name = std::string(declarator->name.valueText());
+      info.width = memberWidth.width;
+      info.widthUnknown = memberWidth.unknown || unpackedMember;
+      info.widthExpr = rangeText;
+      if (info.widthExpr.empty() && !info.widthUnknown && info.width != 1)
+        info.widthExpr = std::to_string(info.width - 1) + ":0";
+      info.typeName = memberWidth.typeName;
+      info.typePackage = memberWidth.typePackage;
+      info.typeKind = memberWidth.kind;
+      info.members = memberWidth.members;
+      result.members.push_back(std::move(info));
+    };
+    const size_t declaratorCount = member->declarators.size();
+    for (size_t i = 0; i < declaratorCount; ++i)
+      appendMember(member->declarators[i]);
+    if (declaratorCount == 0) {
+      // A member without a declarator (malformed source) still contributes one
+      // unnamed slot so the recorded layout never silently loses bits.
+      appendMember(nullptr);
+    }
+
+    if (memberWidth.unknown || unpackedMember) {
+      allKnown = false;
+      continue;
     }
     if (kind == IbTypeKind::Union) {
       // A packed union is as wide as its widest member, not the sum.
       total = std::max(total, memberWidth.width);
       continue;
     }
-    int64_t count = member->declarators.empty()
-                        ? 1
-                        : static_cast<int64_t>(member->declarators.size());
+    const int64_t count =
+        declaratorCount == 0 ? 1 : static_cast<int64_t>(declaratorCount);
     int64_t product = 0;
-    if (__builtin_mul_overflow(memberWidth.width, count, &product))
-      return result;
-    if (__builtin_add_overflow(total, product, &total))
-      return result;
+    if (__builtin_mul_overflow(memberWidth.width, count, &product)) {
+      allKnown = false;
+      continue;
+    }
+    if (__builtin_add_overflow(total, product, &total)) {
+      allKnown = false;
+      continue;
+    }
   }
-  if (total <= 0)
+  if (hasPackedDimensions || !allKnown || total <= 0)
     return result;
-  return makeResolved(total, kind);
+  ResolvedWidth resolved = makeResolved(total, kind);
+  resolved.members = std::move(result.members);
+  return resolved;
 }
 
 ResolvedWidth resolveNamedType(const NamedTypeSyntax& named, const TypeTable& table,
@@ -875,7 +980,10 @@ ResolvedWidth resolveNamedType(const NamedTypeSyntax& named, const TypeTable& ta
   auto index = findTypeEntry(table, scope, parts.package, parts.name);
   if (!index)
     return {};
+  const TypeEntry& entry = table.entry(*index);
   ResolvedWidth result = resolveEntry(table, *index, depth + 1);
+  result.typeName = entry.name;
+  result.typePackage = entry.package;
   if (result.unknown) {
     result.expr.clear();
     result.width = 0;
@@ -930,13 +1038,18 @@ ResolvedWidth resolveDataType(const DataTypeSyntax& type, const TypeTable& table
       auto& enumType = type.as<EnumTypeSyntax>();
       if (!enumType.dimensions.empty())
         return unknownOfKind(IbTypeKind::Enum);
-      if (!enumType.baseType)
-        return makeResolved(32, IbTypeKind::Enum);
+      if (!enumType.baseType) {
+        ResolvedWidth result = makeResolved(32, IbTypeKind::Enum);
+        result.baseWidth = 32;
+        return result;
+      }
       ResolvedWidth base =
           resolveDataType(*enumType.baseType, table, scope, depth + 1);
       if (base.unknown)
         return unknownOfKind(IbTypeKind::Enum);
-      return makeResolved(base.width, IbTypeKind::Enum);
+      ResolvedWidth result = makeResolved(base.width, IbTypeKind::Enum);
+      result.baseWidth = base.width;
+      return result;
     }
     case SyntaxKind::NamedType:
       return resolveNamedType(type.as<NamedTypeSyntax>(), table, scope, depth);
@@ -1025,6 +1138,10 @@ IbTypeInfo typeInfoOf(const TypeTable& table, size_t index) {
   info.widthExpr = resolved.expr;
   info.widthUnknown = resolved.unknown;
   info.kind = resolved.kind;
+  info.width = resolved.width;
+  if (resolved.kind == IbTypeKind::Enum)
+    info.baseWidth = resolved.baseWidth != 0 ? resolved.baseWidth : resolved.width;
+  info.members = resolved.members;
   return info;
 }
 

@@ -154,6 +154,11 @@ WidthExpr evalConstant(const slang::syntax::ExpressionSyntax& expr, const Scope&
 WidthExpr inferWidth(const slang::syntax::ExpressionSyntax& expr, const Scope& scope);
 WidthExpr inferWidth(const slang::syntax::ExpressionSyntax& expr, const Scope& scope,
                      std::vector<Diagnostic>& diagnostics);
+/// Like above, but a plain assignment pattern (`'{...}` without a type prefix)
+/// uses @a targetWidth as its contextual type width when that width is known.
+WidthExpr inferWidth(const slang::syntax::ExpressionSyntax& expr, const Scope& scope,
+                     std::vector<Diagnostic>& diagnostics,
+                     const WidthExpr* targetWidth);
 
 /// Bit width of a packed dimension (e.g. `[W-1:0]` -> W, `[7 -: 4]` -> 4).
 WidthExpr dimensionWidth(const slang::syntax::VariableDimensionSyntax& dimension,

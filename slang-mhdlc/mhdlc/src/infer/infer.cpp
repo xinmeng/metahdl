@@ -108,8 +108,10 @@ class SignalWidthLookup final : public Scope::WidthLookup {
 public:
   SignalWidthLookup(
       const std::map<std::string, WidthExpr>& widths, const ParamEnv& params,
-      const std::map<std::string, std::vector<WidthExpr>>& shapes) :
-      widths_(widths), params_(params), shapes_(shapes) {}
+      const std::map<std::string, std::vector<WidthExpr>>& shapes,
+      const mhdlc::ModuleDB& db, const PackageConstants& packages) :
+      widths_(widths),
+      params_(params), shapes_(shapes), db_(db), packages_(packages) {}
 
   const WidthExpr* findSignalWidth(std::string_view name) const override {
     auto it = widths_.find(std::string(name));
@@ -125,10 +127,23 @@ public:
     return it == shapes_.end() ? nullptr : &it->second;
   }
 
+  const mhdlc::IbTypeInfo* findType(std::string_view name,
+                                    std::string_view package) const override {
+    return package.empty() ? db_.findType(name) : db_.findType(name, package);
+  }
+
+  const WidthExpr* findScopedParamValue(std::string_view package,
+                                        std::string_view name) const override {
+    auto it = packages_.find(std::string(package));
+    return it == packages_.end() ? nullptr : it->second.find(name);
+  }
+
 private:
   const std::map<std::string, WidthExpr>& widths_;
   const ParamEnv& params_;
   const std::map<std::string, std::vector<WidthExpr>>& shapes_;
+  const mhdlc::ModuleDB& db_;
+  const PackageConstants& packages_;
 };
 
 /// Nearest scope that outlives the width fixed point.
@@ -1887,6 +1902,23 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // unresolved and are widened by assignments.
   std::map<std::string, WidthExpr> widths;
   std::set<std::string> explicitWidths;
+
+  // Packed shapes inferred from select chains on undeclared nets. The width
+  // lookup sees the map by reference, so filling it later is visible to every
+  // later width query.
+  std::map<std::string, std::vector<WidthExpr>> inferredShapes;
+  std::map<std::string, std::string> inferredShapeTexts;
+
+  // Package constants of the same MetaHDL compilation unit answer `pkg::W`
+  // references in ranges and expressions. The lookup is installed before the
+  // declaration widths are computed so a scoped constant folds like an
+  // imported one; its scope is the whole width fixed point.
+  const PackageConstants scopedPackageConstants =
+      collectPackageConstants(*result.ir.syntax);
+  SignalWidthLookup lookup(widths, moduleParams, inferredShapes, db,
+                           scopedPackageConstants);
+  result.ir.moduleScope->setWidthLookup(&lookup);
+
   std::vector<Diagnostic> widthDiagnostics;
   for (const auto& decl : result.ir.decls) {
     const WidthExpr width =
@@ -1908,15 +1940,6 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     (void)name;
     width = moduleParams.substitute(width);
   }
-
-  // Packed shapes inferred from select chains on undeclared nets. The width
-  // lookup sees the map by reference, so filling it later is visible to every
-  // later width query.
-  std::map<std::string, std::vector<WidthExpr>> inferredShapes;
-  std::map<std::string, std::string> inferredShapeTexts;
-
-  SignalWidthLookup lookup(widths, moduleParams, inferredShapes);
-  result.ir.moduleScope->setWidthLookup(&lookup);
 
   std::vector<WidthConstraint> constraints = instanceWidthConstraints(
       instances, instanceEnvs, *result.ir.moduleScope, result.diagnostics);
@@ -2069,7 +2092,22 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
           // scope; module-level constraints keep the module scope.
           const Scope& scope =
               constraint.scope ? *constraint.scope : *result.ir.moduleScope;
-          return inferWidth(*constraint.rhs, scope, constraintDiagnostics);
+          // A plain assignment pattern takes its width from the assignment
+          // target's declared type when that width is known.
+          const WidthExpr* targetWidth = nullptr;
+          WidthExpr targetValue;
+          if (constraint.rhs->kind == SyntaxKind::AssignmentPatternExpression) {
+            for (const auto& name : constraint.targets) {
+              auto targetIt = widths.find(name);
+              if (targetIt != widths.end() && !targetIt->second.isUnknown()) {
+                targetValue = targetIt->second;
+                targetWidth = &targetValue;
+                break;
+              }
+            }
+          }
+          return inferWidth(*constraint.rhs, scope, constraintDiagnostics,
+                            targetWidth);
         }();
         if (rhs.isUnknown())
           continue;

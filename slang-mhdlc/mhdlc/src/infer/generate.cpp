@@ -163,6 +163,18 @@ public:
     return nullptr;
   }
 
+  const WidthExpr* findScopedParamValue(std::string_view package,
+                                        std::string_view name) const override {
+    const Scope::WidthLookup* lookup = scope_.widthLookup();
+    return lookup ? lookup->findScopedParamValue(package, name) : nullptr;
+  }
+
+  const IbTypeInfo* findType(std::string_view name,
+                             std::string_view package) const override {
+    const Scope::WidthLookup* lookup = scope_.widthLookup();
+    return lookup ? lookup->findType(name, package) : nullptr;
+  }
+
 private:
   const Scope& scope_;
   mutable std::map<std::string, WidthExpr> cache_;
@@ -195,6 +207,16 @@ public:
 
   const std::vector<WidthExpr>* findSignalShape(std::string_view name) const override {
     return parent_ ? parent_->findSignalShape(name) : nullptr;
+  }
+
+  const IbTypeInfo* findType(std::string_view name,
+                             std::string_view package) const override {
+    return parent_ ? parent_->findType(name, package) : nullptr;
+  }
+
+  const WidthExpr* findScopedParamValue(std::string_view package,
+                                        std::string_view name) const override {
+    return parent_ ? parent_->findScopedParamValue(package, name) : nullptr;
   }
 
 private:
@@ -325,7 +347,20 @@ void solveLocalWidths(GenerateIterationScope& state,
           return WidthExpr::unknown();
         const Scope& scope =
             constraint.scope ? *constraint.scope : *state.scope;
-        return inferWidth(*constraint.rhs, scope, roundDiagnostics);
+        const WidthExpr* targetWidth = nullptr;
+        WidthExpr targetValue;
+        if (constraint.rhs->kind == SyntaxKind::AssignmentPatternExpression) {
+          for (const auto& name : constraint.targets) {
+            auto targetIt = state.widths.find(name);
+            if (targetIt != state.widths.end() &&
+                !targetIt->second.isUnknown()) {
+              targetValue = targetIt->second;
+              targetWidth = &targetValue;
+              break;
+            }
+          }
+        }
+        return inferWidth(*constraint.rhs, scope, roundDiagnostics, targetWidth);
       }();
       if (rhs.isUnknown())
         continue;

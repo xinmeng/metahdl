@@ -40,6 +40,13 @@ private:
 /// its own name, preserving parameterization (`[W-1:0]` stays `W`).
 ParamEnv moduleParamEnv(const ModuleIR& ir);
 
+/// Value parameters/localparams of every package declared in the same MetaHDL
+/// compilation unit, keyed by package name. Values are folded in declaration
+/// order; a non-constant initializer leaves the name unbound.
+using PackageConstants = std::map<std::string, ParamEnv>;
+PackageConstants collectPackageConstants(
+    const slang::syntax::MetaHDLModuleSyntax& unit);
+
 /// Builds the parameter environment of one instantiation.
 ///
 /// Overrides (named `.A(2)`, MetaHDL `A = 2`, and positional) are evaluated in

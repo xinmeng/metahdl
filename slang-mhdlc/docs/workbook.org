@@ -1901,3 +1901,75 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
   next-token 行尾注释。
 - 常量循环里的隐式连接网若没有 genvar 段，仍按模块级网处理（例如
   显式 `.o1(gen_out)`）；若用户希望每迭代独立网，需要写成 `_k` 形式。
+
+* slang-mhdlc 编译器重写（M2）：R4a struct/package/cast/aggregate 宽度
+
+按 `docs/plans/2026-12-12-slang-mhdlc-m2-remaining.md` 的 R4a 实现。
+目标是把 `width.cpp` 中对 `ScopedName`/`MemberAccessExpression`/
+`CastExpression`/`SignedCastExpression`/assignment pattern 的一揽子
+`mhdl::infer.m2-unsupported` 收口为“能解析的解析、不能解析的给具体构造
+诊断”，同时保持 M1 字节行为、`-CL`、CST 保真输出与既有诊断码不变。
+
+** IB 类型元数据
+
+- `IbTypeInfo` 增加 `width`、enum 的 `baseWidth` 与 `members`；
+  `IbTypeMemberInfo` 记录成员名、packed 宽度与 range 文本、命名成员的类型名/
+  package、以及 inline 嵌套 struct/union 的递归成员表。range 文本由 token
+  文本拼出，宏展开与空白无关，不含路径。
+- typed struct/union 成员即使总宽仍不可解（例如成员是 `[P-1:0]` 的符号
+  宽度）也保留成员表；union 宽度仍取最宽成员。
+- `ModuleInterface::findType`/`ModuleDB::mergeMetadata` 的“同定义去重、
+  冲突即查找失败”规则现在比较完整布局：两个同名 struct 即使总宽相同，
+  成员名/宽度/嵌套布局不同也不再静默合并。
+
+** 推断（`infer/width.cpp`、`infer/infer.cpp`、`infer/params.cpp`）
+
+- `Scope::WidthLookup` 增加 `findType(name, package)` 与
+  `findScopedParamValue(package, name)`；`SignalWidthLookup` 用 `ModuleDB`
+  和从当前 `.mhdl` 编译单元收集的 `PackageConstants` 实现二者，generate
+  迭代/plan 的 lookup 逐层委托。
+- width lookup 在计算声明宽度之前安装，因此 `pkg::W-1:0` 与 `[W-1:0]`
+  一样参与数值折叠；`declaredRangeText` 仍在 lookup 摘除后生成，输出保留
+  `pkg::W - 1:0` 的源码拼写，生成的 package 引用可 elaborate。
+- `bus.field`：`ScopedName`（`.`）/`MemberAccessExpression` 统一归约为
+  “基名 + 成员链”，基名按 module/procedure/generate 作用域取声明类型；
+  命名类型查 `ModuleDB`，支持 `pkg::T` 与嵌套命名/inline struct、enum 成员。
+  数组元素选择不改变元素类型布局。成员缺失、布局未知/歧义、成员宽度符号化
+  分别给带具体成员名的 `mhdl::infer.m2-unsupported`，不猜测同宽 logic。
+- cast：`DataTypeSyntax` 形态（`logic [7:0]'(x)`、`pkg::T'(x)`、inline
+  struct/union/enum）取目标类型宽度；`8'(x)`/`W'(x)` 取常量/符号尺寸表达式；
+  `signed'(x)`/`unsigned'(x)` 保留操作数宽度。类型无法解析时才报具体诊断。
+- assignment pattern：显式类型前缀取类型宽度；裸 `'{...}` 在有赋值目标宽度
+  时取目标宽度（`inferWidth(..., targetWidth)`，模块与 generate 局部定点都
+  传入）；否则累加简单/复制模式的元素宽度，`default:` 等无法确定剩余成员的
+  形态给具体诊断。绝不把 pattern 宽度猜成目标同宽的 logic。
+- `-verilog` 路径没有放宽：package/scoped name、typed 端口、cast、aggregate
+  仍由 `lower_verilog.cpp` fail-closed。
+
+** 边界与后续
+
+- `pkg::W` 目前解析同一次 `.mhdl` 编译单元内 package 的常量；IB `.sv`
+  package 的 localparam 尚未进入类型元数据，跨文件/跨 package 常量留给后续。
+- 局部 `.mhdl` typedef（包括 `pair_t p; p.f`）仍属 R4c；R4a 只查询 IB
+  typedef 元数据。`bus.field` 的基类型必须是命名 struct/union，局部 inline
+  struct 变量的成员访问仍报具体 M2 诊断。
+- named type 的 packed selector 仍按 R4b 保持未支持。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：通过，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过。
+- targeted：`[infer][width]` 49 例/619 断言、`[infer][oracle]` 13 例/
+  117 断言、`[lower][skeleton]` 29 例/224 断言、`[module-db]` 8 例/
+  106 断言、`[infer][generate]`/`[lower][generate]` 未变。
+- 新增 git-ignored 用例：`infer_width_test.cpp` 覆盖 `pkg::W` range/
+  表达式、嵌套命名与 inline struct 成员、enum 成员、sized/type/signed
+  cast、pattern 元素和与上下文目标宽度、缺失成员/符号成员/`default:` 的
+  精确诊断；`infer_oracle_test.cpp` 证明成员宽度在 Phase A 解析且不触发
+  oracle，并覆盖负例；`lower_skeleton_test.cpp` 覆盖 package range 的
+  源码拼写与 elaborate、typed struct 端口/package import/成员 RHS 的
+  elaborate、缺失成员仍 lowering 且带具体诊断；`module_db_test.cpp` 覆盖
+  成员/enum/union 元数据与“同宽不同布局即歧义”；fixture
+  `fixtures/infer/struct_layout_ip.sv`。
+- real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
+  28 ok / 22 error，manifest 未变；无 ok 回退。

@@ -14,12 +14,44 @@ enum class PortDir { Input, Output, Inout, Interface, NonPort };
 /// Kind of a typedef resolved from an IP compilation unit.
 enum class IbTypeKind { Unknown, Integer, Struct, Union, Enum, Named };
 
+/// One member of a packed struct/union typedef.
+///
+/// The layout is recorded so inference can answer `bus.field` without
+/// re-parsing the IP source. A named member type keeps its typedef name and
+/// package and also carries the resolved nested layout; an inline nested
+/// struct/union member carries its own @c members recursively. Duplicated
+/// type definitions are still compared by the complete layout, so different
+/// member shapes never merge silently.
+struct IbTypeMemberInfo {
+  std::string name;
+  /// Packed range text without brackets, e.g. "3:0"; empty for a scalar or
+  /// when the original declaration had no explicit range.
+  std::string widthExpr;
+  /// Packed bit width of the member, 0 when @c widthUnknown is set.
+  int64_t width = 0;
+  bool widthUnknown = true;
+  /// Named typedef member type; empty for integer keyword and inline types.
+  std::string typeName;
+  std::string typePackage;
+  IbTypeKind typeKind = IbTypeKind::Unknown;
+  /// Layout of an inline nested struct/union member type (empty otherwise).
+  std::vector<IbTypeMemberInfo> members;
+
+  bool operator==(const IbTypeMemberInfo&) const = default;
+};
+
 struct IbTypeInfo {
   std::string name;      // typedef name
   std::string package;   // owning package, empty for module-local types
   std::string widthExpr; // packed range text, e.g. "32:0"; empty if unknown
   bool widthUnknown = true;
   IbTypeKind kind = IbTypeKind::Unknown;
+  /// Packed bit width; 0 when unknown.
+  int64_t width = 0;
+  /// Base type width of an enum typedef; 0 for every other kind.
+  int64_t baseWidth = 0;
+  /// Packed struct/union member layout in source order.
+  std::vector<IbTypeMemberInfo> members;
 };
 
 struct ParamInfo {

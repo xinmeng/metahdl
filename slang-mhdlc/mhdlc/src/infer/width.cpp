@@ -126,6 +126,16 @@ void addM2(std::vector<Diagnostic>* diagnostics, const SyntaxNode& node,
       node.getFirstToken().location()));
 }
 
+/// Reports an unresolved M2 construct with a construct-specific message.
+void addM2Message(std::vector<Diagnostic>* diagnostics, const SyntaxNode& node,
+                  std::string message) {
+  if (!diagnostics)
+    return;
+  diagnostics->push_back(Diagnostic::warning(
+      "mhdl::infer.m2-unsupported", std::move(message),
+      node.getFirstToken().location()));
+}
+
 std::optional<int64_t> parseDigits(std::string_view text, int base) {
   std::string digits;
   for (char c : text) {
@@ -475,6 +485,396 @@ WidthExpr identifierSelectWidth(const IdentifierSelectNameSyntax& name,
   return selectChainWidth(name.identifier.valueText(), selects, context);
 }
 
+/// Named typedef reference split into an optional package and a final name.
+struct NamedTypeRef {
+  std::string name;
+  std::string package;
+  size_t selectorCount = 0;
+  bool valid = false;
+};
+
+std::string finalIdentifier(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::IdentifierSelectName:
+      return std::string(
+          name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    case SyntaxKind::ScopedName:
+      return finalIdentifier(*name.as<ScopedNameSyntax>().right);
+    default:
+      return {};
+  }
+}
+
+std::string leftmostIdentifier(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::IdentifierSelectName:
+      return std::string(
+          name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    case SyntaxKind::ScopedName:
+      return leftmostIdentifier(*name.as<ScopedNameSyntax>().left);
+    default:
+      return {};
+  }
+}
+
+/// Packed selectors attached to the final identifier of a named type
+/// (`byte_t [3:0]`). More than zero makes the type a packed array.
+size_t finalSelectorCount(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return 0;
+    case SyntaxKind::IdentifierSelectName:
+      return name.as<IdentifierSelectNameSyntax>().selectors.size();
+    case SyntaxKind::ScopedName:
+      return finalSelectorCount(*name.as<ScopedNameSyntax>().right);
+    default:
+      return 1;
+  }
+}
+
+NamedTypeRef splitNamedTypeRef(const NamedTypeSyntax& named) {
+  NamedTypeRef result;
+  const NameSyntax& name = *named.name;
+  result.name = finalIdentifier(name);
+  if (result.name.empty())
+    return result;
+  if (name.kind == SyntaxKind::ScopedName)
+    result.package = leftmostIdentifier(*name.as<ScopedNameSyntax>().left);
+  result.selectorCount = finalSelectorCount(name);
+  result.valid = true;
+  return result;
+}
+
+std::optional<NamedTypeRef> namedTypeRefOf(const DataTypeSyntax& type) {
+  if (type.kind != SyntaxKind::NamedType)
+    return std::nullopt;
+  NamedTypeRef result = splitNamedTypeRef(type.as<NamedTypeSyntax>());
+  if (!result.valid)
+    return std::nullopt;
+  return result;
+}
+
+const IbTypeInfo* lookupTypeInfo(std::string_view name, std::string_view package,
+                                 EvalContext& context) {
+  const auto* lookup = context.scope.widthLookup();
+  if (!lookup || name.empty())
+    return nullptr;
+  return package.empty() ? lookup->findType(name, {})
+                         : lookup->findType(name, package);
+}
+
+/// `package::name` reference split into its parts.
+struct PackageRef {
+  std::string package;
+  std::string name;
+};
+
+std::optional<PackageRef> splitPackageRef(const ScopedNameSyntax& scoped) {
+  if (scoped.separator.kind != parsing::TokenKind::DoubleColon)
+    return std::nullopt;
+  if (scoped.left->kind != SyntaxKind::IdentifierName ||
+      scoped.right->kind != SyntaxKind::IdentifierName)
+    return std::nullopt;
+  PackageRef result;
+  result.package =
+      std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
+  result.name =
+      std::string(scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+  if (result.package.empty() || result.name.empty())
+    return std::nullopt;
+  return result;
+}
+
+const WidthExpr* findScopedParamValue(const PackageRef& ref, EvalContext& context) {
+  const auto* lookup = context.scope.widthLookup();
+  return lookup ? lookup->findScopedParamValue(ref.package, ref.name) : nullptr;
+}
+
+/// A resolved member-access chain: `bus.pair.hi` -> base "bus", fields
+/// {"pair", "hi"}.
+struct MemberChain {
+  std::string base;
+  std::vector<std::string> fields;
+};
+
+bool collectMemberChain(const ExpressionSyntax& expr, MemberChain& chain,
+                        int depth = 0) {
+  if (depth > MaxEvalDepth)
+    return false;
+  switch (expr.kind) {
+    case SyntaxKind::IdentifierName:
+      if (!chain.base.empty())
+        return false;
+      chain.base =
+          std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
+      return !chain.base.empty();
+    case SyntaxKind::IdentifierSelectName:
+      // Selectors index the declared storage shape; the element type (and thus
+      // its member layout) stays the named type.
+      if (!chain.base.empty())
+        return false;
+      chain.base = std::string(
+          expr.as<IdentifierSelectNameSyntax>().identifier.valueText());
+      return !chain.base.empty();
+    case SyntaxKind::ScopedName: {
+      auto& scoped = expr.as<ScopedNameSyntax>();
+      if (scoped.separator.kind != parsing::TokenKind::Dot)
+        return false;
+      if (!collectMemberChain(*scoped.left, chain, depth + 1))
+        return false;
+      if (scoped.right->kind != SyntaxKind::IdentifierName)
+        return false;
+      const std::string member(
+          scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+      if (member.empty())
+        return false;
+      chain.fields.push_back(member);
+      return true;
+    }
+    case SyntaxKind::MemberAccessExpression: {
+      auto& access = expr.as<MemberAccessExpressionSyntax>();
+      if (!collectMemberChain(*access.left, chain, depth + 1))
+        return false;
+      const std::string member(access.name.valueText());
+      if (member.empty())
+        return false;
+      chain.fields.push_back(member);
+      return true;
+    }
+    case SyntaxKind::ElementSelectExpression:
+      // A selected element of an array has the same element type.
+      return collectMemberChain(
+          *expr.as<ElementSelectExpressionSyntax>().left, chain, depth + 1);
+    case SyntaxKind::ParenthesizedExpression:
+      return collectMemberChain(
+          *expr.as<ParenthesizedExpressionSyntax>().expression, chain, depth + 1);
+    default:
+      return false;
+  }
+}
+
+const DataTypeSyntax* declaredTypeOf(std::string_view name, EvalContext& context) {
+  switch (context.scope.resolve(name)) {
+    case NameClass::Local:
+      return context.scope.localType(name);
+    case NameClass::ModuleSignal:
+      return context.scope.signalType(name);
+    case NameClass::Param:
+      return context.scope.paramType(name);
+    default:
+      return nullptr;
+  }
+}
+
+/// Layout of a member used as the base of a further member access. Inline
+/// nested layouts are recorded on the member itself; a named member type is
+/// chased through the module database.
+const std::vector<IbTypeMemberInfo>* nestedMemberLayout(const IbTypeMemberInfo& member,
+                                                        EvalContext& context) {
+  if (!member.members.empty())
+    return &member.members;
+  if (member.typeName.empty())
+    return nullptr;
+  const IbTypeInfo* info =
+      lookupTypeInfo(member.typeName, member.typePackage, context);
+  if (!info || info->members.empty())
+    return nullptr;
+  return &info->members;
+}
+
+WidthExpr memberWidthOfChain(const ExpressionSyntax& node, const MemberChain& chain,
+                             EvalContext& context) {
+  std::string full = chain.base;
+  for (const auto& field : chain.fields)
+    full += (full.empty() ? "" : ".") + field;
+  if (full.empty())
+    full = printCompact(node);
+  if (chain.base.empty() || chain.fields.empty()) {
+    addM2Message(context.diagnostics, node,
+                 "struct member access '" + full +
+                     "' has no resolvable base signal");
+    return WidthExpr::unknown();
+  }
+
+  const DataTypeSyntax* type = declaredTypeOf(chain.base, context);
+  if (!type) {
+    addM2Message(context.diagnostics, node,
+                 "struct member access '" + full + "' has no declaration for '" +
+                     chain.base + "'");
+    return WidthExpr::unknown();
+  }
+  const std::optional<NamedTypeRef> ref = namedTypeRefOf(*type);
+  if (!ref) {
+    addM2Message(context.diagnostics, node,
+                 "struct member access '" + full +
+                     "' requires a named struct/union type in the module database");
+    return WidthExpr::unknown();
+  }
+  // A packed selector on the base repeats the element type; `.field` still has
+  // the element's member layout, so selectorCount does not change the answer.
+  const IbTypeInfo* info = lookupTypeInfo(ref->name, ref->package, context);
+  if (!info) {
+    std::string typeText = ref->package.empty()
+                               ? ref->name
+                               : ref->package + "::" + ref->name;
+    addM2Message(context.diagnostics, node,
+                 "struct member access '" + full + "' refers to type '" + typeText +
+                     "' whose layout is unknown or ambiguous");
+    return WidthExpr::unknown();
+  }
+
+  const std::vector<IbTypeMemberInfo>* members = &info->members;
+  const IbTypeMemberInfo* member = nullptr;
+  for (size_t i = 0; i < chain.fields.size(); ++i) {
+    member = nullptr;
+    for (const auto& candidate : *members) {
+      if (candidate.name == chain.fields[i]) {
+        member = &candidate;
+        break;
+      }
+    }
+    if (!member) {
+      std::string typeText = ref->package.empty()
+                                 ? ref->name
+                                 : ref->package + "::" + ref->name;
+      addM2Message(context.diagnostics, node,
+                   "struct member access '" + full + "': type '" + typeText +
+                       "' has no member '" + chain.fields[i] + "'");
+      return WidthExpr::unknown();
+    }
+    if (i + 1 == chain.fields.size())
+      break;
+    members = nestedMemberLayout(*member, context);
+    if (!members) {
+      addM2Message(context.diagnostics, node,
+                   "struct member access '" + full + "': member '" +
+                       chain.fields[i] + "' has no resolvable struct/union layout");
+      return WidthExpr::unknown();
+    }
+  }
+  if (!member || member->widthUnknown || member->width <= 0) {
+    addM2Message(context.diagnostics, node,
+                 "struct member access '" + full +
+                     "' has an unresolved packed width");
+    return WidthExpr::unknown();
+  }
+  return WidthExpr::constant(member->width);
+}
+
+/// Packed width of a cast target type. Named types are resolved through the
+/// module database; inline struct/union/enum and integer types use the
+/// syntax-based width.
+WidthExpr castTypeWidth(const DataTypeSyntax& type, const SyntaxNode& node,
+                        EvalContext& context) {
+  if (type.kind == SyntaxKind::NamedType) {
+    const std::optional<NamedTypeRef> ref = namedTypeRefOf(type);
+    if (ref && ref->selectorCount > 0) {
+      // A packed selector on a named type changes the cast width; R4b owns
+      // that shape, so never fall back to the bare typedef width.
+      addM2Message(context.diagnostics, node,
+                   "cast to '" + printCompact(type) +
+                       "' has a packed selector on a named type");
+      return WidthExpr::unknown();
+    }
+    if (ref) {
+      const IbTypeInfo* info = lookupTypeInfo(ref->name, ref->package, context);
+      if (info && !info->widthUnknown && info->width > 0)
+        return WidthExpr::constant(info->width);
+    }
+    addM2Message(context.diagnostics, node,
+                 "cast to '" + printCompact(type) + "' has no resolvable width");
+    return WidthExpr::unknown();
+  }
+  WidthExpr width = typeWidth(type, context.scope, nullptr);
+  if (!width.isUnknown())
+    return width;
+  addM2Message(context.diagnostics, node,
+               "cast to '" + printCompact(type) + "' has no resolvable width");
+  return WidthExpr::unknown();
+}
+
+/// Sum of the element widths of an assignment pattern. Only a direct target
+/// type (or a type prefix on the pattern) can make a struct pattern's width
+/// exact; a plain `'{...}` without context is only as wide as the elements it
+/// spells out.
+WidthExpr assignmentPatternWidth(const AssignmentPatternExpressionSyntax& expr,
+                                 EvalContext& context) {
+  if (expr.type)
+    return castTypeWidth(*expr.type, expr, context);
+
+  const std::string text = printCompact(expr);
+  bool allKnown = true;
+  WidthExpr total = WidthExpr::constant(0);
+  auto addItems = [&](const auto& items) {
+    for (auto* item : items) {
+      if (!item) {
+        allKnown = false;
+        continue;
+      }
+      WidthExpr width = widthImpl(*item, context);
+      if (width.isUnknown()) {
+        allKnown = false;
+        continue;
+      }
+      total = WidthExpr::add(std::move(total), std::move(width));
+    }
+  };
+
+  const AssignmentPatternSyntax& pattern = *expr.pattern;
+  switch (pattern.kind) {
+    case SyntaxKind::SimpleAssignmentPattern:
+      addItems(pattern.as<SimpleAssignmentPatternSyntax>().items);
+      break;
+    case SyntaxKind::ReplicatedAssignmentPattern: {
+      auto& replicated = pattern.as<ReplicatedAssignmentPatternSyntax>();
+      WidthExpr count = evalImpl(*replicated.countExpr, context);
+      addItems(replicated.items);
+      if (count.isUnknown())
+        allKnown = false;
+      if (allKnown)
+        return WidthExpr::mul(std::move(count), std::move(total));
+      break;
+    }
+    case SyntaxKind::StructuredAssignmentPattern: {
+      auto& structured = pattern.as<StructuredAssignmentPatternSyntax>();
+      for (auto* item : structured.items) {
+        if (!item) {
+          allKnown = false;
+          continue;
+        }
+        // `default: value` fills the remaining members, whose number the
+        // element list alone cannot determine.
+        if (item->key->kind == SyntaxKind::DefaultPatternKeyExpression) {
+          allKnown = false;
+          continue;
+        }
+        WidthExpr width = widthImpl(*item->expr, context);
+        if (width.isUnknown()) {
+          allKnown = false;
+          continue;
+        }
+        total = WidthExpr::add(std::move(total), std::move(width));
+      }
+      break;
+    }
+    default:
+      allKnown = false;
+      break;
+  }
+
+  if (allKnown)
+    return total;
+  addM2Message(context.diagnostics, expr,
+               "assignment pattern '" + text +
+                   "' has no contextual target type and its element widths are "
+                   "not all known");
+  return WidthExpr::unknown();
+}
+
 WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
   if (context.depth > MaxEvalDepth)
     return WidthExpr::unknown();
@@ -489,12 +889,25 @@ WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
   }
   if (expr.kind == SyntaxKind::ScopedName) {
     auto& scoped = expr.as<ScopedNameSyntax>();
-    if (scoped.separator.kind == parsing::TokenKind::Dot)
-      addM2(context.diagnostics, expr, "struct member access");
-    else
-      addM2(context.diagnostics, expr, "package/scope reference");
+    if (scoped.separator.kind == parsing::TokenKind::Dot) {
+      // A struct member value is never a constant in this engine.
+      return WidthExpr::unknown();
+    }
+    if (const auto ref = splitPackageRef(scoped)) {
+      if (const WidthExpr* value = findScopedParamValue(*ref, context))
+        return *value;
+      addM2Message(context.diagnostics, expr,
+                   "package reference '" + printCompact(expr) +
+                       "' is not a known constant");
+      return WidthExpr::unknown();
+    }
+    addM2Message(context.diagnostics, expr,
+                 "package/scope reference '" + printCompact(expr) +
+                     "' is not a known constant");
     return WidthExpr::unknown();
   }
+  if (expr.kind == SyntaxKind::MemberAccessExpression)
+    return WidthExpr::unknown();
 
   if (BinaryExpressionSyntax::isKind(expr.kind)) {
     auto& binary = expr.as<BinaryExpressionSyntax>();
@@ -579,14 +992,12 @@ WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
       return WidthExpr::unknown();
     }
     case SyntaxKind::CastExpression:
-      addM2(context.diagnostics, expr, "cast");
+      // The value of a cast is not folded; width inference handles it.
       return WidthExpr::unknown();
     case SyntaxKind::SignedCastExpression:
-      addM2(context.diagnostics, expr, "cast");
-      return WidthExpr::unknown();
-    case SyntaxKind::MemberAccessExpression:
-      addM2(context.diagnostics, expr, "struct member access");
-      return WidthExpr::unknown();
+      // Signing does not change the value.
+      return evalImpl(*expr.as<SignedCastExpressionSyntax>().inner->expression,
+                      context);
     default:
       return WidthExpr::unknown();
   }
@@ -673,10 +1084,28 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
       return identifierSelectWidth(expr.as<IdentifierSelectNameSyntax>(), context);
     case SyntaxKind::ScopedName: {
       auto& scoped = expr.as<ScopedNameSyntax>();
-      if (scoped.separator.kind == parsing::TokenKind::Dot)
-        addM2(context.diagnostics, expr, "struct member access");
-      else
-        addM2(context.diagnostics, expr, "package/scope reference");
+      if (scoped.separator.kind == parsing::TokenKind::Dot) {
+        MemberChain chain;
+        if (collectMemberChain(expr, chain))
+          return memberWidthOfChain(expr, chain, context);
+        addM2Message(context.diagnostics, expr,
+                     "struct member access '" + printCompact(expr) +
+                         "' is not a simple member chain");
+        return WidthExpr::unknown();
+      }
+      if (const auto ref = splitPackageRef(scoped)) {
+        // An untyped package constant behaves like a module parameter without a
+        // declared type: the default integer width.
+        if (findScopedParamValue(*ref, context))
+          return WidthExpr::constant(32);
+        addM2Message(context.diagnostics, expr,
+                     "package reference '" + printCompact(expr) +
+                         "' is not a known constant");
+        return WidthExpr::unknown();
+      }
+      addM2Message(context.diagnostics, expr,
+                   "package/scope reference '" + printCompact(expr) +
+                       "' has no resolvable width");
       return WidthExpr::unknown();
     }
     case SyntaxKind::ConcatenationExpression: {
@@ -751,18 +1180,41 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
       }
       return WidthExpr::unknown();
     }
-    case SyntaxKind::CastExpression:
-      addM2(context.diagnostics, expr, "cast");
-      return WidthExpr::unknown();
+    case SyntaxKind::CastExpression: {
+      auto& cast = expr.as<CastExpressionSyntax>();
+      const ExpressionSyntax& target = *cast.left;
+      if (DataTypeSyntax::isKind(target.kind))
+        return castTypeWidth(static_cast<const DataTypeSyntax&>(target), expr,
+                             context);
+      // Size cast: `8'(x)`, `W'(x)`; the constant expression is the bit width.
+      // Evaluate the size without reporting its own nested diagnostics: an
+      // unresolved size is reported once, as a cast.
+      EvalContext sizeContext{context.scope, nullptr, context.depth};
+      WidthExpr size = evalImpl(target, sizeContext);
+      if (size.isUnknown()) {
+        addM2Message(context.diagnostics, expr,
+                     "cast '" + printCompact(expr) +
+                         "' has no resolvable size expression");
+        return WidthExpr::unknown();
+      }
+      return size;
+    }
     case SyntaxKind::SignedCastExpression:
-      addM2(context.diagnostics, expr, "cast");
+      // `signed'(x)`/`unsigned'(x)` preserve the operand width.
+      return widthImpl(*expr.as<SignedCastExpressionSyntax>().inner->expression,
+                       context);
+    case SyntaxKind::MemberAccessExpression: {
+      MemberChain chain;
+      if (collectMemberChain(expr, chain))
+        return memberWidthOfChain(expr, chain, context);
+      addM2Message(context.diagnostics, expr,
+                   "struct member access '" + printCompact(expr) +
+                       "' is not a simple member chain");
       return WidthExpr::unknown();
-    case SyntaxKind::MemberAccessExpression:
-      addM2(context.diagnostics, expr, "struct member access");
-      return WidthExpr::unknown();
+    }
     case SyntaxKind::AssignmentPatternExpression:
-      addM2(context.diagnostics, expr, "aggregate literal");
-      return WidthExpr::unknown();
+      return assignmentPatternWidth(expr.as<AssignmentPatternExpressionSyntax>(),
+                                    context);
     case SyntaxKind::ValueRangeExpression:
     case SyntaxKind::InsideExpression:
       return WidthExpr::constant(1);
@@ -791,6 +1243,20 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
 
   // Unknown expression forms are left unresolved rather than guessed at.
   return WidthExpr::unknown();
+}
+
+/// Width inference with an optional contextual target width. Only a plain
+/// `'{...}` (no explicit type prefix) consumes the context; everything else is
+/// context-independent.
+WidthExpr widthWithTarget(const ExpressionSyntax& expr, EvalContext& context,
+                          const WidthExpr* targetWidth) {
+  if (targetWidth && !targetWidth->isUnknown() &&
+      expr.kind == SyntaxKind::AssignmentPatternExpression) {
+    auto& pattern = expr.as<AssignmentPatternExpressionSyntax>();
+    if (!pattern.type)
+      return *targetWidth;
+  }
+  return widthImpl(expr, context);
 }
 
 } // namespace
@@ -1132,13 +1598,20 @@ WidthExpr evalConstant(const ExpressionSyntax& expr, const Scope& scope,
 
 WidthExpr inferWidth(const ExpressionSyntax& expr, const Scope& scope) {
   EvalContext context{scope, nullptr};
-  return widthImpl(expr, context);
+  return widthWithTarget(expr, context, nullptr);
 }
 
 WidthExpr inferWidth(const ExpressionSyntax& expr, const Scope& scope,
                      std::vector<Diagnostic>& diagnostics) {
   EvalContext context{scope, &diagnostics};
-  return widthImpl(expr, context);
+  return widthWithTarget(expr, context, nullptr);
+}
+
+WidthExpr inferWidth(const ExpressionSyntax& expr, const Scope& scope,
+                     std::vector<Diagnostic>& diagnostics,
+                     const WidthExpr* targetWidth) {
+  EvalContext context{scope, &diagnostics};
+  return widthWithTarget(expr, context, targetWidth);
 }
 
 WidthExpr packedDimensionsWidth(

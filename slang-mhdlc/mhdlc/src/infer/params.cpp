@@ -226,10 +226,6 @@ void bindOverride(ParamEnv& params, const mhdlc::ModuleInterface& interface,
   params.bind(std::string(name), std::move(value));
 }
 
-/// Value parameters/localparams of every package declared in the same
-/// MetaHDL compilation unit, keyed by package name.
-using PackageConstants = std::map<std::string, ParamEnv>;
-
 /// Collects package constants in source order.
 ///
 /// A package initializer is evaluated in an environment that already holds the
@@ -237,7 +233,7 @@ using PackageConstants = std::map<std::string, ParamEnv>;
 /// once `BASE` is known. Type parameters and parameters without initializers
 /// carry no value; an initializer that cannot fold to a constant leaves the
 /// name unbound so callers keep the honest unresolved diagnostic.
-PackageConstants collectPackageConstants(const MetaHDLModuleSyntax& unit) {
+PackageConstants collectPackageConstantsImpl(const MetaHDLModuleSyntax& unit) {
   PackageConstants packages;
   for (auto* member : unit.members) {
     if (!member || member->kind != SyntaxKind::PackageDeclaration)
@@ -338,6 +334,10 @@ void applyPackageImports(const MetaHDLModuleSyntax& unit, const Scope& moduleSco
 }
 
 } // namespace
+
+PackageConstants collectPackageConstants(const MetaHDLModuleSyntax& unit) {
+  return collectPackageConstantsImpl(unit);
+}
 
 void ParamEnv::bind(std::string name, WidthExpr value) {
   values_[std::move(name)] = std::move(value);

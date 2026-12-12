@@ -16,7 +16,9 @@ bool isSystemVerilogPath(const std::string& path) {
 
 bool sameType(const IbTypeInfo& a, const IbTypeInfo& b) {
   return a.package == b.package && a.widthExpr == b.widthExpr &&
-         a.widthUnknown == b.widthUnknown && a.kind == b.kind;
+         a.widthUnknown == b.widthUnknown && a.kind == b.kind &&
+         a.width == b.width && a.baseWidth == b.baseWidth &&
+         a.members == b.members;
 }
 
 bool sameInterface(const IbInterfaceInfo& a, const IbInterfaceInfo& b) {
