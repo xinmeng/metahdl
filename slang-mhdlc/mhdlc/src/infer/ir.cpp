@@ -167,8 +167,10 @@ DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db)
     // unresolved instead of guessing a single typedef width.
     if (!parts.valid || parts.selectorCount > 0)
       return result;
-    const IbTypeInfo* info = db.findType(parts.name);
-    if (!info || (!parts.package.empty() && info->package != parts.package))
+    const IbTypeInfo* info =
+        parts.package.empty() ? db.findType(parts.name)
+                              : db.findType(parts.name, parts.package);
+    if (!info)
       return result;
     result.typeName = info->name;
     result.typePackage = info->package;
@@ -607,6 +609,26 @@ std::optional<bool> ModuleIR::boolControlAt(std::string_view name,
 
 ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleName,
                        const ModuleDB& db) {
+  // Typed declarations are resolved while the IR is built, so load every
+  // referenced module first: its package typedefs must already be in ModuleDB.
+  for (auto* member : unit.members) {
+    if (!member)
+      continue;
+    if (member->kind == SyntaxKind::MetaHDLInstance) {
+      lookupModule(db, member->as<MetaHDLInstanceSyntax>().moduleName.valueText());
+      continue;
+    }
+    if (member->kind != SyntaxKind::DataDeclaration)
+      continue;
+    auto& decl = member->as<DataDeclarationSyntax>();
+    if (!decl.modifiers.empty() || decl.declarators.size() != 1 || !decl.type ||
+        decl.type->kind != SyntaxKind::NamedType)
+      continue;
+    auto& named = decl.type->as<NamedTypeSyntax>();
+    if (named.name->kind == SyntaxKind::IdentifierName)
+      lookupModule(db, named.name->as<IdentifierNameSyntax>().identifier.valueText());
+  }
+
   ModuleIR ir;
   ir.name = std::string(moduleName);
   ir.syntax = &unit;

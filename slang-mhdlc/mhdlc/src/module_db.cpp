@@ -34,12 +34,23 @@ bool sameInterface(const IbInterfaceInfo& a, const IbInterfaceInfo& b) {
   return true;
 }
 
+std::string qualifiedKey(std::string_view package, std::string_view name) {
+  return std::string(package) + "::" + std::string(name);
+}
+
 } // namespace
 
 const IbTypeInfo* ModuleInterface::findType(std::string_view name) const {
+  return findType(name, {});
+}
+
+const IbTypeInfo* ModuleInterface::findType(std::string_view name,
+                                            std::string_view package) const {
   const IbTypeInfo* found = nullptr;
   for (const auto& type : types) {
     if (type.name != name)
+      continue;
+    if (!package.empty() && type.package != package)
       continue;
     if (!found) {
       found = &type;
@@ -99,6 +110,12 @@ void ModuleDB::mergeMetadata(const ModuleInterface& iface) {
     auto [it, inserted] = types_.try_emplace(type.name, type);
     if (!inserted && !sameType(it->second, type))
       ambiguousTypes_.insert(type.name);
+    if (!type.package.empty()) {
+      const std::string key = qualifiedKey(type.package, type.name);
+      auto [qit, qinserted] = qualifiedTypes_.try_emplace(key, type);
+      if (!qinserted && !sameType(qit->second, type))
+        ambiguousQualifiedTypes_.insert(key);
+    }
   }
   for (const auto& ifaceDef : iface.interfaces) {
     auto [it, inserted] = interfaces_.try_emplace(ifaceDef.name, ifaceDef);
@@ -119,6 +136,17 @@ const IbTypeInfo* ModuleDB::findType(std::string_view name) const {
     return nullptr;
   auto it = types_.find(std::string(name));
   return it == types_.end() ? nullptr : &it->second;
+}
+
+const IbTypeInfo* ModuleDB::findType(std::string_view name,
+                                     std::string_view package) const {
+  if (package.empty())
+    return findType(name);
+  const std::string key = qualifiedKey(package, name);
+  if (ambiguousQualifiedTypes_.contains(key))
+    return nullptr;
+  auto it = qualifiedTypes_.find(key);
+  return it == qualifiedTypes_.end() ? nullptr : &it->second;
 }
 
 const IbInterfaceInfo* ModuleDB::findInterface(std::string_view name) const {

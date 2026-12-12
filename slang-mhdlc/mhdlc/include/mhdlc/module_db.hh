@@ -71,6 +71,8 @@ struct ModuleInterface {
   /// Returns nullptr when @a name is absent or defined more than once with
   /// different (package, widthExpr) pairs.
   const IbTypeInfo* findType(std::string_view name) const;
+  /// Package-scoped lookup; @a package must be non-empty for a qualified match.
+  const IbTypeInfo* findType(std::string_view name, std::string_view package) const;
   /// Returns nullptr when @a name is absent or defined more than once.
   const IbInterfaceInfo* findInterface(std::string_view name) const;
 };
@@ -96,6 +98,8 @@ public:
   /// Looks up typedef / interface metadata merged from every module whose
   /// interface was parsed or added so far.
   const IbTypeInfo* findType(std::string_view name) const;
+  /// Qualified lookup for `pkg::name` declarations.
+  const IbTypeInfo* findType(std::string_view name, std::string_view package) const;
   const IbInterfaceInfo* findInterface(std::string_view name) const;
 
   /// Number of interfaces parsed from source so far (cache misses only).
@@ -110,7 +114,9 @@ private:
   std::unordered_map<std::string, ModuleInterface> cache_;
   std::unordered_set<std::string> notFound_;
   std::unordered_map<std::string, IbTypeInfo> types_;
+  std::unordered_map<std::string, IbTypeInfo> qualifiedTypes_;
   std::unordered_set<std::string> ambiguousTypes_;
+  std::unordered_set<std::string> ambiguousQualifiedTypes_;
   std::unordered_map<std::string, IbInterfaceInfo> interfaces_;
   std::unordered_set<std::string> ambiguousInterfaces_;
   size_t parseCount_ = 0;
