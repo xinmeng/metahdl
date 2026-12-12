@@ -60,14 +60,16 @@ ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
 /// Derives the constant array range of an interface port from its unpacked
 /// dimension text.
 ///
-/// @a rangeText is the whitespace-stripped simple range recorded by the IB
-/// parser (for example `N-1:0`). Parameter identifiers are substituted as
-/// whole tokens through @a params and the two endpoints are constant-folded
-/// independently, so the source endpoint order survives (`0:N-1` yields
-/// `0:3`, not `3:0`). Returns nullopt when @a rangeText is not a single simple
-/// range or when either endpoint does not fold to a constant (an unbound
-/// name, a function call, division by zero, ...). No output is ever derived
-/// from a partial substitution.
+/// @a rangeText is the whitespace-stripped run of simple ranges recorded by the
+/// IB parser (for example `N-1:0` or `0:0][N-1:0`). Every dimension is folded
+/// independently and the results are joined in source order with the same `][`
+/// convention PortInfo.arrayDimExpr uses (`0:0][3:0`). Parameter identifiers
+/// are substituted as whole tokens through @a params and the two endpoints of
+/// each dimension are constant-folded independently, so the source endpoint
+/// order survives (`0:N-1` yields `0:3`, not `3:0`). Returns nullopt when
+/// @a rangeText is not a run of simple ranges or when any endpoint does not
+/// fold to a constant (an unbound name, a function call, division by zero,
+/// ...). No output is ever derived from a partial substitution.
 std::optional<std::string> interfaceArrayRange(std::string_view rangeText,
                                                const ParamEnv& params);
 

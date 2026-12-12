@@ -170,9 +170,11 @@ WidthExpr dimensionWidth(const slang::syntax::VariableDimensionSyntax& dimension
 /// The innermost element width is the last entry, so `logic [1:0][2:0]` yields
 /// `{2, 3, 1}` and `int [3:0]` yields `{4, 32}`. Multi-dimensional packed
 /// declarations therefore multiply to their true width, and a select chain can
-/// consume dimensions from the front. Returns nullopt for types without a
-/// syntactic packed vector shape (named/struct/union/enum/keyword) or for a
-/// dimension form this engine cannot reduce to a width.
+/// consume dimensions from the front. An inline struct/union/enum keeps its
+/// packed layout as the innermost entry, and a named type with packed selectors
+/// (`byte_t [3:0]`) uses every selector plus the typedef width when the module
+/// database knows the typedef. Returns nullopt for a bare named type, a
+/// keyword type, or a dimension form this engine cannot reduce to a width.
 std::optional<std::vector<WidthExpr>> packedTypeShape(
     const slang::syntax::DataTypeSyntax& type, const Scope& scope,
     std::vector<Diagnostic>* diagnostics = nullptr);
@@ -180,13 +182,20 @@ std::optional<std::vector<WidthExpr>> packedTypeShape(
 /// Bit width of a data type (packed dimensions, predefined integer sizes).
 /// Plain packed vector types resolve every dimension (multi-dimensional packed
 /// arrays are the product of their dimensions plus the keyword element width);
-/// named/struct/union/enum types stay Unknown.
+/// a named type with packed selectors (`byte_t [3:0]`) resolves when the module
+/// database knows the typedef; a bare named type stays Unknown because the
+/// declaration IR owns its definition lookup. Inline struct/union/enum types
+/// multiply their packed layout width by every packed dimension.
 WidthExpr typeWidth(const slang::syntax::DataTypeSyntax& type, const Scope& scope,
                     std::vector<Diagnostic>* diagnostics = nullptr);
 
-/// True when M1 cannot infer a width for @a type: named/struct/union/enum and
-/// non-integer keyword types, plus integer/implicit types with a packed
-/// dimension form this engine cannot reduce to a width (all resolvable
+/// Number of packed selectors attached to the final identifier of a named type
+/// (`byte_t [3:0]` -> 1). Zero for every other data type.
+size_t namedTypeSelectorCount(const slang::syntax::DataTypeSyntax& type);
+
+/// True when M1 cannot infer a width for @a type: struct/union/enum and
+/// non-integer keyword types without a packed layout, plus any type with a
+/// packed dimension form this engine cannot reduce to a width (all resolvable
 /// multi-dimensional packed ranges are supported).
 bool isUnsupportedDeclType(const slang::syntax::DataTypeSyntax& type);
 

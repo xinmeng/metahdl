@@ -866,6 +866,19 @@ size_t finalSelectorCount(const NameSyntax& name) {
   }
 }
 
+/// Packed selectors attached to the final identifier of a named type
+/// (`byte_t [3:0]`); every selector multiplies the typedef width.
+const SyntaxList<ElementSelectSyntax>* namedTypeSelectors(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierSelectName:
+      return &name.as<IdentifierSelectNameSyntax>().selectors;
+    case SyntaxKind::ScopedName:
+      return namedTypeSelectors(*name.as<ScopedNameSyntax>().right);
+    default:
+      return nullptr;
+  }
+}
+
 std::string leftmostIdentifier(const NameSyntax& name) {
   switch (name.kind) {
     case SyntaxKind::IdentifierName:
@@ -990,11 +1003,30 @@ ResolvedWidth resolveNamedType(const NamedTypeSyntax& named, const TypeTable& ta
     return result;
   }
   if (parts.selectorCount > 0) {
-    // Packed dimensions on a named type form a packed array; M2 keeps
-    // multi-dimensional packed types unknown instead of guessing a range.
-    result.expr.clear();
-    result.width = 0;
-    result.unknown = true;
+    // Packed selectors on a named type declare a packed array of the typedef:
+    // every selector multiplies the base width. Only constant range selectors
+    // are resolvable here, and the element layout no longer describes the whole
+    // reference, so the member table is dropped.
+    const SyntaxList<ElementSelectSyntax>* selectors = namedTypeSelectors(*named.name);
+    if (!selectors)
+      return unknownOfKind(result.kind);
+    int64_t total = result.width;
+    for (const ElementSelectSyntax* select : *selectors) {
+      if (!select || !select->selector)
+        return unknownOfKind(result.kind);
+      const std::optional<int64_t> width = rangeWidth(*select->selector);
+      if (!width)
+        return unknownOfKind(result.kind);
+      int64_t product = 0;
+      if (__builtin_mul_overflow(total, *width, &product))
+        return unknownOfKind(result.kind);
+      total = product;
+    }
+    ResolvedWidth scaled = makeResolved(total, result.kind);
+    scaled.typeName = std::move(result.typeName);
+    scaled.typePackage = std::move(result.typePackage);
+    scaled.baseWidth = result.baseWidth;
+    return scaled;
   }
   return result;
 }
@@ -1213,16 +1245,13 @@ PortTypeMetadata resolvePortType(const SourceManager& sourceManager,
         meta.widthUnknown = true;
         return meta;
       }
-      const ResolvedWidth resolved = resolveEntry(table, *index, 0);
+      // Resolve the whole type, including any packed selectors on the type
+      // name: `byte_t [3:0]` is four copies of the typedef's packed width.
+      const ResolvedWidth resolved = resolveDataType(type, table, scope, 0);
       meta.typePackage = table.entry(*index).package;
       meta.typeKind = resolved.kind;
       meta.widthExpr = resolved.expr;
       meta.widthUnknown = resolved.unknown;
-      if (parts.selectorCount > 0) {
-        // Packed dimensions on a named type are out of M2 scope.
-        meta.widthExpr.clear();
-        meta.widthUnknown = true;
-      }
       return meta;
     }
     case SyntaxKind::StructType:

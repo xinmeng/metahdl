@@ -1171,6 +1171,11 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
   // A typedef resolved through the module database carries its packed range.
   // Inline struct/union/enum types fall through to the syntax-based width.
   if (decl.isTyped && decl.typeResolved) {
+    // A packed selector on a named type is a packed array of the typedef: the
+    // base width is multiplied by every selector dimension (constant or
+    // symbolic), so the declaration width is not the bare typedef width.
+    if (decl.type && namedTypeSelectorCount(*decl.type) > 0)
+      return typeWidth(*decl.type, scope, &diagnostics);
     if (decl.typeWidthUnknown)
       return WidthExpr::unknown();
     if (decl.typeWidthExpr.empty())
@@ -1463,9 +1468,10 @@ private:
 ///
 /// Arrayed interface ports are validated exactly like scalar ones and then
 /// claim an array range on the interface instance, derived from the module
-/// port's unpacked dimension after substituting @a params. A dimension that
-/// does not fold to constants, or that the IB parser could not reduce to one
-/// simple range, is fatal (`mhdl::infer.interface-array-unresolved`).
+/// port's unpacked dimensions after substituting @a params. Every simple range
+/// is folded independently and the run is kept in source order. A dimension
+/// that does not fold to constants, or that the IB parser could not reduce to
+/// simple ranges, is fatal (`mhdl::infer.interface-array-unresolved`).
 void resolveInterfaceConnections(
     const mhdlc::ModuleInterface& moduleInterface,
     std::vector<InstanceConnection>& connections,
@@ -1546,7 +1552,8 @@ void resolveInterfaceConnections(
           "mhdl::infer.interface-array-unresolved",
           "interface port '" + connection.portName + "' of module '" +
               moduleInterface.name +
-              "' has a multi-dimensional or unsupported unpacked array dimension; "
+              "' has an unpacked array dimension that cannot be reduced to a "
+              "range (unsized, associative, queue or indexed part-select); "
               "the interface instance dimension cannot be derived",
           connection.location));
       continue;

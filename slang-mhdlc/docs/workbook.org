@@ -1989,3 +1989,55 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
   `fixtures/infer/struct_layout_ip.sv`。
 - real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
   28 ok / 22 error，manifest 未变；无 ok 回退。
+
+* slang-mhdlc 编译器重写（M2）：R4b named selector / inline 多维 / interface 数组
+
+按 `docs/plans/2026-12-12-slang-mhdlc-m2-remaining.md` 的 R4b 实现。
+
+** named type packed selector
+
+- `byte_t [3:0]`、`type_t [N-1:0][M-1:0]` 现在被当作 typedef 的 packed
+  数组：声明宽度 = typedef 基础宽度 × 每个 selector 维度宽度。常量维度折叠，
+  参数维度保留符号表达式，由 `moduleParams.substitute` 后续代入。
+- `DeclIR.typeText` 保留用户书写的 selector 原文（`nibble_pair_t [1:0][3:0]`），
+  lowering 不再重复 typedef 内部的 packed range；package 限定名仍由
+  synthesized `import pkg::*;` 解析。
+- IB `resolveNamedType`/`resolvePortType` 同步支持带 selector 的 typedef；
+  selector 的成员布局不再作为整个引用类型的布局（成员表按数组元素处理）。
+- 非 range 的 selector（bit select、indexed part-select）仍 fail-closed，
+  `isUnsupportedDeclType` 继续拒绝。
+
+** inline struct/union/enum 多维 packed
+
+- `typeWidth` 对 inline struct/union/enum 先取布局宽度（struct 成员和、
+  union 最宽成员、enum 基类型），再乘以类型自身的每个 packed 维度；unpacked
+  struct/union 仍报 `m2-unsupported`，unpacked 成员维持 R1 的维度规则。
+- `packedTypeShape` 把 inline 布局宽度作为最内层 shape，select 链可消费外层
+  维度；该路径不重复发诊断，诊断仍由 `typeWidth` 负责。
+
+** interface 多维数组
+
+- IB 端口与 `.mhdl` 端口的 unpacked 维度都按源码顺序逐维折叠，沿用
+  `arrayDimExpr` 的 `][` 连接约定；lowering 输出
+  `bus_if bus[0:0][3:0]();`。
+- 任一维不可折叠、标量/数组混用、不同维冲突均报
+  `mhdl::infer.interface-array-unresolved`；`.mhdl` 自定义数组语法不在本任务。
+- interface 实例的参数替换仍按实例层级进行，数组范围不会从部分替换的结果
+  拼接。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：通过。
+- `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过（所有
+  runner 均带 `--build`）。
+- targeted：`[infer][width]` 52 例/669 断言、`[infer][direction][interface]
+  [array]` 3 例/16 断言、`[lower][inst]` 26 例/179 断言。
+- 新增 git-ignored 用例/golden：`infer_width_test.cpp`（typedef selector
+  常量/符号、inline struct/enum 多维、未知 selector 负例）、
+  `infer_direction_test.cpp`（1-D/2-D interface 数组、不可折叠负例）、
+  `lower_inst_test.cpp`（多维输出、混用/冲突/不可折叠负例）、
+  `golden/mhdl/typed_arrays.mhdl` 与 `cases.conf` 注册。
+- real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
+  28 ok / 22 error，manifest 未变；无 ok 回退。
+- `-verilog` 未放宽：带 selector 的 typed 声明、interface 数组等仍按既有
+  fail-closed 诊断处理。

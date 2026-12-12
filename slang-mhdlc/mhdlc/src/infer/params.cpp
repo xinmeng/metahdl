@@ -370,29 +370,50 @@ std::optional<std::string> interfaceArrayRange(std::string_view rangeText,
       if (!declaration.type || !IntegerTypeSyntax::isKind(declaration.type->kind))
         continue;
       const auto& type = declaration.type->as<IntegerTypeSyntax>();
-      if (type.dimensions.size() != 1)
-        continue;
-      const VariableDimensionSyntax* dimension = *type.dimensions.begin();
-      if (!dimension || !dimension->specifier ||
-          dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
-        continue;
-      const SelectorSyntax* selector =
-          dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
-      if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect)
-        continue;
-      const auto& range = selector->as<RangeSelectSyntax>();
-      if (!range.left || !range.right)
+      if (type.dimensions.empty())
         continue;
 
-      // Evaluate the endpoints separately: WidthExpr folding is constant-only,
-      // so a partially substituted expression cannot leak into the output.
-      const WidthExpr left = evalExpression(*range.left, params);
-      const WidthExpr right = evalExpression(*range.right, params);
-      const std::optional<int64_t> leftValue = left.constantValue();
-      const std::optional<int64_t> rightValue = right.constantValue();
-      if (!leftValue || !rightValue)
-        continue;
-      result = std::to_string(*leftValue) + ":" + std::to_string(*rightValue);
+      // Every unpacked range folds independently; the run keeps the source
+      // order and the `][` joining convention of PortInfo.arrayDimExpr, so the
+      // emitted instance declaration wraps it in one bracket pair.
+      std::string joined;
+      bool folded = true;
+      for (const VariableDimensionSyntax* dimension : type.dimensions) {
+        if (!dimension || !dimension->specifier ||
+            dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier) {
+          folded = false;
+          break;
+        }
+        const SelectorSyntax* selector =
+            dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+        if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect) {
+          folded = false;
+          break;
+        }
+        const auto& range = selector->as<RangeSelectSyntax>();
+        if (!range.left || !range.right) {
+          folded = false;
+          break;
+        }
+
+        // Evaluate the endpoints separately: WidthExpr folding is
+        // constant-only, so a partially substituted expression cannot leak
+        // into the output.
+        const WidthExpr left = evalExpression(*range.left, params);
+        const WidthExpr right = evalExpression(*range.right, params);
+        const std::optional<int64_t> leftValue = left.constantValue();
+        const std::optional<int64_t> rightValue = right.constantValue();
+        if (!leftValue || !rightValue) {
+          folded = false;
+          break;
+        }
+        if (!joined.empty())
+          joined += "][";
+        joined += std::to_string(*leftValue) + ":" + std::to_string(*rightValue);
+      }
+      if (!folded)
+        return;
+      result = std::move(joined);
       return;
     }
   });

@@ -405,6 +405,46 @@ NamedTypeParts splitNamedType(const NamedTypeSyntax& named) {
   return parts;
 }
 
+/// Source text lowering prints for a named type: the final identifier plus any
+/// packed selectors attached to it (`byte_t [3:0]`), without the package
+/// qualifier (the synthesized `import pkg::*;` makes the unqualified name
+/// resolve). Selector text is kept verbatim so the emitted declaration neither
+/// loses the packed array shape nor gains the typedef's internal packed range.
+std::string namedTypeSourceText(const DataTypeSyntax& type,
+                                const NamedTypeParts& parts) {
+  std::string text = parts.name;
+  if (text.empty() || parts.selectorCount == 0)
+    return text;
+  const NameSyntax* name = type.as<NamedTypeSyntax>().name;
+  while (name->kind == SyntaxKind::ScopedName)
+    name = name->as<ScopedNameSyntax>().right;
+  if (name->kind != SyntaxKind::IdentifierSelectName)
+    return text;
+  bool first = true;
+  for (const ElementSelectSyntax* selector :
+       name->as<IdentifierSelectNameSyntax>().selectors) {
+    if (!selector)
+      continue;
+    std::string part = lower::syntaxText(*selector);
+    size_t begin = 0;
+    while (begin < part.size() && std::isspace(static_cast<unsigned char>(part[begin])))
+      ++begin;
+    size_t end = part.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(part[end - 1])))
+      --end;
+    // Dimensions stay adjacent as a packed-array run: one space separates the
+    // type name from the first selector, the run itself is contiguous.
+    if (first)
+      text += ' ';
+    if (begin == end)
+      text += printCompact(*selector);
+    else
+      text.append(part, begin, end - begin);
+    first = false;
+  }
+  return text;
+}
+
 /// Typed-declaration metadata resolved from the syntax and ModuleDB.
 struct DeclaredType {
   bool isTyped = false;
@@ -432,12 +472,13 @@ DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db)
     result.isTyped = true;
     result.typeName = parts.name;
     result.typePackage = parts.package;
-    result.typeText = parts.name;
+    result.typeText = namedTypeSourceText(*type, parts);
     if (result.typeText.empty())
       result.typeText = printCompact(*type);
-    // Packed selectors on a named type form a packed array. M2 keeps those
-    // unresolved instead of guessing a single typedef width.
-    if (!parts.valid || parts.selectorCount > 0)
+    // A packed selector on a named type declares a packed array of the
+    // typedef; the definition still resolves, and width inference multiplies
+    // the base width by every selector dimension.
+    if (!parts.valid)
       return result;
     const IbTypeInfo* info =
         parts.package.empty() ? db.findType(parts.name)

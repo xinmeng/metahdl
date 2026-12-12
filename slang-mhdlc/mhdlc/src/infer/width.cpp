@@ -295,6 +295,10 @@ struct EvalContext {
 WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context);
 WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context);
 
+/// Combined width of the packed selectors on a named type (`byte_t [3:0]`).
+/// Defined with the declaration-width helpers further down.
+WidthExpr namedSelectorWidth(const NameSyntax& name, EvalContext& context);
+
 WidthExpr evalUnary(const ExpressionSyntax& operand, EvalContext& context) {
   return evalImpl(operand, context);
 }
@@ -772,18 +776,18 @@ WidthExpr castTypeWidth(const DataTypeSyntax& type, const SyntaxNode& node,
                         EvalContext& context) {
   if (type.kind == SyntaxKind::NamedType) {
     const std::optional<NamedTypeRef> ref = namedTypeRefOf(type);
-    if (ref && ref->selectorCount > 0) {
-      // A packed selector on a named type changes the cast width; R4b owns
-      // that shape, so never fall back to the bare typedef width.
-      addM2Message(context.diagnostics, node,
-                   "cast to '" + printCompact(type) +
-                       "' has a packed selector on a named type");
-      return WidthExpr::unknown();
-    }
     if (ref) {
       const IbTypeInfo* info = lookupTypeInfo(ref->name, ref->package, context);
-      if (info && !info->widthUnknown && info->width > 0)
-        return WidthExpr::constant(info->width);
+      if (info && !info->widthUnknown && info->width > 0) {
+        if (ref->selectorCount == 0)
+          return WidthExpr::constant(info->width);
+        // A packed selector turns the cast target into a packed array of the
+        // typedef: its width is the base width times every selector.
+        const WidthExpr selectors =
+            namedSelectorWidth(*type.as<NamedTypeSyntax>().name, context);
+        if (!selectors.isUnknown())
+          return WidthExpr::mul(WidthExpr::constant(info->width), selectors);
+      }
     }
     addM2Message(context.diagnostics, node,
                  "cast to '" + printCompact(type) + "' has no resolvable width");
@@ -1686,16 +1690,51 @@ const SyntaxList<VariableDimensionSyntax>* packedDimensionsOf(const DataTypeSynt
 }
 
 /// Packed selectors attached to the final identifier of a named type
-/// (`byte_t [3:0]`). More than zero makes the declaration a packed array.
-size_t namedSelectorCount(const NameSyntax& name) {
+/// (`byte_t [3:0]`). More than zero makes the declaration a packed array of
+/// the typedef, so every selector multiplies the base width.
+const SyntaxList<ElementSelectSyntax>* namedTypeSelectors(const NameSyntax& name) {
   switch (name.kind) {
     case SyntaxKind::IdentifierSelectName:
-      return name.as<IdentifierSelectNameSyntax>().selectors.size();
+      return &name.as<IdentifierSelectNameSyntax>().selectors;
     case SyntaxKind::ScopedName:
-      return namedSelectorCount(*name.as<ScopedNameSyntax>().right);
+      return namedTypeSelectors(*name.as<ScopedNameSyntax>().right);
     default:
-      return 0;
+      return nullptr;
   }
+}
+
+/// True when every named-type packed selector is a range selector this engine
+/// can reduce to a width. A bit select or an indexed part-select is not a
+/// packed-array dimension.
+bool hasSupportedNamedSelectors(const SyntaxList<ElementSelectSyntax>& selectors) {
+  for (const ElementSelectSyntax* select : selectors) {
+    if (!select || !select->selector)
+      return false;
+    if (!RangeSelectSyntax::isKind(select->selector->kind))
+      return false;
+  }
+  return true;
+}
+
+/// Combined width of every packed selector attached to a named type, in source
+/// order (`byte_t [3:0]` -> 4, `t [N-1:0][M-1:0]` -> N*M). No selector yields
+/// the scalar width 1. Constant bounds fold; a parameter expression stays
+/// symbolic instead of being guessed.
+WidthExpr namedSelectorWidth(const NameSyntax& name, EvalContext& context) {
+  const SyntaxList<ElementSelectSyntax>* selectors = namedTypeSelectors(name);
+  if (!selectors || selectors->empty())
+    return WidthExpr::constant(1);
+  WidthExpr total = WidthExpr::constant(1);
+  for (const ElementSelectSyntax* select : *selectors) {
+    if (!select || !select->selector)
+      return WidthExpr::unknown();
+    const WidthExpr width = declaredSelectorWidth(*select->selector, context,
+                                                  /* warnOrientation */ true);
+    if (width.isUnknown())
+      return WidthExpr::unknown();
+    total = WidthExpr::mul(std::move(total), width);
+  }
+  return total;
 }
 
 } // namespace
@@ -1717,49 +1756,15 @@ int64_t integerBaseWidth(const IntegerTypeSyntax& integer) {
   return 1;
 }
 
-} // namespace
-
-std::optional<std::vector<WidthExpr>> packedTypeShape(
-    const DataTypeSyntax& type, const Scope& scope,
-    std::vector<Diagnostic>* diagnostics) {
-  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
-  if (!dimensions || !hasSupportedPackedDimensions(*dimensions))
-    return std::nullopt;
-
-  std::vector<WidthExpr> shape;
-  shape.reserve(dimensions->size() + 1);
-  for (const VariableDimensionSyntax* dimension : *dimensions)
-    shape.push_back(dimensionWidth(*dimension, scope, diagnostics));
-  if (IntegerTypeSyntax::isKind(type.kind))
-    shape.push_back(WidthExpr::constant(integerBaseWidth(type.as<IntegerTypeSyntax>())));
-  else
-    shape.push_back(WidthExpr::constant(1));
-  return shape;
-}
-
-WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
-                    std::vector<Diagnostic>* diagnostics) {
-  if (IntegerTypeSyntax::isKind(type.kind) ||
-      type.kind == SyntaxKind::ImplicitType) {
-    // Every packed dimension contributes its width; the keyword's element
-    // width stays as the innermost shape entry. Unsupported dimension forms
-    // (an unsized `[]`, a non-range specifier) stay unresolved.
-    const std::optional<std::vector<WidthExpr>> shape =
-        packedTypeShape(type, scope, diagnostics);
-    if (!shape)
-      return WidthExpr::unknown();
-    return productOfDimensions(*shape, 0);
-  }
-  if (type.kind == SyntaxKind::NamedType) {
-    // Named typedefs are resolved against ModuleDB when the declaration IR is
-    // built; their width is not recoverable from syntax alone.
-    return WidthExpr::unknown();
-  }
+/// Base packed layout width of an inline struct/union/enum type, without the
+/// packed dimensions the type itself may declare: the struct member sum, the
+/// widest union member, or the enum base type (a 32-bit int without one).
+WidthExpr inlineTypeBaseWidth(const DataTypeSyntax& type, EvalContext& context) {
   if (type.kind == SyntaxKind::StructType || type.kind == SyntaxKind::UnionType) {
     const auto& record = type.as<StructUnionTypeSyntax>();
-    if (!record.dimensions.empty() ||
-        record.packed.kind == parsing::TokenKind::Unknown) {
-      addM2(diagnostics, type, "unpacked/multi-dimensional struct or union type");
+    // An unpacked struct/union has no packed layout and no bit width.
+    if (record.packed.kind == parsing::TokenKind::Unknown) {
+      addM2(context.diagnostics, type, "unpacked struct or union type");
       return WidthExpr::unknown();
     }
     const bool isUnion = type.kind == SyntaxKind::UnionType;
@@ -1769,11 +1774,12 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
         return WidthExpr::unknown();
       for (auto* declarator : member->declarators) {
         if (declarator && !declarator->dimensions.empty()) {
-          addM2(diagnostics, type, "unpacked struct/union member");
+          addM2(context.diagnostics, type, "unpacked struct/union member");
           return WidthExpr::unknown();
         }
       }
-      const WidthExpr memberWidth = typeWidth(*member->type, scope, diagnostics);
+      const WidthExpr memberWidth =
+          typeWidth(*member->type, context.scope, context.diagnostics);
       const std::optional<int64_t> memberBits = memberWidth.constantValue();
       if (!memberBits)
         return WidthExpr::unknown();
@@ -1797,14 +1803,142 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
   }
   if (type.kind == SyntaxKind::EnumType) {
     const auto& enumType = type.as<EnumTypeSyntax>();
-    if (!enumType.dimensions.empty()) {
-      addM2(diagnostics, type, "multi-dimensional enum type");
-      return WidthExpr::unknown();
-    }
-    // An enum without an explicit base type is a 32-bit int.
     if (!enumType.baseType)
       return WidthExpr::constant(32);
-    return typeWidth(*enumType.baseType, scope, diagnostics);
+    return typeWidth(*enumType.baseType, context.scope, context.diagnostics);
+  }
+  return WidthExpr::unknown();
+}
+
+/// Multiplies @a base by every packed dimension width in source order.
+/// Unsupported dimension forms stay unresolved instead of being guessed.
+WidthExpr withPackedDimensions(WidthExpr base,
+                               const SyntaxList<VariableDimensionSyntax>& dimensions,
+                               EvalContext& context) {
+  if (base.isUnknown())
+    return WidthExpr::unknown();
+  for (const VariableDimensionSyntax* dimension : dimensions) {
+    if (!dimension)
+      return WidthExpr::unknown();
+    const WidthExpr width =
+        dimensionWidth(*dimension, context.scope, context.diagnostics);
+    if (width.isUnknown())
+      return WidthExpr::unknown();
+    base = WidthExpr::mul(std::move(base), width);
+  }
+  return base;
+}
+
+} // namespace
+
+std::optional<std::vector<WidthExpr>> packedTypeShape(
+    const DataTypeSyntax& type, const Scope& scope,
+    std::vector<Diagnostic>* diagnostics) {
+  if (type.kind == SyntaxKind::NamedType) {
+    // A named type with packed selectors is a packed array of the typedef:
+    // every selector is a dimension and the innermost element is the typedef
+    // width. A bare named type keeps its legacy unresolved shape (the
+    // declaration IR owns the definition lookup).
+    const std::optional<NamedTypeRef> ref = namedTypeRefOf(type);
+    if (!ref || ref->selectorCount == 0)
+      return std::nullopt;
+    EvalContext context{scope, nullptr};
+    const IbTypeInfo* info = lookupTypeInfo(ref->name, ref->package, context);
+    if (!info || info->widthUnknown || info->width <= 0)
+      return std::nullopt;
+    const SyntaxList<ElementSelectSyntax>* selectors =
+        namedTypeSelectors(*type.as<NamedTypeSyntax>().name);
+    if (!selectors || !hasSupportedNamedSelectors(*selectors))
+      return std::nullopt;
+    std::vector<WidthExpr> shape;
+    shape.reserve(selectors->size() + 1);
+    for (const ElementSelectSyntax* select : *selectors) {
+      WidthExpr width = declaredSelectorWidth(*select->selector, context,
+                                              /* warnOrientation */ false);
+      if (width.isUnknown())
+        return std::nullopt;
+      shape.push_back(std::move(width));
+    }
+    shape.push_back(WidthExpr::constant(info->width));
+    return shape;
+  }
+
+  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
+  if (!dimensions || !hasSupportedPackedDimensions(*dimensions))
+    return std::nullopt;
+
+  std::vector<WidthExpr> shape;
+  shape.reserve(dimensions->size() + 1);
+  for (const VariableDimensionSyntax* dimension : *dimensions)
+    shape.push_back(dimensionWidth(*dimension, scope, diagnostics));
+  if (IntegerTypeSyntax::isKind(type.kind)) {
+    shape.push_back(WidthExpr::constant(integerBaseWidth(type.as<IntegerTypeSyntax>())));
+  }
+  else if (type.kind == SyntaxKind::StructType || type.kind == SyntaxKind::UnionType ||
+           type.kind == SyntaxKind::EnumType) {
+    // An inline struct/union/enum element is as wide as its packed layout, not
+    // one bit: a select of a packed array of structs must yield the layout
+    // width. Diagnostics stay with typeWidth, which owns them.
+    EvalContext context{scope, nullptr};
+    shape.push_back(inlineTypeBaseWidth(type, context));
+  }
+  else {
+    shape.push_back(WidthExpr::constant(1));
+  }
+  return shape;
+}
+
+size_t namedTypeSelectorCount(const DataTypeSyntax& type) {
+  if (type.kind != SyntaxKind::NamedType)
+    return 0;
+  const SyntaxList<ElementSelectSyntax>* selectors =
+      namedTypeSelectors(*type.as<NamedTypeSyntax>().name);
+  return selectors ? selectors->size() : 0;
+}
+
+WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
+                    std::vector<Diagnostic>* diagnostics) {
+  if (IntegerTypeSyntax::isKind(type.kind) ||
+      type.kind == SyntaxKind::ImplicitType) {
+    // Every packed dimension contributes its width; the keyword's element
+    // width stays as the innermost shape entry. Unsupported dimension forms
+    // (an unsized `[]`, a non-range specifier) stay unresolved.
+    const std::optional<std::vector<WidthExpr>> shape =
+        packedTypeShape(type, scope, diagnostics);
+    if (!shape)
+      return WidthExpr::unknown();
+    return productOfDimensions(*shape, 0);
+  }
+  if (type.kind == SyntaxKind::NamedType) {
+    // A bare typedef is resolved from its declaration IR metadata, which knows
+    // the definition. Only the packed selectors written here can be sized from
+    // syntax: they turn the declaration into a packed array of the typedef.
+    if (namedTypeSelectorCount(type) == 0)
+      return WidthExpr::unknown();
+    const std::optional<NamedTypeRef> ref = namedTypeRefOf(type);
+    if (!ref || !ref->valid)
+      return WidthExpr::unknown();
+    EvalContext context{scope, diagnostics};
+    const IbTypeInfo* info = lookupTypeInfo(ref->name, ref->package, context);
+    if (!info || info->widthUnknown || info->width <= 0)
+      return WidthExpr::unknown();
+    const WidthExpr selectors =
+        namedSelectorWidth(*type.as<NamedTypeSyntax>().name, context);
+    if (selectors.isUnknown())
+      return WidthExpr::unknown();
+    return WidthExpr::mul(WidthExpr::constant(info->width), selectors);
+  }
+  if (type.kind == SyntaxKind::StructType || type.kind == SyntaxKind::UnionType) {
+    // The inline layout width times every packed dimension of the type itself
+    // (`struct packed { ... } [1:0]` is two copies of the layout).
+    EvalContext context{scope, diagnostics};
+    return withPackedDimensions(inlineTypeBaseWidth(type, context),
+                                type.as<StructUnionTypeSyntax>().dimensions, context);
+  }
+  if (type.kind == SyntaxKind::EnumType) {
+    EvalContext context{scope, diagnostics};
+    return withPackedDimensions(inlineTypeBaseWidth(type, context),
+                                type.as<EnumTypeSyntax>().dimensions, context);
   }
   if (KeywordTypeSyntax::isKind(type.kind)) {
     addM2(diagnostics, type, "non-integer keyword type");
@@ -1819,18 +1953,22 @@ bool isUnsupportedDeclType(const DataTypeSyntax& type) {
   switch (type.kind) {
     case SyntaxKind::ImplicitType:
       return !hasSupportedPackedDimensions(type.as<ImplicitTypeSyntax>().dimensions);
-    case SyntaxKind::NamedType:
-      // Named types are resolved through ModuleDB (or reported as unknown);
-      // only a packed selector on the type name stays out of M2 scope.
-      return namedSelectorCount(*type.as<NamedTypeSyntax>().name) > 0;
-    case SyntaxKind::StructType:
-    case SyntaxKind::UnionType: {
-      const auto& record = type.as<StructUnionTypeSyntax>();
-      return !record.dimensions.empty() ||
-             record.packed.kind == parsing::TokenKind::Unknown;
+    case SyntaxKind::NamedType: {
+      // Named types are resolved through ModuleDB (or reported as unknown); a
+      // packed selector multiplies the typedef width, so only a selector form
+      // the width engine cannot reduce stays unsupported.
+      const SyntaxList<ElementSelectSyntax>* selectors =
+          namedTypeSelectors(*type.as<NamedTypeSyntax>().name);
+      return selectors && !hasSupportedNamedSelectors(*selectors);
     }
+    case SyntaxKind::StructType:
+    case SyntaxKind::UnionType:
+      return !hasSupportedPackedDimensions(
+                 type.as<StructUnionTypeSyntax>().dimensions) ||
+             type.as<StructUnionTypeSyntax>().packed.kind ==
+                 parsing::TokenKind::Unknown;
     case SyntaxKind::EnumType:
-      return !type.as<EnumTypeSyntax>().dimensions.empty();
+      return !hasSupportedPackedDimensions(type.as<EnumTypeSyntax>().dimensions);
     default:
       break;
   }

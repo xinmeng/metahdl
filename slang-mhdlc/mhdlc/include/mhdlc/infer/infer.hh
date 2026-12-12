@@ -136,8 +136,11 @@ struct InferredInterfaceInstance {
   std::string instanceName;
   /// Array range inner text derived from the module interface port that
   /// connects to this instance, after substituting the module instance's
-  /// parameters (`7:0`). Empty for a scalar interface instance, including one
-  /// no port uses.
+  /// parameters. A multi-dimensional port keeps every folded dimension in
+  /// source order joined by `][` (`0:0][3:0`), matching the
+  /// PortInfo.arrayDimExpr convention; lowering wraps the run in one bracket
+  /// pair (`bus_if bus[0:0][3:0]();`). Empty for a scalar interface instance,
+  /// including one no port uses.
   std::string arrayRange;
   const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
   slang::SourceLocation location;

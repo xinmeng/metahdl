@@ -172,7 +172,9 @@ void appendInterfaceInstance(std::string& out,
   text += ' ';
   text += instance.instanceName;
   if (!instance.arrayRange.empty()) {
-    // Derived from the module interface port during inference (Task 5).
+    // Derived from the module interface port during inference (Task 5, R4b).
+    // The run holds every folded dimension joined by `][`, so one bracket pair
+    // wraps it into the real SystemVerilog shape (`bus[0:0][3:0]()`).
     text += '[';
     text += instance.arrayRange;
     text += ']';
