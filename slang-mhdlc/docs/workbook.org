@@ -606,6 +606,30 @@ AnnotateMacros = 1 << 5
   测试编译性能，统计规则数/连接数、wall time 与峰值内存，确认没有
   “规则数 × 连接数”异常退化，并补充可重复的基准或阈值检查。
 
+** 测试目录重组（M2 开发任务完成后执行）
+把 `tests/slang-mhdlc` 按编译器功能领域重组成子目录，保留现有 runner：
+`preprocessor/`、`syntax/`、`parameter/`、`infer/`、`control/`、`realproj/`。
+迁移时保持 mhdl → SV 生成用例、`-CL` 基准与 runner 的 `--build` 约定；
+新增用例优先无产品代码改动，只暴露缺口并记录预期失败。
+
+- [ ] `preprocessor`：覆盖 SV IEEE 标准宏语法与 mhdl 扩展宏语法；学习并
+  测试 metahdl vpp 额外识别的 `` ` `` 开头 directive（如 `` `timescale ``、
+  `` `protect ``、`` `endprotect `` 等）的用法。先只建测试，不新增支持。
+- [ ] `syntax`：覆盖 slang 支持的语法与 MetaHDL 扩展语法，重点检查
+  mhdl → SV 的 CST 保真输出。
+- [ ] `parameter`：参数化与参数追踪；覆盖 interface、function、struct、
+  常数参数、array 类型常数等位置的 parameter。只开发测试，不改代码。
+- [ ] `infer`：模块例化、端口连接规则，以及 interface/struct 等类型在这些
+  场景下的推断与 propagation。用
+  `/Users/zh0019/works/h/naqu/src/naqu/design/top/mhdl/95P` 的文件作为输入；
+  去掉在 `/Users/zh0019/works/h/naqu/src/naqu/design/` 下找不到定义的模块
+  例化。
+- [ ] `control`：MetaHDL 指令控制，例如 `metahdl filename`（含 MVAR/EVAR
+  语义、位置与覆盖规则）。
+- [ ] `realproj`：真实设计回归，至少覆盖
+  `/Users/zh0019/works/h/naqu/src/naqu/design/pcie/mhdl`、
+  `.../security/design/mhdl`、`.../smmu/mhdl`。
+
 ** pyslang / netlist
 - [ ] 为 pyslang_netlist 增加 NetlistSerializer 绑定（save/load）。
 - [ ] 增加 NetlistDiagnostics、DOT、寄存器/报表格式化绑定，或继续调用 CLI。
