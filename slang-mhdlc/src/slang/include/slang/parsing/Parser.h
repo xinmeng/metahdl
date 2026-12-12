@@ -278,6 +278,10 @@ private:
     syntax::MetaHDLForcePortDeclarationSyntax& parseMetaHDLForcePortDeclaration(AttrList attributes);
     syntax::MetaHDLInstanceSyntax& parseMetaHDLInstance(AttrList attributes);
     syntax::MetaHDLInstanceItemSyntax& parseMetaHDLInstanceItem();
+    syntax::SyntaxList<syntax::MemberSyntax> expandMetaHDLParseStatements(
+        const syntax::SyntaxList<syntax::MemberSyntax>& members);
+    bool parseMetaHDLParseText(const syntax::MetaHDLParseStatementSyntax& statement,
+                               SmallVectorBase<syntax::MemberSyntax*>& members);
     syntax::MemberSyntax& parseModportSubroutinePortList(AttrList attributes);
     syntax::MemberSyntax& parseModportPort();
     syntax::ModportItemSyntax& parseModportItem();
@@ -534,6 +538,16 @@ private:
 
     // Nesting depth of MetaHDL fsm bodies; `goto` is only legal while nonzero.
     uint32_t metaHDLFSMDepth = 0;
+
+    // Nesting depth of `metahdl parse "..."` injections. The parser expands the
+    // string contents with a nested preprocessor / parser, so bound the chain
+    // instead of trusting the input to be finite.
+    uint32_t metaHDLParseDepth = 0;
+
+    // Macros defined by already-expanded `metahdl parse` text. When non-empty
+    // this full snapshot replaces the containing preprocessor's macro table for
+    // subsequent injections, so a later `metahdl parse` sees earlier ones.
+    SmallVector<const syntax::DefineDirectiveSyntax*, 8> metaHDLInjectedMacros;
 };
 
 template<bool (*IsEnd)(TokenKind)>

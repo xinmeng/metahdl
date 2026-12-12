@@ -2197,3 +2197,83 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
     `perseus1_ptwrp_stub` 无 `dft_dummy_in`；`::::` 行 2971+ 已通过）。
   - `top_misc_north.mhdl` / `top_misc_south.mhdl`：`ExpectedIdentifier` →
     `mhdl::driver.missing-module`（38:1 / 39:3 缺模块）。
+
+* slang-mhdlc 编译器重写（M2）：R5-parse `metahdl parse` 文本注入
+
+按 `docs/plans/2026-12-12-slang-mhdlc-m2-remaining.md` R5 的
+`metahdl parse` 半部分实现；R5-dialect（`::`/bare connection）见上一节。
+`metahdl parse "<text>";` 的字符串内容是当前模块的普通 MetaHDL 模块体
+源码，注入后参与既有推断/降低；不执行任何命令或 shell。
+
+** 实现选择
+
+- `Parser::parseMetaHDLCompilationUnit()`（`Parser_members.cpp`）在隐式
+  模块的成员列表解析完成后调用 `expandMetaHDLParseStatements()`：逐项
+  替换 `MetaHDLParseStatement`，把解码文本解析出的成员原位 splice 进
+  列表，再用 `factory.metaHDLModule()` 重建模块节点。所有 CST 节点都在
+  `ParsedMetaHDLFile`/Parser 所用的同一个 `BumpAllocator` 中，生命周期
+  与源文件解析结果一致。
+- `Parser_metahdl.cpp` 的 `parseMetaHDLControlStatement()` 不再报
+  `MetaHDLParseNotSupported`，只记录 statement。新增
+  `parseMetaHDLParseText()`：用 `Token::valueText()`（与 lexer 相同的
+  转义解码规则，支持 `\n`、`\"` 等）取文本；在同 `SourceManager` /
+  allocator / diagnostics 上新建 `Preprocessor` + `Parser`，沿用同一
+  `ParserOptions`、`PreprocessorOptions`、`LexerOptions`，递归调用
+  `parseMetaHDLCompilationUnit()` 展开嵌套语句。
+- 位置映射：注入缓冲区第 1 行留给 `pushSource(text, name)` 的方言选择
+  指令，第 2 行为
+  `` `line <statement line> "<source file>" 0``，正文从第 3 行开始。
+  诊断与 `-CL` 输出因此指回语句所在的真实文件/行，不出现
+  `<unnamed_bufferN>`、`<metahdl-parse>` 或 scratch 路径（文件名中的
+  `\`/`"` 会转义）。宏展开位置的语句按 `getFileName/getLineNumber`
+  解析到宏定义处。
+- 宏/指令：子 preprocessor 继承 `-D`、include 搜索路径、language
+  version、keyword mapping，以及主文件与已展开注入文本的宏快照；注入
+  文本中的 `` `define ``、`` `let ``、`` `ifdef `` 等按 MetaHDL 规则
+  工作，后一个 `metahdl parse` 能看到前一个定义的宏。
+- 嵌套上限 `MaxMetaHDLParseDepth = 8`：超过时报 `MetaHDLParseTooDeep`
+  并保留语句（fail-closed）。因成员列表已消费 EOF，深度诊断直接走
+  `getDiagnostics().add()`；`addDiag()` 的 EOF lookahead 会访问已耗尽
+  的 preprocessor（实测会在 `Trivia` 清理处崩溃）。
+- 失败注入（子解析产生任何 error）不 splice，保留原
+  `MetaHDLParseStatement` 节点；infer/lower 的既有 `metahdl parse`
+  gap/unsupported 分支继续 fail-closed。错误本身由子 parser 报告，不再
+  伪装成“not supported”。
+
+** 诊断与边界
+
+- 删除 `MetaHDLParseNotSupported`（`diagnostics.txt`），新增
+  `MetaHDLParseTooDeep`。`metahdl parse "mkhdl -o out";` 现在报真实的
+  `ExpectedDeclarator`/`ExpectedToken`，位置为
+  `parse_bad.mhdl:1:<注入文本列>`。
+- 注入文本不是命令：`"touch <path>"` 只是非法 MHDL，编译失败且不创建
+  文件。
+- 只在隐式模块顶层展开；generate/其他 member list 内的
+  `metahdl parse` 仍按原 gap 处理（未实现的嵌套位置）。
+- 宏快照在整文件解析完成后取得：语句之后才 `undef` 的宏在注入文本中
+  不可见；注入文本中的 `` `undef `` 只影响后续注入文本，不回写主文件。
+- MetaHDL 关键字只在 `.mhdl` 缓冲区词法化（既有 lexer 规则）；由
+  `.sv`/`.vh` 的宏定义 replay 出来的 `metahdl parse` 仍是普通标识符
+  序列，不会被识别为解析语句。注入文本自身始终按 MetaHDL 词法处理
+  （合成缓冲区名强制 `.mhdl`）。
+- `--preserve-postpp-file` 保留源文件中的 `metahdl parse` 语句（与
+  `metahdl message`/`exit` 一致）；生成 SV 的 `-CL` 锚点按上述映射指
+  回语句。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：通过，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过。
+- 单元：470 test cases / 4312 assertions 全绿；targeted
+  `[mhdl-parser]` 35 例/475 断言、`[lower][skeleton]` 34 例/274 断言、
+  `[metahdl-vars]` 14 例/64 断言。
+- e2e-basic：通过（`--build`）。新增正例 `parse_ok`（端口/赋值）与
+  `parse_inst`（子模块 instance），负例 `parse_bad` 断言
+  `parse_bad.mhdl:1:` 且不含 `not supported`/合成缓冲区名，
+  `parse_exec` 断言 `touch` 路径未被创建。
+- 单元新增：解析器级正例（`\n` 解码、`\"` 解码 + instance）、畸形
+  文本位置映射、嵌套深度上限；lower 级正例对生成 SV 做 inline 等价
+  比较并 `elaborationError`；driver 级正例/负例/不执行。
+- golden：27/27 通过。
+- real-mhdl：37 ok / 38 error（不变），manifest 校验通过。
+- top-integration 95P：28 ok / 22 error（不变），无 ok 回退。

@@ -172,6 +172,14 @@ public:
     /// Gets the allocator used by the preprocessor.
     BumpAllocator& getAllocator() const { return alloc; }
 
+    /// Gets the options used to construct this preprocessor. Used by the
+    /// MetaHDL parser to parse injected `metahdl parse` text with the same
+    /// include paths / language version as the containing source.
+    const PreprocessorOptions& getOptions() const { return options; }
+
+    /// Gets the lexer options used to construct this preprocessor.
+    const LexerOptions& getLexerOptions() const { return lexerOptions; }
+
     /// Enables or disables file path mode on the current lexer. When enabled,
     /// '/' is not treated as a comment start, allowing file paths with glob
     /// wildcards like $ROOT/*/subdir/*.v to be parsed correctly.

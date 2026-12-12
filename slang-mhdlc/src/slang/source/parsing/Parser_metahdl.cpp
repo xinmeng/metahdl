@@ -5,6 +5,9 @@
 // SPDX-FileCopyrightText: Michael Popoloski
 // SPDX-License-Identifier: MIT
 //------------------------------------------------------------------------------
+#include <string>
+#include <vector>
+
 #include "slang/diagnostics/ParserDiags.h"
 #include "slang/parsing/LexerFacts.h"
 #include "slang/parsing/Parser.h"
@@ -242,10 +245,12 @@ MemberSyntax& Parser::parseMetaHDLControlStatement(AttrList attributes) {
         }
 
         if (text == "parse"sv && peek(1).kind == TokenKind::StringLiteral) {
+            // The string literal is MetaHDL source that is parsed and spliced
+            // into the module body by parseMetaHDLCompilationUnit(). Nothing is
+            // executed here; malformed text is diagnosed by the nested parse.
             auto parseKeyword = consume();
             auto command = consume();
             auto semi = expect(TokenKind::Semicolon);
-            addDiag(diag::MetaHDLParseNotSupported, command.range());
             return factory.metaHDLParseStatement(attributes, keyword, parseKeyword, command, semi);
         }
 
@@ -496,6 +501,160 @@ MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
     auto semi = expect(TokenKind::Semicolon);
     return factory.metaHDLInstance(attributes, moduleName, parameters, instanceName, openParen,
                                    items, closeParen, semi);
+}
+
+namespace {
+
+/// Hard limit on nested `metahdl parse` expansions. Every level has to be
+/// spelled out in the previous string literal, so real sources stay far below
+/// this; the bound exists so a malformed or hostile file cannot recurse until
+/// the stack is exhausted.
+constexpr uint32_t MaxMetaHDLParseDepth = 8;
+
+/// Appends @a name escaped for use inside a `line directive string literal.
+void appendLineFileName(std::string& out, std::string_view name) {
+    for (char c : name) {
+        if (c == '\\' || c == '"')
+            out += '\\';
+        out += c;
+    }
+}
+
+/// Returns true if @a diagnostics contains an error added after @a previousSize.
+bool hasNewError(const Diagnostics& diagnostics, size_t previousSize) {
+    for (size_t i = previousSize; i < diagnostics.size(); i++) {
+        if (diagnostics[i].isError())
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+SyntaxList<MemberSyntax> Parser::expandMetaHDLParseStatements(
+    const SyntaxList<MemberSyntax>& members) {
+    SmallVector<MemberSyntax*, 16> expanded;
+    expanded.reserve(members.size());
+
+    for (auto* member : members) {
+        if (!member || member->kind != SyntaxKind::MetaHDLParseStatement) {
+            expanded.push_back(member);
+            continue;
+        }
+
+        auto& statement = member->as<MetaHDLParseStatementSyntax>();
+        if (metaHDLParseDepth >= MaxMetaHDLParseDepth) {
+            // The member list has already consumed EndOfFile; add the diagnostic
+            // directly instead of via addDiag(), whose EndOfFile lookahead would
+            // query the exhausted preprocessor.
+            getDiagnostics().add(diag::MetaHDLParseTooDeep, statement.keyword.location());
+            expanded.push_back(member);
+            continue;
+        }
+
+        SmallVector<MemberSyntax*, 8> injected;
+        if (parseMetaHDLParseText(statement, injected)) {
+            for (auto* injectedMember : injected)
+                expanded.push_back(injectedMember);
+        }
+        else {
+            // Fail closed: keep the statement so inference / lowering still see
+            // that it could not be represented. The nested parse already added
+            // the real diagnostic at the mapped source location.
+            expanded.push_back(member);
+        }
+    }
+
+    return SyntaxList<MemberSyntax>(alloc, expanded);
+}
+
+bool Parser::parseMetaHDLParseText(const MetaHDLParseStatementSyntax& statement,
+                                   SmallVectorBase<MemberSyntax*>& members) {
+    SourceManager& sourceManager = getPP().getSourceManager();
+    const SourceLocation location = statement.keyword.location();
+    // getFileName / getLineNumber resolve macro expansion locations, so a
+    // statement that came from a macro maps back to the macro definition.
+    std::string fileName(sourceManager.getFileName(location));
+    size_t line = sourceManager.getLineNumber(location);
+    if (fileName.empty() || line == 0) {
+        fileName = "<metahdl-parse>.mhdl";
+        line = 1;
+    }
+
+    // A `line directive maps every injected token back to the parse statement.
+    // The first physical line is left empty for pushSource()'s own directive,
+    // which makes the preprocessor treat this buffer as MetaHDL source; our
+    // directive is on line 2 and the injected text starts on line 3.
+    const std::string_view text = statement.command.valueText();
+    std::string source;
+    source.reserve(text.size() + fileName.size() + 48);
+    source += '\n';
+    source += "`line ";
+    source += std::to_string(line);
+    source += " \"";
+    appendLineFileName(source, fileName);
+    source += "\" 0\n";
+    source.append(text);
+    if (source.back() != '\n')
+        source += '\n';
+
+    Diagnostics& diagnostics = getDiagnostics();
+    const size_t previousDiagnosticCount = diagnostics.size();
+
+    // Parse with the containing file's preprocessor options so include search
+    // paths, language version and keyword mappings behave identically. Macros
+    // are inherited from the containing file and from previously expanded
+    // `metahdl parse` text, so directives and macros work inside the injection.
+    std::vector<const DefineDirectiveSyntax*> inheritedMacros;
+    if (metaHDLInjectedMacros.empty()) {
+        inheritedMacros = getPP().getDefinedMacros();
+    }
+    else {
+        inheritedMacros.assign(metaHDLInjectedMacros.begin(), metaHDLInjectedMacros.end());
+    }
+
+    Bag ppOptions;
+    ppOptions.set(getPP().getOptions());
+    ppOptions.set(getPP().getLexerOptions());
+    Preprocessor subPreprocessor(sourceManager, alloc, diagnostics, ppOptions, inheritedMacros);
+
+    // pushSource(source, name) registers the dialect-selecting line directive
+    // before the buffer is lexed; the explicit `line above then takes over for
+    // the injected tokens. A display name that does not end in .mhdl (for
+    // example a source renamed by `line) still injects MetaHDL source, so force
+    // a dialect-selecting name; diagnostics keep the real file name from the
+    // `line directive.
+    std::string dialectName = fileName;
+    if (!dialectName.ends_with(".mhdl"))
+        dialectName = "<metahdl-parse>.mhdl";
+    subPreprocessor.pushSource(source, dialectName);
+
+    Bag parserOptions;
+    parserOptions.set(parseOptions);
+    Parser subParser(subPreprocessor, parserOptions);
+    subParser.metaHDLParseDepth = metaHDLParseDepth + 1;
+    auto& unit = subParser.parseMetaHDLCompilationUnit();
+
+    if (hasNewError(diagnostics, previousDiagnosticCount))
+        return false;
+
+    if (unit.members.size() != 1 || unit.members[0]->kind != SyntaxKind::MetaHDLModule) {
+        // Defensive: no module means the nested parse was aborted internally.
+        // Report at the statement so the text is never silently skipped.
+        getDiagnostics().add(diag::ExpectedMember, statement.command.location());
+        return false;
+    }
+
+    auto& module = unit.members[0]->as<MetaHDLModuleSyntax>();
+    for (auto* member : module.members)
+        members.push_back(member);
+
+    // Remember the complete macro table (inherited plus newly defined) so a
+    // later `metahdl parse` text sees macros defined by this one.
+    metaHDLInjectedMacros.clear();
+    for (auto* macro : subPreprocessor.getDefinedMacros())
+        metaHDLInjectedMacros.push_back(macro);
+    return true;
 }
 
 } // namespace slang::parsing

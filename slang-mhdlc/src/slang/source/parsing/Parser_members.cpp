@@ -41,6 +41,13 @@ CompilationUnitSyntax& Parser::parseMetaHDLCompilationUnit() {
                 return parseMember(parentKind, anyLocalModules);
             });
 
+        // `metahdl parse "text";` members are replaced, in place, by the members
+        // parsed from the decoded string literal. The nested parse shares this
+        // parser's allocator and source manager, so the injected CST nodes live
+        // as long as the containing file and their locations map back to the
+        // statement via a `line directive.
+        members = expandMetaHDLParseStatements(members);
+
         auto& module = factory.metaHDLModule(SyntaxList<AttributeInstanceSyntax>(), members);
         SmallVector<MemberSyntax*, 2> unitMembers;
         unitMembers.push_back(&module);
