@@ -36,23 +36,21 @@ using namespace slang::syntax;
 std::string describe(const SyntaxNode& node) { return infer::printCompact(node); }
 
 /// True when @a type is a packed vector declaration that Verilog-2001 can spell
-/// with `wire`/`reg` plus the width already carried by width inference.
+/// with `wire`/`reg` plus the dimensions width inference carries.
 ///
-/// Accepted: implicit types and `logic`/`reg` (with at most one packed
-/// dimension, the range that the emitter prints). Everything else - `bit`,
-/// `int`, `integer`, named/struct/enum/union types and multi-dimensional packed
-/// arrays - either has no exact Verilog-2001 equivalent or would be silently
-/// truncated, so it is rejected instead.
+/// Accepted: implicit types and `logic`/`reg` with any number of packed
+/// dimensions; the emitter prints every dimension. Everything else - `bit`,
+/// `int`, `integer`, named/struct/enum/union types - either has no exact
+/// Verilog-2001 equivalent or would be silently truncated, so it is rejected
+/// instead.
 bool isVerilogVectorType(const DataTypeSyntax& type) {
   if (type.kind == SyntaxKind::ImplicitType)
-    return type.as<ImplicitTypeSyntax>().dimensions.size() <= 1;
+    return true;
   if (!IntegerTypeSyntax::isKind(type.kind))
     return false;
   const auto& integer = type.as<IntegerTypeSyntax>();
   const std::string_view keyword = integer.keyword.valueText();
-  if (keyword != "logic" && keyword != "reg")
-    return false;
-  return integer.dimensions.size() <= 1;
+  return keyword == "logic" || keyword == "reg";
 }
 
 /// Types that can stay verbatim inside an unmodified member. Verilog-2001 has
@@ -60,14 +58,14 @@ bool isVerilogVectorType(const DataTypeSyntax& type) {
 /// (`bit`, `byte`, `int`, `string`, ...) are rejected.
 bool isVerilogNativeType(const DataTypeSyntax& type) {
   if (type.kind == SyntaxKind::ImplicitType)
-    return type.as<ImplicitTypeSyntax>().dimensions.size() <= 1;
+    return true;
   if (IntegerTypeSyntax::isKind(type.kind)) {
     const auto& integer = type.as<IntegerTypeSyntax>();
     const std::string_view keyword = integer.keyword.valueText();
     if (keyword != "logic" && keyword != "reg" && keyword != "integer" &&
         keyword != "time")
       return false;
-    return integer.dimensions.size() <= 1;
+    return true;
   }
   if (KeywordTypeSyntax::isKind(type.kind)) {
     const std::string_view keyword = type.as<KeywordTypeSyntax>().keyword.valueText();
@@ -172,13 +170,10 @@ void scanVerilogSyntax(const SyntaxNode& node) {
       unsupported("'" + std::string(node.getFirstToken().valueText()) +
                       "' cannot be represented in Verilog-2001",
                   node.getFirstToken().location());
-    case SyntaxKind::ImplicitType: {
-      if (!isVerilogNativeType(node.as<DataTypeSyntax>()))
-        unsupported("multi-dimensional packed array '" + describe(node) +
-                        "' cannot be represented in Verilog-2001",
-                    node.getFirstToken().location());
+    case SyntaxKind::ImplicitType:
+      // Implicit `logic` vectors are Verilog-native, including every packed
+      // dimension: the declaration emitter prints all of them.
       break;
-    }
     case SyntaxKind::CastExpression:
     case SyntaxKind::SignedCastExpression:
       unsupported("a type cast has no Verilog-2001 spelling", node.getFirstToken().location());

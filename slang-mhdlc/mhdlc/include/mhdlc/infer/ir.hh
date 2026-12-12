@@ -123,6 +123,12 @@ struct Scope::WidthLookup {
   virtual const WidthExpr* findSignalWidth(std::string_view name) const = 0;
   /// Symbolic value of parameter @a name, or nullptr when not bound.
   virtual const WidthExpr* findParamValue(std::string_view name) const = 0;
+  /// Packed dimension widths (outermost first) of an implicit net whose MDA
+  /// shape was inferred from its select chains, or nullptr when no shape was
+  /// inferred. Declared signals carry their shape in their type instead.
+  virtual const std::vector<WidthExpr>* findSignalShape(std::string_view name) const {
+    return nullptr;
+  }
 };
 
 /// A module-level signal declaration.

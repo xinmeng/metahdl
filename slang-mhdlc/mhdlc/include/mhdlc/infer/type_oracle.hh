@@ -18,6 +18,10 @@ struct TentativeDecl {
   /// Width in bits. Unknown is declared as a scalar (the legacy 1-bit default
   /// for undeclared nets); it is widened by elaborated expression evidence.
   WidthExpr width;
+  /// Bracket-inclusive packed dimensions for an inferred MDA select base,
+  /// e.g. "[2:0][4:0]". When set it replaces the flat width range so the
+  /// oracle can elaborate chained selects on the base.
+  std::string packedDimsText;
 };
 
 /// Result of one slang elaboration.

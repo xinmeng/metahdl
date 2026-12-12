@@ -42,7 +42,9 @@ struct PortInfo {
   std::string name;
   PortDir dir = PortDir::Input;
   std::string typeText;  // 类型原文；空表示逻辑网
-  std::string widthExpr; // 原文宽度表达式，不含 []；空表示 1bit
+  /// 原文宽度表达式，不含最外层 []；空表示 1bit。多维 packed 端口把各维
+  /// 用 `][` 连接（如 `3:0][7:0`），发射时外层再补一对 []。
+  std::string widthExpr;
   /// True when the declared type is named/struct/union/enum/keyword, or when
   /// its packed dimensions cannot all be reduced to simple ranges. M1 cannot
   /// determine such a port's width, so instance connections must not constrain

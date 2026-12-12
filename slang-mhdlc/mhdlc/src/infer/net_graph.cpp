@@ -496,8 +496,10 @@ namespace {
 /// lexical scopes; only module signals (declared or implicit) become nodes.
 class Walker {
 public:
-  Walker(const ModuleIR& ir, NetGraph& graph, const AssignmentCallback* onAssignment) :
-      ir_(ir), graph_(graph), onAssignment_(onAssignment) {}
+  Walker(const ModuleIR& ir, NetGraph& graph, const AssignmentCallback* onAssignment,
+         const SelectChainCallback* onSelectChain) :
+      ir_(ir), graph_(graph), onAssignment_(onAssignment),
+      onSelectChain_(onSelectChain) {}
 
   void run() {
     for (const auto& block : ir_.blocks)
@@ -886,6 +888,8 @@ private:
       }
       case SyntaxKind::IdentifierSelectName: {
         auto& name = expr.as<IdentifierSelectNameSyntax>();
+        if (onSelectChain_)
+          (*onSelectChain_)(expr, scope);
         const std::string text(name.identifier.valueText());
         const NameClass kind = scope.resolve(text);
         if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
@@ -904,6 +908,8 @@ private:
       }
       case SyntaxKind::ElementSelectExpression: {
         auto& select = expr.as<ElementSelectExpressionSyntax>();
+        if (onSelectChain_)
+          (*onSelectChain_)(expr, scope);
         writeTarget(*select.left, scope, site);
         if (select.select->selector) {
           if (select.select->selector->kind == SyntaxKind::BitSelect) {
@@ -954,6 +960,8 @@ private:
       }
       case SyntaxKind::IdentifierSelectName: {
         auto& name = expr.as<IdentifierSelectNameSyntax>();
+        if (onSelectChain_)
+          (*onSelectChain_)(expr, scope);
         const std::string text(name.identifier.valueText());
         const NameClass kind = scope.resolve(text);
         if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
@@ -976,6 +984,8 @@ private:
         return;
       case SyntaxKind::ElementSelectExpression: {
         auto& select = expr.as<ElementSelectExpressionSyntax>();
+        if (onSelectChain_)
+          (*onSelectChain_)(expr, scope);
         readExpression(*select.left, scope);
         if (select.select->selector) {
           if (select.select->selector->kind == SyntaxKind::BitSelect) {
@@ -1144,14 +1154,16 @@ private:
   const ModuleIR& ir_;
   NetGraph& graph_;
   const AssignmentCallback* onAssignment_ = nullptr;
+  const SelectChainCallback* onSelectChain_ = nullptr;
   const std::vector<ResolvedInstance>* instances_ = nullptr;
 };
 
 } // namespace
 
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
-                     NetGraph& graph, const AssignmentCallback* onAssignment) {
-  Walker walker(ir, graph, onAssignment);
+                     NetGraph& graph, const AssignmentCallback* onAssignment,
+                     const SelectChainCallback* onSelectChain) {
+  Walker walker(ir, graph, onAssignment, onSelectChain);
   walker.setInstances(&instances);
   walker.run();
 }

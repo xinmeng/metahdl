@@ -126,8 +126,6 @@ void addM2(std::vector<Diagnostic>* diagnostics, const SyntaxNode& node,
       node.getFirstToken().location()));
 }
 
-std::string_view tokenKindText(const parsing::Token& token) { return token.valueText(); }
-
 std::optional<int64_t> parseDigits(std::string_view text, int base) {
   std::string digits;
   for (char c : text) {
@@ -313,6 +311,168 @@ WidthExpr selectorWidth(const ElementSelectSyntax& select, EvalContext& context)
     default:
       return WidthExpr::unknown();
   }
+}
+
+/// Width of a range selector for a *declaration* dimension or an MDA select.
+/// Unlike selectorWidth's old expression rule this handles ascending constant
+/// ranges (`[0:7]` is eight bits) and warns when a symbolic range is not
+/// provably descending.
+WidthExpr declaredSelectorWidth(const SelectorSyntax& selector, EvalContext& context,
+                                bool warnOrientation) {
+  switch (selector.kind) {
+    case SyntaxKind::SimpleRangeSelect: {
+      auto& range = selector.as<RangeSelectSyntax>();
+      WidthExpr left = evalImpl(*range.left, context);
+      WidthExpr right = evalImpl(*range.right, context);
+      if (left.isUnknown() || right.isUnknown())
+        return WidthExpr::unknown();
+      if (left.isConstant() && right.isConstant()) {
+        const int64_t lhs = left.value;
+        const int64_t rhs = right.value;
+        return WidthExpr::constant(lhs >= rhs ? lhs - rhs + 1 : rhs - lhs + 1);
+      }
+      if (warnOrientation && !(right.isConstant() && right.value == 0) &&
+          context.diagnostics) {
+        context.diagnostics->push_back(Diagnostic::warning(
+            "mhdl::infer.range-orientation",
+            "symbolic packed range is not provably descending; M1 assumes "
+            "descending symbolic bounds",
+            range.getFirstToken().location()));
+      }
+      return WidthExpr::add(WidthExpr::sub(std::move(left), std::move(right)),
+                            WidthExpr::constant(1));
+    }
+    case SyntaxKind::AscendingRangeSelect:
+    case SyntaxKind::DescendingRangeSelect:
+      return evalImpl(*selector.as<RangeSelectSyntax>().right, context);
+    default:
+      return WidthExpr::unknown();
+  }
+}
+
+/// Product of @a dims[from..], or Unknown when any dimension is unresolved.
+WidthExpr productOfDimensions(const std::vector<WidthExpr>& dims, size_t from) {
+  WidthExpr total = WidthExpr::constant(1);
+  for (size_t i = from; i < dims.size(); ++i) {
+    if (dims[i].isUnknown())
+      return WidthExpr::unknown();
+    total = WidthExpr::mul(std::move(total), dims[i]);
+  }
+  return total;
+}
+
+/// Packed shape of the base of an element-select chain. Declared module
+/// signals and locals come from their type; an undeclared base uses the shape
+/// inferred from all of its select chains.
+std::optional<std::vector<WidthExpr>> shapeOfSelectBase(std::string_view name,
+                                                        EvalContext& context) {
+  const NameClass kind = context.scope.resolve(name);
+  if (kind == NameClass::Unknown) {
+    if (const auto* lookup = context.scope.widthLookup()) {
+      if (const auto* shape = lookup->findSignalShape(name))
+        return *shape;
+    }
+    return std::nullopt;
+  }
+  if (kind != NameClass::ModuleSignal && kind != NameClass::Local)
+    return std::nullopt;
+  const DataTypeSyntax* type = kind == NameClass::Local
+                                   ? context.scope.localType(name)
+                                   : context.scope.signalType(name);
+  if (!type)
+    return std::nullopt;
+  return packedTypeShape(*type, context.scope, context.diagnostics);
+}
+
+/// Width of a chained packed select such as `a[i][j]` or `a[i][j:0]`.
+///
+/// Selects consume the declared dimensions from the front: a bit select yields
+/// the remaining element dimensions, and a part-select yields its own range
+/// multiplied by the dimensions after it. SystemVerilog forbids a select after
+/// a part-select, so a longer chain is reported as a precise error instead of
+/// being given an invented width.
+WidthExpr selectChainWidth(std::string_view name,
+                           const std::vector<const ElementSelectSyntax*>& selects,
+                           EvalContext& context) {
+  if (selects.empty())
+    return WidthExpr::unknown();
+
+  const std::optional<std::vector<WidthExpr>> shape =
+      shapeOfSelectBase(name, context);
+  if (!shape || shape->empty()) {
+    // No declared/inferred shape: keep the legacy last-selector width rule.
+    return selectorWidth(*selects.back(), context);
+  }
+
+  std::vector<WidthExpr> remaining = *shape;
+  bool sawRange = false;
+  WidthExpr rangeResult = WidthExpr::unknown();
+  for (const ElementSelectSyntax* select : selects) {
+    if (!select->selector)
+      return WidthExpr::unknown();
+    const SelectorSyntax& selector = *select->selector;
+    if (sawRange) {
+      if (context.diagnostics) {
+        context.diagnostics->push_back(Diagnostic::error(
+            "mhdl::infer.select-after-range-select",
+            "'" + std::string(name) +
+                "' chains a select after a part-select; SystemVerilog rejects "
+                "selects after a range select (SelectAfterRangeSelect)",
+            select->getFirstToken().location()));
+      }
+      return WidthExpr::unknown();
+    }
+    if (selector.kind == SyntaxKind::BitSelect) {
+      if (remaining.empty())
+        return WidthExpr::unknown();
+      remaining.erase(remaining.begin());
+      continue;
+    }
+    WidthExpr width = declaredSelectorWidth(selector, context, /* warnOrientation */ true);
+    if (width.isUnknown() || remaining.empty())
+      return WidthExpr::unknown();
+    WidthExpr rest = productOfDimensions(remaining, 1);
+    if (rest.isUnknown())
+      return WidthExpr::unknown();
+    rangeResult = WidthExpr::mul(std::move(width), std::move(rest));
+    sawRange = true;
+  }
+  if (sawRange)
+    return rangeResult;
+  return productOfDimensions(remaining, 0);
+}
+
+/// Select chain width of an `ElementSelectExpression` (the plain SystemVerilog
+/// form). A non-identifier base keeps the legacy last-selector rule.
+WidthExpr elementSelectWidth(const ElementSelectExpressionSyntax& expr,
+                             EvalContext& context) {
+  const ExpressionSyntax* base = &expr;
+  std::vector<const ElementSelectSyntax*> selects;
+  while (base->kind == SyntaxKind::ElementSelectExpression) {
+    auto& select = base->as<ElementSelectExpressionSyntax>();
+    selects.push_back(select.select.get());
+    base = select.left;
+  }
+  if (selects.empty() || base->kind != SyntaxKind::IdentifierName)
+    return selects.empty()
+               ? WidthExpr::unknown()
+               : selectorWidth(*selects.back(), context);
+  std::reverse(selects.begin(), selects.end());
+  const std::string name(base->as<IdentifierNameSyntax>().identifier.valueText());
+  return selectChainWidth(name, selects, context);
+}
+
+/// Select chain width of an `IdentifierSelectName` (the MetaHDL name-with-
+/// selectors form, e.g. `a[i][j]`).
+WidthExpr identifierSelectWidth(const IdentifierSelectNameSyntax& name,
+                                EvalContext& context) {
+  std::vector<const ElementSelectSyntax*> selects;
+  selects.reserve(name.selectors.size());
+  for (const ElementSelectSyntax* select : name.selectors) {
+    if (select)
+      selects.push_back(select);
+  }
+  return selectChainWidth(name.identifier.valueText(), selects, context);
 }
 
 WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
@@ -508,14 +668,9 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
     case SyntaxKind::ParenthesizedExpression:
       return widthImpl(*expr.as<ParenthesizedExpressionSyntax>().expression, context);
     case SyntaxKind::ElementSelectExpression:
-      return selectorWidth(*expr.as<ElementSelectExpressionSyntax>().select, context);
-    case SyntaxKind::IdentifierSelectName: {
-      auto& name = expr.as<IdentifierSelectNameSyntax>();
-      const ElementSelectSyntax* last = nullptr;
-      for (auto* select : name.selectors)
-        last = select;
-      return last ? selectorWidth(*last, context) : WidthExpr::unknown();
-    }
+      return elementSelectWidth(expr.as<ElementSelectExpressionSyntax>(), context);
+    case SyntaxKind::IdentifierSelectName:
+      return identifierSelectWidth(expr.as<IdentifierSelectNameSyntax>(), context);
     case SyntaxKind::ScopedName: {
       auto& scoped = expr.as<ScopedNameSyntax>();
       if (scoped.separator.kind == parsing::TokenKind::Dot)
@@ -998,62 +1153,30 @@ WidthExpr dimensionWidth(const VariableDimensionSyntax& dimension, const Scope& 
     return WidthExpr::unknown();
 
   EvalContext context{scope, diagnostics};
-  switch (selector->kind) {
-    case SyntaxKind::SimpleRangeSelect: {
-      auto& range = selector->as<RangeSelectSyntax>();
-      WidthExpr left = evalImpl(*range.left, context);
-      WidthExpr right = evalImpl(*range.right, context);
-      if (left.isUnknown() || right.isUnknown())
-        return WidthExpr::unknown();
-      // A constant range has |left-right|+1 bits regardless of direction:
-      // [15:8] and [8:15] are both eight-bit vectors. The previous
-      // left-right+1 produced negative widths for ascending ranges.
-      if (left.isConstant() && right.isConstant()) {
-        const int64_t lhs = left.value;
-        const int64_t rhs = right.value;
-        return WidthExpr::constant(lhs >= rhs ? lhs - rhs + 1 : rhs - lhs + 1);
-      }
-      // Symbolic bounds cannot be oriented at compile time. M1 keeps the
-      // legacy descending-range formula; warn when the range is not provably
-      // descending (only a constant zero LSB is safe).
-      if (!(right.isConstant() && right.value == 0) && diagnostics) {
-        diagnostics->push_back(Diagnostic::warning(
-            "mhdl::infer.range-orientation",
-            "symbolic packed range is not provably descending; M1 assumes "
-            "descending symbolic bounds",
-            range.getFirstToken().location()));
-      }
-      return WidthExpr::add(WidthExpr::sub(std::move(left), std::move(right)),
-                            WidthExpr::constant(1));
-    }
-    case SyntaxKind::AscendingRangeSelect:
-    case SyntaxKind::DescendingRangeSelect:
-      return evalImpl(*selector->as<RangeSelectSyntax>().right, context);
-    case SyntaxKind::BitSelect:
-      return evalImpl(*selector->as<BitSelectSyntax>().expr, context);
-    default:
-      return WidthExpr::unknown();
-  }
+  if (RangeSelectSyntax::isKind(selector->kind))
+    return declaredSelectorWidth(*selector, context, /* warnOrientation */ true);
+  if (selector->kind == SyntaxKind::BitSelect)
+    return evalImpl(*selector->as<BitSelectSyntax>().expr, context);
+  return WidthExpr::unknown();
 }
 
 namespace {
 
-/// True when every packed dimension can be reduced to a single width by
-/// dimensionWidth. Multi-dimensional packed arrays (MDA) are out of scope for
-/// M1: silently keeping only the first dimension would infer a too-narrow net.
-bool isSimplePackedArray(const SyntaxList<VariableDimensionSyntax>& dimensions) {
-  if (dimensions.empty())
-    return true;
-  if (dimensions.size() > 1)
-    return false;
-  const VariableDimensionSyntax* dimension = *dimensions.begin();
-  if (!dimension || !dimension->specifier)
-    return false;
-  if (dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
-    return false;
-  const SelectorSyntax* selector =
-      dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
-  return selector && RangeSelectSyntax::isKind(selector->kind);
+/// True when every packed dimension is a range this engine can reduce to a
+/// width. Any number of dimensions is supported (MDA), unlike M1's old
+/// single-dimension restriction.
+bool hasSupportedPackedDimensions(const SyntaxList<VariableDimensionSyntax>& dimensions) {
+  for (const VariableDimensionSyntax* dimension : dimensions) {
+    if (!dimension || !dimension->specifier)
+      return false;
+    if (dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+      return false;
+    const SelectorSyntax* selector =
+        dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+    if (!selector || !RangeSelectSyntax::isKind(selector->kind))
+      return false;
+  }
+  return true;
 }
 
 /// Packed dimensions of the data types that spell them on the type itself.
@@ -1089,36 +1212,55 @@ size_t namedSelectorCount(const NameSyntax& name) {
 
 } // namespace
 
+namespace {
+
+/// Bit width of one element of an integer keyword type. `logic`/`reg`/`bit`
+/// and unrecognized keywords stay at the one-bit vector base.
+int64_t integerBaseWidth(const IntegerTypeSyntax& integer) {
+  const std::string_view keyword = integer.keyword.valueText();
+  if (keyword == "byte")
+    return 8;
+  if (keyword == "shortint")
+    return 16;
+  if (keyword == "int" || keyword == "integer")
+    return 32;
+  if (keyword == "longint" || keyword == "time")
+    return 64;
+  return 1;
+}
+
+} // namespace
+
+std::optional<std::vector<WidthExpr>> packedTypeShape(
+    const DataTypeSyntax& type, const Scope& scope,
+    std::vector<Diagnostic>* diagnostics) {
+  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
+  if (!dimensions || !hasSupportedPackedDimensions(*dimensions))
+    return std::nullopt;
+
+  std::vector<WidthExpr> shape;
+  shape.reserve(dimensions->size() + 1);
+  for (const VariableDimensionSyntax* dimension : *dimensions)
+    shape.push_back(dimensionWidth(*dimension, scope, diagnostics));
+  if (IntegerTypeSyntax::isKind(type.kind))
+    shape.push_back(WidthExpr::constant(integerBaseWidth(type.as<IntegerTypeSyntax>())));
+  else
+    shape.push_back(WidthExpr::constant(1));
+  return shape;
+}
+
 WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
                     std::vector<Diagnostic>* diagnostics) {
-  if (IntegerTypeSyntax::isKind(type.kind)) {
-    auto& integer = type.as<IntegerTypeSyntax>();
-    if (!isSimplePackedArray(integer.dimensions)) {
-      addM2(diagnostics, type, "multi-dimensional packed array");
+  if (IntegerTypeSyntax::isKind(type.kind) ||
+      type.kind == SyntaxKind::ImplicitType) {
+    // Every packed dimension contributes its width; the keyword's element
+    // width stays as the innermost shape entry. Unsupported dimension forms
+    // (an unsized `[]`, a non-range specifier) stay unresolved.
+    const std::optional<std::vector<WidthExpr>> shape =
+        packedTypeShape(type, scope, diagnostics);
+    if (!shape)
       return WidthExpr::unknown();
-    }
-    if (!integer.dimensions.empty())
-      return dimensionWidth(**integer.dimensions.begin(), scope, diagnostics);
-    const std::string_view keyword = tokenKindText(integer.keyword);
-    if (keyword == "byte")
-      return WidthExpr::constant(8);
-    if (keyword == "shortint")
-      return WidthExpr::constant(16);
-    if (keyword == "int" || keyword == "integer")
-      return WidthExpr::constant(32);
-    if (keyword == "longint" || keyword == "time")
-      return WidthExpr::constant(64);
-    return WidthExpr::constant(1);
-  }
-  if (type.kind == SyntaxKind::ImplicitType) {
-    auto& implicit = type.as<ImplicitTypeSyntax>();
-    if (!isSimplePackedArray(implicit.dimensions)) {
-      addM2(diagnostics, type, "multi-dimensional packed array");
-      return WidthExpr::unknown();
-    }
-    if (!implicit.dimensions.empty())
-      return dimensionWidth(**implicit.dimensions.begin(), scope, diagnostics);
-    return WidthExpr::constant(1);
+    return productOfDimensions(*shape, 0);
   }
   if (type.kind == SyntaxKind::NamedType) {
     // Named typedefs are resolved against ModuleDB when the declaration IR is
@@ -1185,10 +1327,10 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
 
 bool isUnsupportedDeclType(const DataTypeSyntax& type) {
   if (IntegerTypeSyntax::isKind(type.kind))
-    return !isSimplePackedArray(type.as<IntegerTypeSyntax>().dimensions);
+    return !hasSupportedPackedDimensions(type.as<IntegerTypeSyntax>().dimensions);
   switch (type.kind) {
     case SyntaxKind::ImplicitType:
-      return !isSimplePackedArray(type.as<ImplicitTypeSyntax>().dimensions);
+      return !hasSupportedPackedDimensions(type.as<ImplicitTypeSyntax>().dimensions);
     case SyntaxKind::NamedType:
       // Named types are resolved through ModuleDB (or reported as unknown);
       // only a packed selector on the type name stays out of M2 scope.
@@ -1207,19 +1349,9 @@ bool isUnsupportedDeclType(const DataTypeSyntax& type) {
   return KeywordTypeSyntax::isKind(type.kind);
 }
 
-std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
-  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
-  if (!dimensions || dimensions->size() != 1)
-    return {};
-  const VariableDimensionSyntax* dimension = *dimensions->begin();
-  if (!dimension || !dimension->specifier ||
-      dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
-    return {};
-  const SelectorSyntax* selector =
-      dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
-  if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect)
-    return {};
-  auto& range = selector->as<RangeSelectSyntax>();
+namespace {
+
+std::string simpleRangeText(const RangeSelectSyntax& range, const Scope& scope) {
   if (!range.left || !range.right)
     return {};
   const WidthExpr left = evalConstant(*range.left, scope);
@@ -1227,6 +1359,52 @@ std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
   if (left.isUnknown() || right.isUnknown())
     return printCompact(*range.left) + ":" + printCompact(*range.right);
   return left.toString() + ":" + right.toString();
+}
+
+} // namespace
+
+std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
+  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
+  if (!dimensions || dimensions->empty())
+    return {};
+
+  // Single-dimension declarations keep their historical spelling exactly;
+  // indexed part-selects fall back to widthRangeText().
+  if (dimensions->size() == 1) {
+    const VariableDimensionSyntax* dimension = *dimensions->begin();
+    if (!dimension || !dimension->specifier ||
+        dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+      return {};
+    const SelectorSyntax* selector =
+        dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+    if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect)
+      return {};
+    return simpleRangeText(selector->as<RangeSelectSyntax>(), scope);
+  }
+
+  // Multi-dimensional packed arrays keep every dimension in source order,
+  // joined the same way PortInfo.widthExpr stores IB packed arrays.
+  std::string result;
+  for (const VariableDimensionSyntax* dimension : *dimensions) {
+    if (!dimension || !dimension->specifier ||
+        dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+      return {};
+    const SelectorSyntax* selector =
+        dimension->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+    if (!selector)
+      return {};
+    std::string part;
+    if (selector->kind == SyntaxKind::SimpleRangeSelect)
+      part = simpleRangeText(selector->as<RangeSelectSyntax>(), scope);
+    else if (RangeSelectSyntax::isKind(selector->kind))
+      part = printCompact(*selector);
+    if (part.empty())
+      return {};
+    if (!result.empty())
+      result += "][";
+    result += part;
+  }
+  return result;
 }
 
 std::string widthRangeText(const WidthExpr& widthBits) {

@@ -94,15 +94,29 @@ WidthExpr dimensionWidth(const slang::syntax::VariableDimensionSyntax& dimension
                          const Scope& scope,
                          std::vector<Diagnostic>* diagnostics = nullptr);
 
+/// Packed shape of a plain vector declaration, outermost dimension first.
+///
+/// The innermost element width is the last entry, so `logic [1:0][2:0]` yields
+/// `{2, 3, 1}` and `int [3:0]` yields `{4, 32}`. Multi-dimensional packed
+/// declarations therefore multiply to their true width, and a select chain can
+/// consume dimensions from the front. Returns nullopt for types without a
+/// syntactic packed vector shape (named/struct/union/enum/keyword) or for a
+/// dimension form this engine cannot reduce to a width.
+std::optional<std::vector<WidthExpr>> packedTypeShape(
+    const slang::syntax::DataTypeSyntax& type, const Scope& scope,
+    std::vector<Diagnostic>* diagnostics = nullptr);
+
 /// Bit width of a data type (packed dimensions, predefined integer sizes).
-/// Struct/named/MDA types report an M2 warning and yield Unknown.
+/// Plain packed vector types resolve every dimension (multi-dimensional packed
+/// arrays are the product of their dimensions plus the keyword element width);
+/// named/struct/union/enum types stay Unknown.
 WidthExpr typeWidth(const slang::syntax::DataTypeSyntax& type, const Scope& scope,
                     std::vector<Diagnostic>* diagnostics = nullptr);
 
 /// True when M1 cannot infer a width for @a type: named/struct/union/enum and
-/// non-integer keyword types, plus integer/implicit types with a
-/// multi-dimensional packed array or a non-simple packed dimension. M1 does not
-/// resolve typedefs, so callers must not emit a guessed width for these.
+/// non-integer keyword types, plus integer/implicit types with a packed
+/// dimension form this engine cannot reduce to a width (all resolvable
+/// multi-dimensional packed ranges are supported).
 bool isUnsupportedDeclType(const slang::syntax::DataTypeSyntax& type);
 
 /// Canonical range text (without brackets) for a width in bits: 8 -> "7:0",
@@ -113,11 +127,11 @@ std::string widthRangeText(const WidthExpr& widthBits);
 /// "15:8", `[0:7]` -> "0:7", `[W-1:0]` -> "W - 1:0".
 ///
 /// M1 preserves the indexing a declaration spells out instead of rewriting
-/// every range to `(width-1):0`. Only a type with exactly one packed dimension
-/// of the simple-range form is rewritten; anything else returns an empty
-/// string and callers fall back to widthRangeText(). Bounds are evaluated
-/// symbolically; when either bound is unknown the original tokens are printed
-/// compactly so the generated range still refers to the same names.
+/// every range to `(width-1):0`. Bounds are evaluated symbolically; when either
+/// bound is unknown the original tokens are printed compactly so the generated
+/// range still refers to the same names. A multi-dimensional packed type keeps
+/// every dimension in source order, joined the same way PortInfo.widthExpr
+/// stores IB packed arrays: `[1:0][2:0]` -> "1:0][2:0".
 std::string declaredRangeText(const slang::syntax::DataTypeSyntax& type,
                               const Scope& scope);
 

@@ -42,9 +42,11 @@ struct InferredSignal {
   std::vector<std::string> sinks;
   /// Width in bits (Phase A, later joined with the slang oracle).
   WidthExpr width;
-  /// Declared packed range text without brackets (`15:8`, `0:7`, `W - 1:0`)
-  /// when the declaration spells out a single simple packed range. Preserved
-  /// verbatim in the output so non-zero/ascending index lanes survive M1.
+  /// Packed range text without outer brackets (`15:8`, `0:7`, `W - 1:0`)
+  /// when the declaration spells out packed ranges. Multi-dimensional packed
+  /// declarations and inferred MDA select bases keep every dimension joined by
+  /// `][` (`1:0][2:0][3:0][4:0`), matching PortInfo.widthExpr. Lowering wraps
+  /// the text once in brackets.
   std::string declaredRangeText;
   /// True when the width comes from an explicit declaration and is fixed.
   bool widthExplicit = false;

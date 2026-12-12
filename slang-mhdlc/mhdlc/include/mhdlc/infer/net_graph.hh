@@ -140,10 +140,18 @@ using AssignmentCallback =
     std::function<void(const slang::syntax::ExpressionSyntax& lhs,
                        const slang::syntax::ExpressionSyntax& rhs, const Scope& scope)>;
 
+/// Callback invoked for every element/part-select expression with its lexical
+/// scope. Used to infer the packed shape of undeclared select bases (MDA).
+using SelectChainCallback =
+    std::function<void(const slang::syntax::ExpressionSyntax& expr, const Scope& scope)>;
+
 /// Walks @a ir and populates @a graph with sources and sinks.
 /// When @a onAssignment is provided it is invoked for every blocking,
 /// nonblocking and compound assignment (including ff item targets).
+/// When @a onSelectChain is provided it is invoked for every element/part
+/// select expression (including the inner links of a chain).
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
-                     NetGraph& graph, const AssignmentCallback* onAssignment = nullptr);
+                     NetGraph& graph, const AssignmentCallback* onAssignment = nullptr,
+                     const SelectChainCallback* onSelectChain = nullptr);
 
 } // namespace mhdlc::infer

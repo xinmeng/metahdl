@@ -45,6 +45,8 @@ std::string rangeOf(const WidthExpr& width) {
 }
 
 std::string tentativeText(const TentativeDecl& decl) {
+  if (!decl.packedDimsText.empty())
+    return "  logic " + decl.packedDimsText + " " + decl.name + ";\n";
   const std::string range = rangeOf(decl.width);
   if (range.empty())
     return "  logic " + decl.name + ";\n";

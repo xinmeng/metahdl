@@ -81,9 +81,10 @@ void appendDiagnostics(std::vector<Diagnostic>& destination,
 /// parameter environment.
 class SignalWidthLookup final : public Scope::WidthLookup {
 public:
-  SignalWidthLookup(const std::map<std::string, WidthExpr>& widths,
-                    const ParamEnv& params) :
-      widths_(widths), params_(params) {}
+  SignalWidthLookup(
+      const std::map<std::string, WidthExpr>& widths, const ParamEnv& params,
+      const std::map<std::string, std::vector<WidthExpr>>& shapes) :
+      widths_(widths), params_(params), shapes_(shapes) {}
 
   const WidthExpr* findSignalWidth(std::string_view name) const override {
     auto it = widths_.find(std::string(name));
@@ -94,9 +95,15 @@ public:
     return params_.find(name);
   }
 
+  const std::vector<WidthExpr>* findSignalShape(std::string_view name) const override {
+    auto it = shapes_.find(std::string(name));
+    return it == shapes_.end() ? nullptr : &it->second;
+  }
+
 private:
   const std::map<std::string, WidthExpr>& widths_;
   const ParamEnv& params_;
+  const std::map<std::string, std::vector<WidthExpr>>& shapes_;
 };
 
 /// Width constraints are snapshotted while the lexical scope is alive:
@@ -105,6 +112,13 @@ private:
 struct WidthConstraint {
   std::vector<std::string> targets;
   const ExpressionSyntax* rhs = nullptr;
+  /// LHS expression; kept so an MDA select chain can contribute its effective
+  /// selected width instead of the whole declared array width.
+  const ExpressionSyntax* lhs = nullptr;
+  /// Width of the selected LHS slice when @c lhs is a multi-dimensional packed
+  /// select chain. Unset for plain identifiers and single-dimension selects,
+  /// which keep the historical whole-declaration comparison.
+  std::optional<WidthExpr> lhsWidth;
   /// Set for constraints whose width is already known (instance ports and
   /// explicit connection slices).
   std::optional<WidthExpr> fixed;
@@ -118,6 +132,15 @@ void collectLValueNames(const ExpressionSyntax& expr, const Scope& scope,
   switch (expr.kind) {
     case SyntaxKind::IdentifierName: {
       const std::string name(expr.as<IdentifierNameSyntax>().identifier.valueText());
+      const NameClass kind = scope.resolve(name);
+      if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
+        names.push_back(name);
+      return;
+    }
+    case SyntaxKind::IdentifierSelectName: {
+      // The MetaHDL dialect parses `a[i][j]` as a single name with selectors.
+      const std::string name(
+          expr.as<IdentifierSelectNameSyntax>().identifier.valueText());
       const NameClass kind = scope.resolve(name);
       if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
         names.push_back(name);
@@ -169,6 +192,327 @@ WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate) {
   // Canonical max: joining an already joined width is a structural no-op, so
   // the fixed point terminates instead of nesting max() trees.
   return WidthExpr::max(current, candidate);
+}
+
+//===----------------------------------------------------------------------===//
+// Multi-dimensional packed (MDA) shape inference
+//===----------------------------------------------------------------------===//
+
+/// True when @a value mentions a name that is not a module parameter. A select
+/// index must normalize to constants/parameter bounds; an implicit-net symbol
+/// (the evaluator's fallback for an undeclared name) is not a dimension bound.
+bool hasNonParameterSymbol(const WidthExpr& value, const Scope& scope) {
+  if (value.kind == WidthExpr::Kind::Symbol)
+    return scope.resolve(value.name) != NameClass::Param;
+  for (const auto& arg : value.args) {
+    if (hasNonParameterSymbol(arg, scope))
+      return true;
+  }
+  return false;
+}
+
+std::optional<WidthExpr> computeSelectorDimensionBound(
+    const SelectorSyntax& selector, const Scope& scope) {
+  auto plusOne = [](WidthExpr value) {
+    return WidthExpr::add(std::move(value), WidthExpr::constant(1));
+  };
+  switch (selector.kind) {
+    case SyntaxKind::BitSelect: {
+      WidthExpr index = evalConstant(*selector.as<BitSelectSyntax>().expr, scope);
+      if (index.isUnknown() || index.containsMax())
+        return std::nullopt;
+      return plusOne(std::move(index));
+    }
+    case SyntaxKind::SimpleRangeSelect: {
+      auto& range = selector.as<RangeSelectSyntax>();
+      if (!range.left || !range.right)
+        return std::nullopt;
+      WidthExpr left = evalConstant(*range.left, scope);
+      WidthExpr right = evalConstant(*range.right, scope);
+      if (left.isUnknown() || right.isUnknown())
+        return std::nullopt;
+      if (left.isConstant() && right.isConstant())
+        return WidthExpr::constant(std::max(left.value, right.value) + 1);
+      // One zero bound makes the other bound the maximum; only that case can
+      // be spelled as a range. Anything else needs an explicit declaration.
+      if (left.isConstant() && left.value == 0)
+        return plusOne(std::move(right));
+      if (right.isConstant() && right.value == 0)
+        return plusOne(std::move(left));
+      if (left == right)
+        return plusOne(std::move(left));
+      return WidthExpr::unknown();
+    }
+    case SyntaxKind::AscendingRangeSelect: {
+      // [start +: width] covers start .. start+width-1.
+      auto& range = selector.as<RangeSelectSyntax>();
+      if (!range.left || !range.right)
+        return std::nullopt;
+      WidthExpr start = evalConstant(*range.left, scope);
+      WidthExpr width = evalConstant(*range.right, scope);
+      if (start.isUnknown() || width.isUnknown())
+        return std::nullopt;
+      return WidthExpr::add(std::move(start), std::move(width));
+    }
+    case SyntaxKind::DescendingRangeSelect: {
+      // [start -: width] covers start-width+1 .. start.
+      auto& range = selector.as<RangeSelectSyntax>();
+      if (!range.left)
+        return std::nullopt;
+      WidthExpr start = evalConstant(*range.left, scope);
+      if (start.isUnknown())
+        return std::nullopt;
+      return plusOne(std::move(start));
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Width one packed dimension needs to contain one select's index range.
+///
+/// A bit select at index @c i needs `i + 1` elements; a part-select
+/// `[l:r]` needs `max(l, r) + 1`; an indexed part-select `[s +: w]` needs
+/// `s + w` and `[s -: w]` needs `s + 1`. Parameters stay symbolic so
+/// `[W-1:0]` yields `W`.
+std::optional<WidthExpr> selectorDimensionBound(const SelectorSyntax& selector,
+                                                const Scope& scope) {
+  std::optional<WidthExpr> bound = computeSelectorDimensionBound(selector, scope);
+  if (!bound || bound->isUnknown() || bound->containsMax() ||
+      hasNonParameterSymbol(*bound, scope)) {
+    return std::nullopt;
+  }
+  return bound;
+}
+
+/// Evidence for one packed dimension of an undeclared select base. Every
+/// select contributes a lower bound on the dimension width.
+struct DimensionEvidence {
+  bool seen = false;
+  bool unresolved = false;
+  WidthExpr width;
+  slang::SourceLocation location;
+};
+
+struct SelectBaseEvidence {
+  std::vector<DimensionEvidence> dims;
+};
+
+void recordDimensionEvidence(DimensionEvidence& evidence, WidthExpr candidate,
+                             slang::SourceLocation location, std::string_view base,
+                             size_t dimension, std::vector<Diagnostic>& diagnostics) {
+  if (candidate.isUnknown() || candidate.containsMax()) {
+    if (!evidence.unresolved) {
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.mda-shape-unresolved",
+          "cannot infer dimension " + std::to_string(dimension) + " of undeclared '" +
+              std::string(base) +
+              "' from this select; every index and range bound must be constant or "
+              "parameter-bound, or the net must be declared explicitly",
+          location));
+    }
+    evidence.unresolved = true;
+    return;
+  }
+  if (!evidence.seen) {
+    evidence.seen = true;
+    evidence.width = std::move(candidate);
+    evidence.location = location;
+    return;
+  }
+  if (evidence.width == candidate)
+    return;
+  // Every piece of evidence is a lower bound, so the widest one wins when both
+  // are concrete. Mixed symbolic evidence cannot be joined without a max()
+  // join, which has no range spelling.
+  if (evidence.width.isConstant() && candidate.isConstant()) {
+    evidence.width = WidthExpr::constant(std::max(evidence.width.value, candidate.value));
+    return;
+  }
+  if (!evidence.unresolved) {
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.mda-shape-unresolved",
+        "selects on undeclared '" + std::string(base) + "' disagree on dimension " +
+            std::to_string(dimension) +
+            " (" + evidence.width.toString() + " vs " + candidate.toString() +
+            "); declare the net explicitly",
+        location));
+  }
+  evidence.unresolved = true;
+}
+
+/// Select chain of an expression in source order.
+///
+/// MetaHDL parses `a[i][j]` as an IdentifierSelectName with a selector list;
+/// plain SystemVerilog produces nested ElementSelectExpressions. Both forms are
+/// flattened here.
+std::vector<const ElementSelectSyntax*> selectChainOf(const ExpressionSyntax& expr) {
+  std::vector<const ElementSelectSyntax*> selects;
+  if (expr.kind == SyntaxKind::IdentifierSelectName) {
+    for (const ElementSelectSyntax* select :
+         expr.as<IdentifierSelectNameSyntax>().selectors) {
+      if (select)
+        selects.push_back(select);
+    }
+    return selects;
+  }
+  const ExpressionSyntax* base = &expr;
+  while (base->kind == SyntaxKind::ElementSelectExpression) {
+    auto& select = base->as<ElementSelectExpressionSyntax>();
+    selects.push_back(select.select.get());
+    base = select.left;
+  }
+  std::reverse(selects.begin(), selects.end());
+  return selects;
+}
+
+/// Identifier at the root of a select chain, or nullopt for any other base.
+std::optional<std::string> selectChainBase(const ExpressionSyntax& expr) {
+  if (expr.kind == SyntaxKind::IdentifierSelectName) {
+    return std::string(
+        expr.as<IdentifierSelectNameSyntax>().identifier.valueText());
+  }
+  const ExpressionSyntax* base = &expr;
+  while (base->kind == SyntaxKind::ElementSelectExpression)
+    base = base->as<ElementSelectExpressionSyntax>().left;
+  if (base->kind != SyntaxKind::IdentifierName)
+    return std::nullopt;
+  return std::string(base->as<IdentifierNameSyntax>().identifier.valueText());
+}
+
+/// Collects the packed-dimension bounds implied by one select chain.
+///
+/// Only undeclared bases with a chain of at least two selects are considered:
+/// a single select already has a well-defined legacy width and no MDA shape to
+/// infer. The callback receives the lexical scope from the net-graph walker, so
+/// a local variable that shadows a module name is never mistaken for an
+/// implicit net.
+void collectSelectShapeEvidence(const ExpressionSyntax& expr, const Scope& scope,
+                                std::map<std::string, SelectBaseEvidence>& bases,
+                                std::vector<Diagnostic>& diagnostics) {
+  const std::optional<std::string> baseName = selectChainBase(expr);
+  if (!baseName)
+    return;
+  const std::vector<const ElementSelectSyntax*> selects = selectChainOf(expr);
+  if (selects.size() < 2)
+    return;
+  if (scope.resolve(*baseName) != NameClass::Unknown)
+    return;
+
+  const std::string& name = *baseName;
+  SelectBaseEvidence& evidence = bases[name];
+  if (evidence.dims.size() < selects.size())
+    evidence.dims.resize(selects.size());
+  for (size_t dimension = 0; dimension < selects.size(); ++dimension) {
+    const ElementSelectSyntax* select = selects[dimension];
+    const slang::SourceLocation location = select->getFirstToken().location();
+    if (!select->selector) {
+      recordDimensionEvidence(evidence.dims[dimension], WidthExpr::unknown(), location,
+                              name, dimension, diagnostics);
+      continue;
+    }
+    std::optional<WidthExpr> bound = selectorDimensionBound(*select->selector, scope);
+    recordDimensionEvidence(evidence.dims[dimension],
+                            bound ? std::move(*bound) : WidthExpr::unknown(), location,
+                            name, dimension, diagnostics);
+  }
+}
+
+/// Converts collected evidence into a canonical packed shape and its range
+/// text (inner text without outer brackets, dims joined by `][`, matching
+/// PortInfo.widthExpr: `2:0][4:0`). Returns false when the base cannot be
+/// inferred.
+bool buildInferredShape(const SelectBaseEvidence& evidence, std::string_view name,
+                        std::vector<WidthExpr>& shape, std::string& text,
+                        std::vector<Diagnostic>& diagnostics) {
+  shape.clear();
+  text.clear();
+  WidthExpr total = WidthExpr::constant(1);
+  for (size_t dimension = 0; dimension < evidence.dims.size(); ++dimension) {
+    const DimensionEvidence& dim = evidence.dims[dimension];
+    if (!dim.seen || dim.unresolved || dim.width.isUnknown() || dim.width.containsMax()) {
+      if (!dim.unresolved) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.mda-shape-unresolved",
+            "cannot infer dimension " + std::to_string(dimension) + " of undeclared '" +
+                std::string(name) + "'; declare the net explicitly",
+            dim.location));
+      }
+      return false;
+    }
+    if (dim.width.isConstant() && dim.width.value <= 0) {
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.mda-shape-unresolved",
+          "dimension " + std::to_string(dimension) + " of undeclared '" +
+              std::string(name) + "' has a non-positive width",
+          dim.location));
+      return false;
+    }
+    std::string range = widthRangeText(dim.width);
+    if (range.empty()) {
+      if (!(dim.width.isConstant() && dim.width.value == 1)) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.mda-shape-unresolved",
+            "cannot spell dimension " + std::to_string(dimension) +
+                " of undeclared '" + std::string(name) + "' as a packed range",
+            dim.location));
+        return false;
+      }
+      range = "0:0";
+    }
+    if (!text.empty())
+      text += "][";
+    text += range;
+    total = WidthExpr::mul(std::move(total), dim.width);
+    shape.push_back(dim.width);
+  }
+  if (total.isUnknown() || total.containsMax())
+    return false;
+  return true;
+}
+
+/// True when @a expr selects a multi-dimensional packed value: either the
+/// chain has more than one select, or it selects a declared type with more than
+/// one packed dimension. Single-dimension part-selects keep the historical
+/// whole-declaration width comparison.
+bool isMultiDimensionalSelect(const ExpressionSyntax& expr, const Scope& scope) {
+  const std::optional<std::string> baseName = selectChainBase(expr);
+  const std::vector<const ElementSelectSyntax*> selects = selectChainOf(expr);
+  if (!baseName || selects.empty())
+    return false;
+  if (selects.size() > 1)
+    return true;
+
+  const NameClass kind = scope.resolve(*baseName);
+  const DataTypeSyntax* type = nullptr;
+  if (kind == NameClass::ModuleSignal)
+    type = scope.signalType(*baseName);
+  else if (kind == NameClass::Local)
+    type = scope.localType(*baseName);
+  if (!type)
+    return false;
+  const std::optional<std::vector<WidthExpr>> shape =
+      packedTypeShape(*type, scope, nullptr);
+  return shape && shape->size() > 1;
+}
+
+/// Records the effective selected width of MDA lvalues. The comparison then
+/// uses the selected slice (e.g. 5 bits of a 120-bit array) instead of the
+/// whole declaration width.
+void resolveConstraintLhsWidths(std::vector<WidthConstraint>& constraints,
+                                const Scope& scope,
+                                std::vector<Diagnostic>& diagnostics) {
+  for (auto& constraint : constraints) {
+    if (!constraint.lhs || constraint.fixed)
+      continue;
+    if (!isMultiDimensionalSelect(*constraint.lhs, scope))
+      continue;
+    WidthExpr width = inferWidth(*constraint.lhs, scope, diagnostics);
+    if (width.isUnknown())
+      continue;
+    constraint.lhsWidth = std::move(width);
+    constraint.location = constraint.lhs->getFirstToken().location();
+  }
 }
 
 /// True when @a width is unknown or mentions a name that is not a module
@@ -698,7 +1042,8 @@ std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir)
 
 std::vector<TentativeDecl> tentativeDeclarations(
     const std::map<std::string, WidthExpr>& widths,
-    const std::set<std::string>& explicitWidths, const NetGraph& graph) {
+    const std::set<std::string>& explicitWidths, const NetGraph& graph,
+    const std::map<std::string, std::string>& inferredShapeTexts) {
   std::vector<TentativeDecl> result;
   for (const auto& [name, node] : graph.nodes()) {
     (void)node;
@@ -709,6 +1054,10 @@ std::vector<TentativeDecl> tentativeDeclarations(
     decl.name = name;
     if (it != widths.end())
       decl.width = it->second;
+    // An undeclared MDA select base must keep its full packed shape in the
+    // oracle: a flat `[width-1:0]` declaration would reject `base[i][j]`.
+    if (auto shape = inferredShapeTexts.find(name); shape != inferredShapeTexts.end())
+      decl.packedDimsText = "[" + shape->second + "]";
     result.push_back(std::move(decl));
   }
   std::sort(result.begin(), result.end(),
@@ -958,7 +1307,13 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       explicitWidths.insert(decl.name);
   }
 
-  SignalWidthLookup lookup(widths, moduleParams);
+  // Packed shapes inferred from select chains on undeclared nets. The width
+  // lookup sees the map by reference, so filling it later is visible to every
+  // later width query.
+  std::map<std::string, std::vector<WidthExpr>> inferredShapes;
+  std::map<std::string, std::string> inferredShapeTexts;
+
+  SignalWidthLookup lookup(widths, moduleParams, inferredShapes);
   result.ir.moduleScope->setWidthLookup(&lookup);
 
   std::vector<WidthConstraint> constraints = instanceWidthConstraints(
@@ -970,18 +1325,49 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                      const Scope& scope) {
         WidthConstraint constraint;
         constraint.rhs = &rhs;
+        constraint.lhs = &lhs;
         collectLValueNames(lhs, scope, constraint.targets);
         constraints.push_back(std::move(constraint));
       };
 
+  std::map<std::string, SelectBaseEvidence> selectEvidence;
+  const SelectChainCallback recordSelectChain =
+      [&selectEvidence, &widthDiagnostics](const ExpressionSyntax& expr,
+                                           const Scope& scope) {
+        collectSelectShapeEvidence(expr, scope, selectEvidence, widthDiagnostics);
+      };
+
   NetGraph graph;
-  collectNetGraph(result.ir, instances, graph, &recordConstraint);
+  collectNetGraph(result.ir, instances, graph, &recordConstraint,
+                  &recordSelectChain);
   appendDiagnostics(result.diagnostics, widthDiagnostics);
 
   for (const auto& [name, node] : graph.nodes()) {
     (void)node;
     widths.emplace(name, WidthExpr::unknown());
   }
+
+  // Resolve the packed shapes of undeclared select bases now that every
+  // implicit net is known. Their total width is fixed by the observed selects,
+  // not by assignment widening.
+  for (const auto& [name, evidence] : selectEvidence) {
+    if (!widths.contains(name))
+      continue;
+    std::vector<WidthExpr> shape;
+    std::string shapeText;
+    if (!buildInferredShape(evidence, name, shape, shapeText, widthDiagnostics))
+      continue;
+    WidthExpr total = WidthExpr::constant(1);
+    for (const auto& dimension : shape)
+      total = WidthExpr::mul(std::move(total), dimension);
+    widths[name] = std::move(total);
+    inferredShapes.emplace(name, std::move(shape));
+    inferredShapeTexts.emplace(name, std::move(shapeText));
+  }
+
+  // An MDA lvalue contributes the selected slice width to conflict checks.
+  resolveConstraintLhsWidths(constraints, *result.ir.moduleScope, widthDiagnostics);
+  appendDiagnostics(result.diagnostics, widthDiagnostics);
 
   // Width fixed point: assignments propagate RHS widths into undeclared nets.
   std::set<std::string> reportedConflicts;
@@ -1003,16 +1389,23 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
           auto it = widths.find(name);
           if (it == widths.end())
             continue;
-          if (explicitWidths.contains(name)) {
-            if (it->second.isConstant() && rhs.isConstant() &&
-                rhs.value > it->second.value &&
+          const bool fixed =
+              explicitWidths.contains(name) || inferredShapes.contains(name);
+          if (fixed) {
+            // The selected LHS slice is the assignment's real width; a plain
+            // identifier and single-dimension selects keep the whole width.
+            WidthExpr limit = it->second;
+            if (constraint.lhsWidth)
+              limit = *constraint.lhsWidth;
+            if (limit.isConstant() && rhs.isConstant() &&
+                rhs.value > limit.value &&
                 reportedConflicts.insert(name).second) {
               const DeclIR* decl = directionDecl(result.ir, name);
               const std::string source =
                   constraint.source.empty() ? "an assignment" : constraint.source;
               const std::string message =
                   "explicit width of '" + name + "' is " +
-                  std::to_string(it->second.value) + " bit(s) but " + source +
+                  std::to_string(limit.value) + " bit(s) but " + source +
                   " needs " + std::to_string(rhs.value) + " bit(s)";
               const slang::SourceLocation location =
                   constraint.location.valid()
@@ -1057,10 +1450,21 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // Phase B: ask the slang type oracle for widths Phase A could not resolve.
   // Tentative declarations are fed back into Phase A, and the lattice is only
   // widened, so a bounded number of rounds reaches a fixed point.
+  //
+  // A chained select after a part-select is rejected by slang itself
+  // (SelectAfterRangeSelect), and inference has already reported the precise
+  // diagnostic. Querying the oracle would only add the generic oracle-failed
+  // warning on top, so Phase B is skipped for that input.
+  const bool illegalMdaSelect =
+      std::any_of(result.diagnostics.begin(), result.diagnostics.end(),
+                  [](const Diagnostic& diagnostic) {
+                    return diagnostic.code ==
+                           "mhdl::infer.select-after-range-select";
+                  });
   const std::string oracleBody = buildOracleBody(unit, result.ir);
-  for (int round = 0; round < 8 && hasUnknownWidth(); ++round) {
-    const std::vector<TentativeDecl> tentative =
-        tentativeDeclarations(widths, explicitWidths, graph);
+  for (int round = 0; round < 8 && hasUnknownWidth() && !illegalMdaSelect; ++round) {
+    const std::vector<TentativeDecl> tentative = tentativeDeclarations(
+        widths, explicitWidths, graph, inferredShapeTexts);
     if (tentative.empty())
       break;
     const OracleResult oracleResult = TypeOracle().query(oracleBody, tentative);
@@ -1080,8 +1484,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       auto it = widths.find(name);
       if (it == widths.end())
         continue;
-      if (explicitWidths.contains(name)) {
-        // Explicit widths are authoritative; Phase A reports conflicts.
+      if (explicitWidths.contains(name) || inferredShapes.contains(name)) {
+        // Explicit declarations and inferred MDA shapes are authoritative;
+        // Phase A reports conflicts.
         continue;
       }
       WidthExpr joined = joinWidth(it->second, WidthExpr::constant(bits));
@@ -1124,7 +1529,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   result.ir.moduleScope->setWidthLookup(nullptr);
 
   // Fail closed on declarations whose type M1 cannot resolve. A silent 1-bit
-  // fallback would emit a wrong or unparseable net (MDA is truncated to one
+  // fallback would emit a wrong or unparseable net (an unsupported packed
   // dimension, struct/named/enum declarations are retyped). Unresolved
   // expressions (an imported package localparam, for example) are kept
   // symbolic: the declared range text is preserved and a warning asks the
@@ -1140,8 +1545,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       result.diagnostics.push_back(Diagnostic::error(
           "mhdl::infer.unsupported-decl-width",
           "declaration '" + decl.name +
-              "' uses a multi-dimensional packed array or a keyword type whose "
-              "width cannot be inferred",
+              "' uses a packed dimension or keyword type whose width cannot be "
+              "inferred",
           decl.location));
       continue;
     }
@@ -1267,9 +1672,16 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       signal.typeKind = typeIt->second.typeKind;
     }
     signal.widthExplicit = explicitWidths.contains(name);
-    if (decl && decl->type && !decl->isInterface)
+    if (decl && decl->type && !decl->isInterface) {
       signal.declaredRangeText =
           declaredRangeText(*decl->type, *result.ir.moduleScope);
+    }
+    else if (auto shape = inferredShapeTexts.find(name);
+             shape != inferredShapeTexts.end()) {
+      // An undeclared MDA select base has no declaration; emit the canonical
+      // shape synthesized from its select chains (`[2:0][4:0]`).
+      signal.declaredRangeText = shape->second;
+    }
     auto widthIt = widths.find(name);
     if (widthIt != widths.end())
       signal.width = widthIt->second;

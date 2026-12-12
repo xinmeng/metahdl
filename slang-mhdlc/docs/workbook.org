@@ -1389,3 +1389,115 @@ modport 校验、interface 数组与参数覆盖。设计与计划：
   `inout wire <type>`，可正常 elaborate。M2-A 不做 net/variable 区分。
 - **参数化 struct 宽度保持符号化**：类型宽度不按实例值折叠，typed 声明
   不输出 range；需要位宽选择时仍应使用显式向量声明（会按同类型规则报错）。
+
+* slang-mhdlc 编译器重写（M2-B）：多维 packed MDA
+
+M2-A 完成后，用户用 4 维 packed 声明与链式选择复现了
+`mhdl::infer.unsupported-decl-width` 与 oracle 的
+`SelectAfterRangeSelect`。本次把“多维 packed 声明 + 选择链”作为 M2-B 的
+第一个编译器增量：显式维数全部参与总位宽，选择链按维数从外到内消费，
+未声明选择基按其索引/范围反推 packed 形状。unpacked/declarator 维度仍是
+独立计划 `docs/plans/2026-12-12-slang-mhdlc-m2b-unpacked-dimensions.md`。
+
+** M2-B 实现语义
+
+- **声明形状与宽度**（`width.cpp`）：`packedTypeShape()` 返回
+  “由外到内的维数宽度 + 最内元素宽度”。`logic [1:0][2:0][3:0][4:0]`
+  → `{2,3,4,5,1}`，总宽 120；`int [3:0]` → `{4,32}`，总宽 128。
+  `typeWidth()` 取乘积；任何维数归约失败返回 Unknown，并由
+  `mhdl::infer.unsupported-decl-width` 精确报错（不再有“多维即不支持”的
+  一刀切错误/警告）。`logic [W-1:0][3:0]` 这样的参数维保持符号化，
+  与单维行为一致。
+- **选择链宽度**（`width.cpp`）：`a[i][j]` 的每个 bit-select 消费一维，
+  结果为剩余维数乘积；`a[i][j:0]` 的最后一个 part-select 结果为其范围宽度
+  × 其后的维数乘积（`a[1]` = 60，`a[1][2]` = 20，
+  `a[1][2][3][4:0]` = 5，`a[1:0]` = 120）。MetaHDL 方言把 `a[i][j]`
+  解析成 `IdentifierSelectName` 而不是嵌套 `ElementSelectExpression`，
+  两条语法路径共用同一链模型。
+- **part-select 之后再选择**：SystemVerilog 明确禁止
+  （slang/verilator 均报 `SelectAfterRangeSelect`；旧 mhdlc 的 2-D 语法也只
+  允许“外层 bit + 内层 bit/range”）。推断对此报 error
+  `mhdl::infer.select-after-range-select`（带选择符位置），而不是编造一个
+  无法合法发射的宽度；有该诊断时跳过 Phase B，避免再叠加通用的
+  `oracle-failed`。
+- **未声明选择基形状**（`infer.cpp`）：net-graph walker 在正确词法作用域内
+  回调每条选择链。仅当链长 ≥2 且基名 `NameClass::Unknown` 时收集证据：
+  bit-select 索引 i 要求该维至少 i+1；range `[l:r]` 要求
+  max(l,r)+1；`[s +: w]` 要求 s+w；`[s -: w]` 要求 s+1。多个使用按最宽
+  证据合并，生成的规范形状 `[w-1:0]...`；索引/边界必须化为常量或模块
+  参数（`W-1:0` → `W`），否则报 `mhdl::infer.mda-shape-unresolved` 要求
+  显式声明。形状总宽作为该隐式网的固定宽度，方向推断仍按 sink → top input。
+- **oracle**（`type_oracle.cpp`）：`TentativeDecl` 新增
+  `packedDimsText`，未声明 MDA 基在 oracle 模块里声明为
+  `logic [2:0][4:0] base;` 而不是扁平的 `logic [14:0] base;`，合法 MDA
+  选择链可完整 elaborate；推断得到的形状在 oracle 回填时保持权威。
+- **降级**（`decl_emit.cpp` 复用现有路径）：`declaredRangeText()` 对多维
+  packed 类型保留每个维度的原文/符号化文本，用 `][` 连接（与
+  `PortInfo.widthExpr` 的 IB 约定一致），发射时外层补一对 `[]`：
+  `logic [1:0][2:0][3:0][4:0] mda_var;`、`input logic [2:0][4:0] mda_in;`。
+  单维/plain/typed/interface 输出字节不变（全部既有 golden 通过）。
+- **`-verilog`**：`logic/reg`/隐式类型的 packed 维数不再按维数拒绝，
+  `wire/reg` 声明打印全部维数；typed/package/interface 的拒绝规则不变。
+
+** M2-B 用户文件语义
+
+用户原始 `tests/slang-mhdlc/golden/mhdl/mda.mhdl` 是：
+
+#+begin_src systemverilog
+logic [1:0][2:0][3:0][4:0] mda_var;
+
+assign mda_var[1:0][2:0] = mda_in[2][4:0];
+#+end_src
+
+- `mda_var` 宽 120（2*3*4*5），全维文本保留；`mda_in[2][4:0]` 的基形状
+  推断为 `[2:0][4:0]`（15 位），选择结果 5 位。
+- 左值 `mda_var[1:0][2:0]` 是“part-select 后再选择”，本身不是合法
+  SystemVerilog（slang: `SelectAfterRangeSelect`；verilator 也把它当作
+  扁平向量的二次 part-select）。因此该文件不是“宽度不等”，而是**不可
+  表示的 MDA 选择**：编译器报
+  `mhdl/mda.mhdl:3:20: error: 'mda_var' chains a select after a part-select;
+  ... [mhdl::infer.select-after-range-select]`，exit 1、不生成 SV。
+- 复现命令不再出现 `unsupported-decl-width` 或 `oracle-failed`。若用户把
+  左值改写为合法链（如 `mda_var[1][2][3][4:0]`，5 位），与
+  `mda_in[2][4:0]` 宽度一致，可正常生成并 elaborate；本地 golden
+  `mda_select` 即该正例。
+- 宽度真正不等的 MDA 赋值（如 1 位选择接 10 位 RHS）仍报既有
+  `mhdl::infer.width-conflict` warning，位置取选择左值的源位置，消息中的
+  位宽是**被选中的切片宽度**而不是整个声明宽度。
+
+** M2-B 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8` → 成功，未产生新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure` →
+  `100% tests passed out of 27`；其中 `golden`、`dwc`、`real-mhdl` 均通过。
+- `./mhdlc/build/tests/slang-mhdlc/mhdlc_tests` →
+  `All tests passed (2494 assertions in 295 test cases)`。
+- golden runner → `golden: 20 case(s) passed`：新增
+  `mda_select`（4-D 声明、bit/part-select 链、未声明基 `[2:0][4:0]` 输入、
+  内部/端口多维持久化，elaborate 0 error）与 `mda`（用户原文件，期望
+  `mhdl::infer.select-after-range-select` 且无输出文件；runner 支持
+  `@error:CODE@` 期望诊断字段）。
+- DWC → `dwc: ok (942 DWC ports, 942 expanded connections, full elaboration,
+  definition resolved; ...)`，与 M2-A 基线一致。
+- 用户复现命令（`-mb mhdl -o . -CL -ib <DWC src> -I <DWC src> mhdl/mda.mhdl`）
+  → 仅 `mhdl::infer.select-after-range-select`，exit 1，无
+  `unsupported-decl-width`/`oracle-failed`，无输出文件。
+
+** M2-B 已知边界
+
+- **链式 part-select 不能翻译**：`a[x:y][p:q]` 的语义在不同工具间不一致
+  （slang 直接拒绝；verilator 按扁平向量二次选择），且无法用单个合法 SV
+  表达式无损表示，因此只能报精确诊断。需要多位选择的代码应写成
+  `a[i][j:k]`/`a[i][j][k:l]`（bit-select 链 + 末尾 part-select）或声明
+  扁平向量。
+- **未声明基的索引必须可归一**：bit 索引/range 边界必须折叠为常量或模块
+  参数；隐式网符号、运行时信号索引、`pkg::W` 等作用域常量都报
+  `mhdl::infer.mda-shape-unresolved`，要求显式声明。单 select 的隐式基
+  保持 M1 旧行为（不反推形状）。
+- **named 类型带 packed 选择符仍不支持**：`pair_t [3:0] x` 继续报
+  `unsupported-decl-width`；多维 inline struct/union/enum 的 M2 警告不变。
+- **关键字元素的内部发射**：`typeWidth` 现在把 `int/byte [..]` 的总宽算对
+  （元素宽度参与乘积），但内部非端口声明仍沿用 M1 的 `logic [range]`
+  发射（关键字类型本身在 M1 就会被重写）。端口发射保留 `int [3:0]`。
+- **unpacked/declarator 维度**：`logic [7:0] mem [3:0]` 仍保持
+  `m2-unsupported` warning + 未解析宽度，属于下一增量。
