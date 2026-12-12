@@ -194,6 +194,12 @@ MemberSyntax* Parser::parseMemberImpl(AttrList attributes, SyntaxKind parentKind
     // and connection lists, and extended connection rules.
     if (parseOptions.metaHDLMode && isMetaHDLInstantiation())
         return &parseMetaHDLInstance(attributes);
+    // `force input|output|inout ...;` is a MetaHDL port declaration whose
+    // direction/range is forced to stay a port. Everything after the keyword is
+    // an ordinary explicit port declaration.
+    if (parseOptions.metaHDLMode && peek().kind == TokenKind::ForceKeyword &&
+        isPortDirection(peek(1).kind))
+        return &parseMetaHDLForcePortDeclaration(attributes);
     if (isHierarchyInstantiation(/* requireName */ false))
         return &parseHierarchyInstantiation(attributes);
     if (isPortDeclaration(/* inStatement */ false))

@@ -287,9 +287,21 @@ MetaHDLRawCodeSyntax& Parser::parseMetaHDLRawCode(AttrList attributes) {
 
 MetaHDLNonPortDeclarationSyntax& Parser::parseMetaHDLNonPortDeclaration(AttrList attributes) {
     auto keyword = expect(TokenKind::NonPortKeyword);
+    // Optional packed dimensions: `nonport [2:0] name;`. The dimensions are
+    // preserved so inference gives the internal signal its declared width.
+    auto dimensions = parseDimensionList();
     auto name = expect(TokenKind::Identifier);
     auto semi = expect(TokenKind::Semicolon);
-    return factory.metaHDLNonPortDeclaration(attributes, keyword, name, semi);
+    return factory.metaHDLNonPortDeclaration(attributes, keyword, dimensions, name, semi);
+}
+
+MetaHDLForcePortDeclarationSyntax& Parser::parseMetaHDLForcePortDeclaration(
+    AttrList attributes) {
+    auto forceKeyword = expect(TokenKind::ForceKeyword);
+    // Reuse the standard port declaration parser for the direction, type,
+    // declarators and initializer that follow `force`.
+    auto& declaration = parsePortDeclaration({});
+    return factory.metaHDLForcePortDeclaration(attributes, forceKeyword, declaration);
 }
 
 bool Parser::isMetaHDLInstantiation() {
@@ -352,6 +364,22 @@ MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
     }
 
     if (peek(TokenKind::Identifier)) {
+        // Dotless implicit named connection: `port(expr)`. It is the same
+        // connection as `.port(expr)`; the dot is synthesized so the CST and
+        // downstream resolution can share one node shape.
+        if (peek(1).kind == TokenKind::OpenParenthesis) {
+            auto portName = consume();
+            auto openParen = expect(TokenKind::OpenParenthesis);
+            ExpressionSyntax* expr = nullptr;
+            if (!peek(TokenKind::CloseParenthesis))
+                expr = &parseExpression();
+
+            auto closeParen = expect(TokenKind::CloseParenthesis);
+            auto dot = missingToken(TokenKind::Dot, portName.location());
+            return factory.metaHDLInstanceConnection(dot, portName, openParen, expr,
+                                                     closeParen);
+        }
+
         // Prefix rule: x_ +
         auto prefix = consume();
         auto plus = expect(TokenKind::Plus);

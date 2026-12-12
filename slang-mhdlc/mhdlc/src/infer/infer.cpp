@@ -570,10 +570,13 @@ std::optional<WidthExpr> widthFromRangeText(std::string_view text) {
 ///
 /// `nonport` declarations are internal signals with an inferred width: they
 /// start unresolved (the legacy 1-bit default) and widen with their drivers.
+/// A ranged `nonport [2:0] name;` declares its packed width explicitly.
 WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
                            std::vector<Diagnostic>& diagnostics) {
   if (decl.isInterface)
     return WidthExpr::unknown();
+  if (decl.packedDimensions && !decl.packedDimensions->empty())
+    return packedDimensionsWidth(*decl.packedDimensions, scope, &diagnostics);
   if (!decl.type)
     return WidthExpr::unknown();
   if (decl.declarator && !decl.declarator->dimensions.empty()) {
@@ -1028,10 +1031,28 @@ std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir)
       case SyntaxKind::PortDeclaration:
         body += oraclePortDeclaration(member->as<PortDeclarationSyntax>());
         break;
-      case SyntaxKind::MetaHDLNonPortDeclaration:
-        // Nonports are ordinary internal nets; the tentative declarations
-        // provide their (inferred) width.
+      case SyntaxKind::MetaHDLForcePortDeclaration:
+        body += oraclePortDeclaration(
+            *member->as<MetaHDLForcePortDeclarationSyntax>().declaration);
         break;
+      case SyntaxKind::MetaHDLNonPortDeclaration: {
+        // A widthless nonport is provided by the tentative declarations; a
+        // ranged nonport is a fixed-width declaration that must be visible to
+        // the oracle like any other internal net.
+        auto& decl = member->as<MetaHDLNonPortDeclarationSyntax>();
+        if (decl.dimensions.empty())
+          break;
+        std::string text = "  logic";
+        for (const VariableDimensionSyntax* dimension : decl.dimensions) {
+          if (dimension)
+            text += " " + printCompact(*dimension);
+        }
+        text += " ";
+        text += decl.name.valueText();
+        text += ";\n";
+        body += text;
+        break;
+      }
       default:
         // MetaHDL constructs and SV members the oracle does not need.
         break;
@@ -1303,7 +1324,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     auto [it, inserted] = widths.emplace(decl.name, width);
     if (!inserted && it->second.isUnknown() && !width.isUnknown())
       it->second = width;
-    if (decl.type && !decl.isInterface)
+    if ((decl.type || (decl.packedDimensions && !decl.packedDimensions->empty())) &&
+        !decl.isInterface)
       explicitWidths.insert(decl.name);
   }
 
@@ -1537,8 +1559,37 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   std::set<std::string> reportedUnsupportedDecls;
   std::set<std::string> reportedUnresolvedDecls;
   for (const auto& decl : result.ir.decls) {
-    if (!decl.type || decl.isInterface)
+    if (decl.isInterface)
       continue;
+    if (!decl.type) {
+      // A ranged nonport carries its packed dimensions on the declaration
+      // itself. Fail closed on a dimension form this engine cannot spell
+      // instead of silently falling back to a scalar net.
+      if (decl.kind != DeclIR::Kind::NonPort || !decl.packedDimensions ||
+          decl.packedDimensions->empty())
+        continue;
+      const auto widthIt = widths.find(decl.name);
+      if (widthIt == widths.end() || widthIt->second.isUnknown()) {
+        if (!reportedUnsupportedDecls.insert(decl.name).second)
+          continue;
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.unsupported-decl-width",
+            "declaration '" + decl.name +
+                "' uses a packed dimension whose width cannot be inferred",
+            decl.location));
+        continue;
+      }
+      if (hasUnresolvedSymbol(widthIt->second, moduleParams) &&
+          reportedUnresolvedDecls.insert(decl.name).second) {
+        result.diagnostics.push_back(Diagnostic::warning(
+            "mhdl::infer.unresolved-decl-width",
+            "width of '" + decl.name +
+                "' could not be resolved; the declared range text is preserved "
+                "and must resolve in the generated context",
+            decl.location));
+      }
+      continue;
+    }
     if (isUnsupportedDeclType(*decl.type)) {
       if (!reportedUnsupportedDecls.insert(decl.name).second)
         continue;
@@ -1575,7 +1626,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     (void)name;
     if (width.isUnknown()) {
       const DeclIR* decl = directionDecl(result.ir, name);
-      if (decl && decl->type && !decl->isInterface)
+      if (decl && !decl->isInterface &&
+          (decl->type ||
+           (decl->packedDimensions && !decl->packedDimensions->empty())))
         continue;
       // A typed net keeps an unknown numeric width: its type text is emitted
       // instead of a 1-bit vector (Task 3), so a silent 1-bit default would be
@@ -1675,6 +1728,13 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     if (decl && decl->type && !decl->isInterface) {
       signal.declaredRangeText =
           declaredRangeText(*decl->type, *result.ir.moduleScope);
+    }
+    else if (decl && decl->packedDimensions &&
+             !decl->packedDimensions->empty()) {
+      // A ranged nonport declares its packed dimensions on the declaration
+      // itself (`nonport [2:0] name;`), not on a data type.
+      signal.declaredRangeText =
+          declaredRangeText(*decl->packedDimensions, *result.ir.moduleScope);
     }
     else if (auto shape = inferredShapeTexts.find(name);
              shape != inferredShapeTexts.end()) {

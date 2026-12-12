@@ -275,6 +275,7 @@ private:
     syntax::MemberSyntax& parseMetaHDLControlStatement(AttrList attributes);
     syntax::MetaHDLRawCodeSyntax& parseMetaHDLRawCode(AttrList attributes);
     syntax::MetaHDLNonPortDeclarationSyntax& parseMetaHDLNonPortDeclaration(AttrList attributes);
+    syntax::MetaHDLForcePortDeclarationSyntax& parseMetaHDLForcePortDeclaration(AttrList attributes);
     syntax::MetaHDLInstanceSyntax& parseMetaHDLInstance(AttrList attributes);
     syntax::MetaHDLInstanceItemSyntax& parseMetaHDLInstanceItem();
     syntax::MemberSyntax& parseModportSubroutinePortList(AttrList attributes);

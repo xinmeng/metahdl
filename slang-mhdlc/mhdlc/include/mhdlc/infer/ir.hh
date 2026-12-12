@@ -160,6 +160,11 @@ struct DeclIR {
   bool typeWidthUnknown = true;
   const slang::syntax::DataTypeSyntax* type = nullptr;
   const slang::syntax::DeclaratorSyntax* declarator = nullptr;
+  /// Packed dimensions that belong to the declaration itself rather than a
+  /// data type; set for ranged `nonport [W-1:0] name;` declarations. A data
+  /// type keeps its packed dimensions in @c type instead.
+  const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>* packedDimensions =
+      nullptr;
   const slang::syntax::MemberSyntax* member = nullptr;
   /// True when any declarator of the declaring member has an initializer. The
   /// whole declaration then provides its own storage: it is never a port and

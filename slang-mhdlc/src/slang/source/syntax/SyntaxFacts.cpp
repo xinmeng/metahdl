@@ -860,6 +860,20 @@ bool SyntaxFacts::isPossibleVectorDigit(TokenKind kind) {
         case TokenKind::Question:
         case TokenKind::RealLiteral:
         case TokenKind::Identifier:
+        // MetaHDL dialect keywords are ordinary identifiers in a .sv buffer, so
+        // a based literal whose digits spell one (`8'hff`, `8'hfsm`) must still
+        // be scanned as digits. The number parser validates them as digits; a
+        // keyword outside a number keeps its keyword kind.
+        case TokenKind::EndFFKeyword:
+        case TokenKind::EndFSMKeyword:
+        case TokenKind::EndRawCodeKeyword:
+        case TokenKind::FFKeyword:
+        case TokenKind::FSMKeyword:
+        case TokenKind::FSMNCKeyword:
+        case TokenKind::GotoKeyword:
+        case TokenKind::MetaHDLKeyword:
+        case TokenKind::NonPortKeyword:
+        case TokenKind::RawCodeKeyword:
             return true;
         default:
             return false;
@@ -1306,6 +1320,7 @@ static bool isModuleCommonItem(SyntaxKind kind) {
         case SyntaxKind::MetaHDLParseStatement:
         case SyntaxKind::MetaHDLRawCode:
         case SyntaxKind::MetaHDLNonPortDeclaration:
+        case SyntaxKind::MetaHDLForcePortDeclaration:
             return true;
         default:
             return isModuleCommonDecl(kind);

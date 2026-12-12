@@ -86,6 +86,7 @@ bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
   using slang::syntax::SyntaxKind;
   switch (member.kind) {
     case SyntaxKind::PortDeclaration:
+    case SyntaxKind::MetaHDLForcePortDeclaration:
     case SyntaxKind::NetDeclaration:
     case SyntaxKind::ParameterDeclarationStatement:
     case SyntaxKind::MetaHDLNonPortDeclaration:

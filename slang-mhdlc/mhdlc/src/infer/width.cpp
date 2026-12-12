@@ -1141,6 +1141,21 @@ WidthExpr inferWidth(const ExpressionSyntax& expr, const Scope& scope,
   return widthImpl(expr, context);
 }
 
+WidthExpr packedDimensionsWidth(
+    const SyntaxList<VariableDimensionSyntax>& dimensions, const Scope& scope,
+    std::vector<Diagnostic>* diagnostics) {
+  WidthExpr total = WidthExpr::constant(1);
+  for (const VariableDimensionSyntax* dimension : dimensions) {
+    if (!dimension)
+      return WidthExpr::unknown();
+    const WidthExpr width = dimensionWidth(*dimension, scope, diagnostics);
+    if (width.isUnknown())
+      return WidthExpr::unknown();
+    total = WidthExpr::mul(std::move(total), width);
+  }
+  return total;
+}
+
 WidthExpr dimensionWidth(const VariableDimensionSyntax& dimension, const Scope& scope,
                          std::vector<Diagnostic>* diagnostics) {
   if (!dimension.specifier)
@@ -1363,15 +1378,15 @@ std::string simpleRangeText(const RangeSelectSyntax& range, const Scope& scope) 
 
 } // namespace
 
-std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
-  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
-  if (!dimensions || dimensions->empty())
+std::string declaredRangeText(const SyntaxList<VariableDimensionSyntax>& dimensions,
+                              const Scope& scope) {
+  if (dimensions.empty())
     return {};
 
   // Single-dimension declarations keep their historical spelling exactly;
   // indexed part-selects fall back to widthRangeText().
-  if (dimensions->size() == 1) {
-    const VariableDimensionSyntax* dimension = *dimensions->begin();
+  if (dimensions.size() == 1) {
+    const VariableDimensionSyntax* dimension = *dimensions.begin();
     if (!dimension || !dimension->specifier ||
         dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
       return {};
@@ -1385,7 +1400,7 @@ std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
   // Multi-dimensional packed arrays keep every dimension in source order,
   // joined the same way PortInfo.widthExpr stores IB packed arrays.
   std::string result;
-  for (const VariableDimensionSyntax* dimension : *dimensions) {
+  for (const VariableDimensionSyntax* dimension : dimensions) {
     if (!dimension || !dimension->specifier ||
         dimension->specifier->kind != SyntaxKind::RangeDimensionSpecifier)
       return {};
@@ -1405,6 +1420,13 @@ std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
     result += part;
   }
   return result;
+}
+
+std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
+  const SyntaxList<VariableDimensionSyntax>* dimensions = packedDimensionsOf(type);
+  if (!dimensions || dimensions->empty())
+    return {};
+  return declaredRangeText(*dimensions, scope);
 }
 
 std::string widthRangeText(const WidthExpr& widthBits) {

@@ -123,6 +123,18 @@ bool isUnsupportedDeclType(const slang::syntax::DataTypeSyntax& type);
 /// 1 -> "" (scalar), a symbolic W -> "W - 1:0". Unknown -> empty.
 std::string widthRangeText(const WidthExpr& widthBits);
 
+/// Bit width of a declaration's packed dimension list, e.g. `[2:0]` -> 3 and
+/// `[1:0][7:0]` -> 16. Returns Unknown when any dimension is unresolved.
+WidthExpr packedDimensionsWidth(
+    const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>& dimensions,
+    const Scope& scope, std::vector<Diagnostic>* diagnostics = nullptr);
+
+/// Declared packed range text (without brackets) of a dimension list, in source
+/// order and joined the same way as @c declaredRangeText(DataTypeSyntax).
+std::string declaredRangeText(
+    const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>& dimensions,
+    const Scope& scope);
+
 /// Declared packed range text (without brackets) of @a type, e.g. `[15:8]` ->
 /// "15:8", `[0:7]` -> "0:7", `[W-1:0]` -> "W - 1:0".
 ///

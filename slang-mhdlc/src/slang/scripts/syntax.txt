@@ -2245,8 +2245,13 @@ token endKeyword
 
 MetaHDLNonPortDeclaration base=Member
 token keyword
+list<VariableDimension> dimensions
 token name
 token semi
+
+MetaHDLForcePortDeclaration base=Member
+token forceKeyword
+PortDeclaration declaration
 
 MetaHDLInstanceItem final=false
 empty

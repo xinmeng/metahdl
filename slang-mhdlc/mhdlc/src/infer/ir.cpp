@@ -651,6 +651,13 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
       case SyntaxKind::PortDeclaration:
         addPortDeclaration(ir, member.as<PortDeclarationSyntax>(), db);
         return;
+      case SyntaxKind::MetaHDLForcePortDeclaration:
+        // `force input|output|inout ...;` keeps the direction and range of the
+        // wrapped port declaration; the enclosing module body gives it the same
+        // port treatment as an unforced declaration.
+        addPortDeclaration(
+            ir, *member.as<MetaHDLForcePortDeclarationSyntax>().declaration, db);
+        return;
       case SyntaxKind::DataDeclaration: {
         auto& decl = member.as<DataDeclarationSyntax>();
         if (isInstanceDeclaration(decl, db)) {
@@ -685,6 +692,8 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         info.name = std::string(decl.name.valueText());
         info.hasExplicitDirection = true;
         info.direction = PortDir::NonPort;
+        if (!decl.dimensions.empty())
+          info.packedDimensions = &decl.dimensions;
         info.member = &member;
         info.location = decl.name.location();
         ir.decls.push_back(std::move(info));
@@ -891,6 +900,8 @@ std::string_view generateKindLabel(const SyntaxNode& node) {
       return "rawcode";
     case SyntaxKind::MetaHDLNonPortDeclaration:
       return "nonport";
+    case SyntaxKind::MetaHDLForcePortDeclaration:
+      return "force port";
     case SyntaxKind::MetaHDLInstance:
       return "instance";
     default:
