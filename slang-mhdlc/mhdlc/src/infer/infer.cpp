@@ -137,9 +137,13 @@ struct WidthConstraint {
   /// `[1:0][2:0][3:0][4:0]` leaves `{4, 5}`). Used as the required shape of an
   /// undeclared RHS select base.
   std::optional<std::vector<WidthExpr>> lhsSelectedShape;
-  /// Set for constraints whose width is already known (instance ports and
-  /// explicit connection slices).
+  /// Set for constraints whose width is already known (instance ports).
   std::optional<WidthExpr> fixed;
+  /// Selected width of an explicit connection slice, e.g. `.o1(net[10:0])`.
+  /// Unlike @c fixed it never constrains a declared or select-shape base net to
+  /// the selected width: it is width evidence for an otherwise unconstrained
+  /// (undeclared) net only.
+  std::optional<WidthExpr> sliceWidth;
   /// Description used in conflict diagnostics; empty means an assignment.
   std::string source;
   slang::SourceLocation location;
@@ -1625,8 +1629,9 @@ std::vector<TentativeDecl> tentativeDeclarations(
 
 /// Builds the width constraints contributed by instance connections:
 /// a plain net takes the instantiated port's width (with parameter overrides
-/// substituted); an explicit slice keeps the slice's width and parameterizes
-/// nothing (manual modd example).
+/// substituted); an explicit slice contributes the selected width as evidence
+/// for an undeclared base net only, never as a fixed base-net width (manual
+/// modd example).
 std::vector<WidthConstraint> instanceWidthConstraints(
     const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
     const std::vector<ParamEnv>& instanceEnvs, std::vector<Diagnostic>& diagnostics) {
@@ -1689,7 +1694,10 @@ std::vector<WidthConstraint> instanceWidthConstraints(
 
       WidthConstraint constraint;
       constraint.targets.push_back(connection.netName);
-      constraint.fixed = std::move(width);
+      if (connection.explicitSlice)
+        constraint.sliceWidth = std::move(width);
+      else
+        constraint.fixed = std::move(width);
       constraint.source = "instance port '" + connection.portName + "'";
       constraint.location = connection.location;
       result.push_back(std::move(constraint));
@@ -1957,11 +1965,14 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       bool changed = false;
       constraintDiagnostics.clear();
       for (const auto& constraint : constraints) {
-        const WidthExpr rhs =
-            constraint.fixed
-                ? *constraint.fixed
-                : inferWidth(*constraint.rhs, *result.ir.moduleScope,
-                             constraintDiagnostics);
+        const WidthExpr rhs = [&]() {
+          if (constraint.fixed)
+            return *constraint.fixed;
+          if (constraint.sliceWidth)
+            return *constraint.sliceWidth;
+          return inferWidth(*constraint.rhs, *result.ir.moduleScope,
+                            constraintDiagnostics);
+        }();
         if (rhs.isUnknown())
           continue;
         for (const auto& name : constraint.targets) {
@@ -1971,6 +1982,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
           const bool fixed =
               explicitWidths.contains(name) || inferredShapes.contains(name);
           if (fixed) {
+            // An explicit slice selects part of the base net; the declared or
+            // select-shape width of the base stays authoritative.
+            if (constraint.sliceWidth)
+              continue;
             // The selected LHS slice is the assignment's real width; a plain
             // identifier and single-dimension selects keep the whole width.
             WidthExpr limit = it->second;
