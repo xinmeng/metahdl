@@ -293,6 +293,7 @@ struct InferredModule {
 /// instantiated module interfaces; missing modules produce a warning and are
 /// treated as opaque.
 InferredModule inferModule(const slang::syntax::MetaHDLModuleSyntax& unit,
-                           const std::string& moduleName, const mhdlc::ModuleDB& db);
+                           const std::string& moduleName, const mhdlc::ModuleDB& db,
+                           const PackageConstants* externalPackages = nullptr);
 
 } // namespace mhdlc::infer

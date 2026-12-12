@@ -191,6 +191,11 @@ private:
   std::unordered_set<std::string> knownInterfaces_;
   std::unordered_set<std::string> loadedSystemVerilog_;
   std::unordered_set<std::string> copiedSources_;
+  /// Package constants of successfully compiled files, in compilation order.
+  /// A later package definition shadows an earlier one; importing a package
+  /// that has not been compiled yet stays unresolved, matching IEEE 1800
+  /// compilation-order rules.
+  infer::PackageConstants packageConstants_;
   bool hadError_ = false;
   bool fatalWarning_ = false;
   bool exitRequested_ = false;
@@ -767,7 +772,8 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 
   infer::InferredModule inferred;
   try {
-    inferred = infer::inferModule(*unit, variables.modname, moduleDb_);
+    inferred = infer::inferModule(*unit, variables.modname, moduleDb_,
+                                  &packageConstants_);
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.infer", "inference failed for module '" + variables.modname +
@@ -802,6 +808,11 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     cache_[canonical] = ModuleCacheEntry{};
     return false;
   }
+
+  // The file compiled successfully, so its package definitions become visible
+  // to later files in this compilation.
+  for (auto& [name, constants] : infer::collectPackageConstants(*unit))
+    packageConstants_.insert_or_assign(std::move(name), std::move(constants));
 
   ModuleInterface iface = inferred.iface;
   iface.sourcePath = path;

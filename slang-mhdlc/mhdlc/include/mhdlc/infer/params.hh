@@ -36,16 +36,21 @@ private:
   std::map<std::string, WidthExpr> values_;
 };
 
-/// Symbolic environment of the module being inferred: every parameter maps to
-/// its own name, preserving parameterization (`[W-1:0]` stays `W`).
-ParamEnv moduleParamEnv(const ModuleIR& ir);
-
 /// Value parameters/localparams of every package declared in the same MetaHDL
 /// compilation unit, keyed by package name. Values are folded in declaration
 /// order; a non-constant initializer leaves the name unbound.
 using PackageConstants = std::map<std::string, ParamEnv>;
 PackageConstants collectPackageConstants(
     const slang::syntax::MetaHDLModuleSyntax& unit);
+
+/// Symbolic environment of the module being inferred: every parameter maps to
+/// its own name, preserving parameterization (`[W-1:0]` stays `W`).
+///
+/// @a externalPackages holds packages compiled before this file in the current
+/// compilation (file-list order). A package declared in this unit shadows an
+/// earlier external definition of the same name.
+ParamEnv moduleParamEnv(const ModuleIR& ir,
+                        const PackageConstants* externalPackages = nullptr);
 
 /// Builds the parameter environment of one instantiation.
 ///

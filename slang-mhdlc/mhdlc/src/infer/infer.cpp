@@ -1778,7 +1778,8 @@ const InferredPort* InferredModule::findPort(std::string_view name) const {
 }
 
 InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& moduleName,
-                           const ModuleDB& db) {
+                           const ModuleDB& db,
+                           const PackageConstants* externalPackages) {
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
 
@@ -1807,7 +1808,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // declaration is resolved: module-body typedef dimensions fold through the
   // same parameter bindings as every other width expression. The declared
   // widths are filled after the instance/interface tables are complete.
-  const ParamEnv moduleParams = moduleParamEnv(result.ir);
+  const ParamEnv moduleParams = moduleParamEnv(result.ir, externalPackages);
 
   // Phase A width table. Explicit declarations are fixed; implicit nets start
   // unresolved and are widened by assignments.
@@ -1820,12 +1821,15 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   std::map<std::string, std::vector<WidthExpr>> inferredShapes;
   std::map<std::string, std::string> inferredShapeTexts;
 
-  // Package constants of the same MetaHDL compilation unit answer `pkg::W`
-  // references in ranges and expressions. The lookup is installed before the
-  // declaration widths are computed so a scoped constant folds like an
-  // imported one; its scope is the whole width fixed point.
-  const PackageConstants scopedPackageConstants =
-      collectPackageConstants(*result.ir.syntax);
+  // Package constants compiled before this file answer `pkg::W` references;
+  // a package declared in this unit shadows an earlier definition. The lookup
+  // is installed before the declaration widths are computed so a scoped
+  // constant folds like an imported one; its scope is the whole width fixed
+  // point.
+  PackageConstants scopedPackageConstants =
+      externalPackages ? *externalPackages : PackageConstants{};
+  for (auto& [name, constants] : collectPackageConstants(*result.ir.syntax))
+    scopedPackageConstants.insert_or_assign(std::move(name), std::move(constants));
   SignalWidthLookup lookup(widths, moduleParams, inferredShapes, db,
                            scopedPackageConstants);
   result.ir.moduleScope->setWidthLookup(&lookup);

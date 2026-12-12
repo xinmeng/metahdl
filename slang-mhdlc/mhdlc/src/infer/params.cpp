@@ -420,7 +420,8 @@ std::optional<std::string> interfaceArrayRange(std::string_view rangeText,
   return result;
 }
 
-ParamEnv moduleParamEnv(const ModuleIR& ir) {
+ParamEnv moduleParamEnv(const ModuleIR& ir,
+                        const PackageConstants* externalPackages) {
   ParamEnv result;
   for (const auto& param : ir.params) {
     // Preserve the parameter name: the generated module keeps its symbolic
@@ -430,9 +431,13 @@ ParamEnv moduleParamEnv(const ModuleIR& ir) {
   if (!ir.syntax || !ir.moduleScope)
     return result;
 
-  // Same-compilation-unit packages are elaboration-time constants; imported
-  // names fold numerically but never replace a module parameter binding.
-  const PackageConstants packages = collectPackageConstants(*ir.syntax);
+  // Packages compiled earlier in this compilation are visible to the current
+  // scope; a definition in this unit shadows an earlier one. Imported names
+  // fold numerically but never replace a module parameter binding.
+  PackageConstants packages =
+      externalPackages ? *externalPackages : PackageConstants{};
+  for (auto& [name, constants] : collectPackageConstants(*ir.syntax))
+    packages.insert_or_assign(std::move(name), std::move(constants));
   applyPackageImports(*ir.syntax, *ir.moduleScope, packages, result);
   return result;
 }

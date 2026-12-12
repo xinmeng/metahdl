@@ -620,10 +620,14 @@ AnnotateMacros = 1 << 5
     当前文件的 package，因此跨文件 `import` 的常量不参与折叠，只报
     `mhdl::infer.unresolved-decl-width` 并在生成 SV 中保留原文（`~/tmp/
     private/pkgvis` 已用 package 先/后两种顺序验证，行为一致）。
-- [ ] 补跨文件 package 测试：package 在前时 import 应折叠（需按编译顺序
-  累积 package 常量表）；package 在后时按 IEEE 报未解析或给出明确诊断；
-  另测 package 成员未 import 时不可见、`pkg::NAME` 限定引用和 `$unit`
-  声明不跨文件可见。测试目录重组后放在 `parameter/` 或 `syntax/`。
+- [X] 补跨文件 package 支持与测试：driver 按文件列表顺序累积成功编译文件的
+  package 常量表，后续文件通过 `import` 或 `pkg::NAME` 折叠；包在后时保持
+  `mhdl::infer.unresolved-decl-width`，与 IEEE 编译顺序规则一致。导入方
+  package 未 import 时成员不可见、限定引用可解析、同文件 package 仍优先。
+  `.mhdl` 隐式模块把文件级声明都视作模块成员，因此 `$unit` 没有独立的
+  compilation-unit scope 可测，测试覆盖见 `driver/run_test.sh` 的
+  `sep_import/sep_qualified/sep_noimport/sep_late` 与
+  `[infer][params][package]`。测试目录重组后归入 `parameter/`。
 
 ** 测试目录重组（M2 开发任务完成后执行）
 把 `tests/slang-mhdlc` 按编译器功能领域重组成子目录，保留现有 runner：
