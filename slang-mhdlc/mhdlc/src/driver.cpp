@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -816,6 +817,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 }
 
 int Compiler::run() {
+  infer::resetConnectionRuleStats();
   indexSources();
   const std::vector<std::string> inputs = resolveInputs(expandFileLists());
   indexExplicitSources(inputs);
@@ -840,6 +842,16 @@ int Compiler::run() {
       continue;
     std::fprintf(stderr, "slang-mhdlc: unsupported source file '%s'\n", path.c_str());
     hadError_ = true;
+  }
+
+  // Opt-in work counters for the performance test. Normal runs are silent.
+  if (const char* enabled = std::getenv("MHDLC_CONNECTION_RULE_STATS");
+      enabled && *enabled) {
+    const infer::ConnectionRuleStats stats = infer::connectionRuleStats();
+    std::fprintf(stderr,
+                 "mhdlc: connection-rule-stats rules=%zu regex-compiles=%zu "
+                 "rule-applications=%zu\n",
+                 stats.rules, stats.regexCompiles, stats.applications);
   }
 
   if (exitRequested_ || hadError_ || fatalWarning_)

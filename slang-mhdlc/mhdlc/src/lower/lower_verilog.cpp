@@ -177,6 +177,12 @@ void scanVerilogSyntax(const SyntaxNode& node) {
     case SyntaxKind::CastExpression:
     case SyntaxKind::SignedCastExpression:
       unsupported("a type cast has no Verilog-2001 spelling", node.getFirstToken().location());
+    case SyntaxKind::MemberAccessExpression:
+      // A value member select (`s.field`) is a struct/union/class selector.
+      // Hierarchical references (`u.sig`) use ScopedName with a dot separator
+      // and stay legal Verilog, so they are not caught here.
+      unsupported("a member select has no Verilog-2001 spelling",
+                  node.getFirstToken().location());
     case SyntaxKind::UnbasedUnsizedLiteralExpression:
       unsupported("the unbased unsized literal '" +
                       std::string(node.getFirstToken().valueText()) +

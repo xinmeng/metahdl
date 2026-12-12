@@ -2277,3 +2277,148 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
 - golden：27/27 通过。
 - real-mhdl：37 ok / 38 error（不变），manifest 校验通过。
 - top-integration 95P：28 ok / 22 error（不变），无 ok 回退。
+
+* slang-mhdlc 编译器重写（M2）：R6 IB/连接规则性能基线与特性矩阵
+
+按 `docs/plans/2026-12-12-slang-mhdlc-m2-remaining.md` R6 实现：IB 大库
+header 解析基线、regex connrule 性能基线与 M2 特性矩阵可追溯性。
+
+** 实现与产品改动
+
+- 新增 git-ignored `tests/slang-mhdlc/perf/`（后续测试重组时整体迁入
+  `realproj/`）：
+  - `ib_library_bench.cpp`：递归遍历 IB root 下 `.sv/.svh/.v/.vh`，按
+    路径排序逐个调用 `parseIbFile`，输出 files/parsed/failed/modules/
+    interfaces/typedefs 计数；不输出绝对路径。
+  - `perf_run.cpp`：fork/exec 一个子进程，用 `wait4` 取 `ru_maxrss`，
+    输出 `wall_ms`、`peak_rss_kb`、`exit_status`、`timed_out`；硬超时
+    kill 子进程。macOS 字节→KB、Linux KB 统一。
+  - `run_test.sh`：两段基准 + 阈值 + SKIP；生成物在 `perf/sv`、日志在
+    `perf/log`，全部使用相对 `-mb ../top_integration/mhdl` 和 `-o sv`，
+    并检查生成文件不含 checkout/design root 绝对路径与 `` `line ``。
+- regex connrule：`net_graph.cpp` 把 `std::regex` 的构造从“每条连接”
+  提升为“每条规则一次”（`compileRegexRule`）；`applyRegexRule` 先
+  `regex_search(match_not_null)`，未命中直接返回，避免为绝大多数不匹配
+  连接构造替换字符串。规则/连接的应用顺序、空替换/数字替换/case marker
+  语义不变；非法规则的诊断仍逐连接报告。
+- 新增 `infer::ConnectionRuleStats` + `MHDLC_CONNECTION_RULE_STATS=1`：
+  driver 在进程结束前向 stderr 打印 `rules`、`regex-compiles`、
+  `rule-applications`。未设置环境变量时完全静默，正常输出不变。
+- `-verilog` fail-closed 补 `MemberAccessExpression`（如 `(i).lo`）：
+  Verilog-2001 没有 struct/class member select；`u.sig` 是 `ScopedName`
+  点分隔的层次引用，仍合法。裸 `i.lo` 在语法上是 `ScopedName`，base 未
+  解析时仍由 width inference 报 `mhdl::infer.m2-unsupported` warning；
+  本轮未把它提升为 fatal（见风险）。
+
+** 基线与阈值（2026-12-12，本机）
+
+IB 大库（DWC/PCIe `i_DWC_pcie_ctl_X16/src`）：
+
+| 项 | 值 |
+|---|---|
+| files / parsed / failed | 725 / 688 / 37 |
+| modules / interfaces / typedefs | 577 / 89 / 441 |
+| wall time | 14.9–16.5 s（多次运行） |
+| 峰值 RSS | 39–44.5 MB |
+| 断言上限 | wall ≤ 40 s（约 2.4–2.7x）、RSS ≤ 128 MB（约 2.9–3.3x） |
+
+37 个失败文件是 vendor package header 缺全局宏（`pex16_CX_NFUNC` 等），
+IB 解析器按 protected range 规则抛错；基准记录 `failed` 但不要求 0。
+`files ≥ 500`、`failed ≤ 20%`、`modules ≥ 100`、`interfaces ≥ 10`、
+`typedefs ≥ 100` 只保证输入仍是“大库”。
+
+regex connrule（95P 副本，外部 design root 仅用于 IB 解析）：
+
+| case | 文本规则 | 到达规则 | regex 编译 | 连接 | rule-applications | wall | RSS |
+|---|---|---|---|---|---|---|---|
+| `pcie_6P_1` | 93 | 61 | 54 | 4228 | 35617 | 0.44–0.84 s | 23 MB |
+| `pcie_6P_2` | 93 | 61 | 54 | 4228 | 35617 | 0.44–0.84 s | 23 MB |
+| `cmn700_ptwrp` | 1002 | 1002 | 1002 | 18777 | 18811913 | 14.3–14.9 s | 111–114 MB |
+| 合计 | 1188 | 1124 | 1110 | 27233 | 18883147 | 15.5 s | — |
+
+- `到达规则` 是实际执行到的规则（generate 分支只进入一个分支）；pcie
+  还含前缀规则（形如 `pe<loopvar>::_ +`），因此 `regex 编译 < 到达规则`。
+- 断言：每 case `regex-compiles ≤ rules`（确定性核心；per-connection
+  构造会变成 `regex-compiles == rule-applications`，约 1888 万）、
+  `rule-applications ≤ rules × connections`、文本规则 ≥ 50、
+  连接 > 0。
+- 时间上限：pcie 2 s/case（约 2.4–4.5x，case 太小，启动/缓存开销占比高）、
+  cmn700 40 s（约 2.7x）、三段合计 45 s；RSS 上限 pcie 64 MB、
+  cmn700 256 MB（约 2.3x）。
+- 修复前实测 `cmn700_ptwrp` 25.27 s；只提升 regex 构造后 15.83 s；
+  再加 `regex_search` 预筛后 14.65–14.9 s。去掉全部规则的同一文件
+  （scratch 副本）1.45 s，说明剩余时间主要是 1002×18777 次
+  `regex_search` 的线性成本，而不是“规则数 × 连接数”的构造爆炸。
+- pcie 修复前后热运行 wall 都在 0.48 s 左右（首次冷运行 0.84 s；应用量仅 3.5 万），
+  所以它的防回归依赖 `regex-compiles ≤ rules`，不依赖 wall clock。
+
+** SKIP 条件
+
+- DWC root：`DWC_SRC` 显式设置但不含 `pex16_DWC_pcie_ctl.sv` → 配置
+  错误退出 1；未设置且默认路径不存在 → 打印 `SKIP: DWC IB root not
+  found`，只跳过 IB 段。
+- connrule：`../top_integration/mhdl/95P` 或 `TOP_DESIGN_ROOT`（默认由
+  `.../top/mhdl/95P` 推三层）不存在 → 打印 `SKIP`，只跳过 connrule 段。
+- 两段都 SKIP 时 `perf` ctest 仍 exit 0；单段失败不影响另一段执行。
+
+** M2 特性矩阵（行 → 测试）
+
+| 行 | 正/负 | 测试位置（`tests/slang-mhdlc/`） | tag / runner |
+|---|---|---|---|
+| generate 常量 loop/if/case | 正 | `infer_generate_test.cpp`；`lower_generate_test.cpp` | `[infer][generate][nonport]` `[if]` `[case]` `[zero]` `[params]`；`[lower][generate]` `[if]` `[case]`；`infer-generate`、`lower-generate` |
+| generate 符号 loop/if/case | 正 | 同上 | `[infer][generate][symbolic]` `[infer][generate][if][nested]`；`[lower][generate][symbolic]` `[symbolic][case]`；`infer-generate`、`lower-generate` |
+| generate 错误 | 负 | `infer_generate_test.cpp` | `[infer][generate][negative]` `[case][negative]` `[symbolic][negative]`；`infer-generate` |
+| struct/typed 推断与互连 | 正 | `infer_direction_test.cpp`、`infer_width_test.cpp`、`lower_skeleton_test.cpp` | `[infer][direction][typed]`（8 例）、`[infer][width][struct][member]`、`[lower][skeleton][typed]`（12 例）、`[lower][skeleton][typed][struct]`；`infer-direction`、`infer-width`、`lower-skeleton`；`dwc` 的 `infer_struct_ports`/`infer_struct_in_out` |
+| struct/typed 诊断 | 负 | 同上 + `dwc/run_test.sh` | `[infer][direction][typed]`（plain logic/拼接/常量）、`[lower][skeleton][typed][struct][negative]`；`dwc` 的 `infer_struct_vectors` → `mhdl::infer.type-mismatch` |
+| MDA/多维 packed | 正 | `infer_width_test.cpp`、`infer_direction_test.cpp`、`lower_skeleton_test.cpp` | `[infer][width][mda]`（22 例）、`[infer][width][mda][shape]`、`[infer][width][typed][selector]`、`[infer][width][typed][mda]`、`[infer][direction][mda]`、`[lower][skeleton][typed][selector]`；`infer-width`、`infer-direction`、`lower-skeleton` |
+| MDA 诊断 | 负 | `infer_width_test.cpp` | `[infer][width][mda][conflict]`、`[infer][width][mda][shape]` 的负例、`[infer][width][typed][mda][negative]`、`[infer][width][typed]`；`infer-width` |
+| interface 推断/互连 | 正 | `infer_direction_test.cpp`、`lower_inst_test.cpp` | `[infer][direction][interface]`（12 例/77 断言）、`[lower][inst]`（28 例，interface 声明/参数/数组/提前声明）；`infer-direction`、`lower-inst`；`dwc` 的 `infer_if_ports`/`infer_if_explicit`（含 8 维折叠、modport 校验） |
+| interface 诊断 | 负 | 同上 + `dwc/run_test.sh` | `[infer][direction][interface]`（缺失/类型/modport/重名）、`[infer][direction][interface][array][negative]`、`[lower][inst]` 的数组冲突/标量混用/不可折叠；`dwc` 的 `neg_if_missing` → `mhdl::infer.unresolved-interface`、`neg_if_type` → `mhdl::infer.interface-type-mismatch` |
+| local typedef / typed net | 正 | `infer_width_test.cpp`、`infer_direction_test.cpp`、`lower_skeleton_test.cpp` | `[infer][width][local-typedef]`、`[infer][direction][typed][local-typedef]`、`[lower][skeleton][typed][local-typedef]`；`infer-width`、`infer-direction`、`lower-skeleton` |
+| local typedef / unknown type | 负 | `infer_width_test.cpp`、`lower_verilog_test.cpp` | `[infer][width][local-typedef]`、`[infer][width][typed]`、`[lower][verilog][local-typedef]`；`infer-width`、`lower-verilog` |
+| `-verilog` typed | 负 | `lower_verilog_test.cpp` | `[lower][verilog][typed]`（2 例）；`lower-verilog` |
+| `-verilog` struct | 负 | `lower_verilog_test.cpp` | `[lower][verilog][struct]`；`lower-verilog` |
+| `-verilog` interface | 负 | `lower_verilog_test.cpp` | `[lower][verilog][interface]`（2 例）；`lower-verilog` |
+| `-verilog` package | 负 | `lower_verilog_test.cpp` | `[lower][verilog][package]`（package/import/scoped name 3 例/17 断言）；`lower-verilog` |
+| `-verilog` cast | 负 | `lower_verilog_test.cpp` | `[lower][verilog][cast]`（1 例/6 断言）；`lower-verilog` |
+| `-verilog` aggregate | 负 | `lower_verilog_test.cpp` | `[lower][verilog][aggregate]`（1 例/6 断言）；`lower-verilog` |
+| `-verilog` local-typedef | 负 | `lower_verilog_test.cpp` | `[lower][verilog][local-typedef]`（2 例）；`lower-verilog` |
+| `-verilog` selector | 正/负 | `lower_verilog_test.cpp` | `[lower][verilog][selector]`（`(i).lo` 负例 + 合法 `i[3:0]` 正例，2 例/9 断言）；`lower-verilog` |
+| IB/connrule 性能基线 | 基准 | `perf/run_test.sh`、`perf/ib_library_bench.cpp`、`perf/perf_run.cpp` | `perf` |
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：通过，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：35/35 通过（新增
+  `perf`，29.8–30.5 s；全套 89.6–105 s）。
+- 单元：477 test cases / 4350 assertions 全绿。targeted：
+  `[infer][generate]` 32 例/473 断言、`[infer][direction][interface]`
+  12 例/77 断言、`[infer][width][typed]` 5 例/89 断言、
+  `[infer][width][mda]` 22 例/172 断言、`[lower][skeleton][typed]`
+  12 例/119 断言、`[lower][inst]` 28 例/189 断言、
+  `[lower][verilog]` 50 例/346 断言（package 3/17、cast 1/6、
+  aggregate 1/6、selector 2/9）。
+- `perf` 单跑：IB 725 文件/688 parsed/37 failed/577 module/89 iface/
+  441 typedef，14.9–16.5 s、39–44.5 MB；connrule 15.5 s、1124 规则/1110 regex
+  编译/27233 连接/18,883,147 次应用，`regex-compiles ≤ rules` 通过。
+- real-mhdl：75 files，37 ok / 38 error（不变），manifest 校验通过。
+- top-integration 95P：50 files，28 ok / 22 error（不变），manifest
+  校验通过；无 ok 回退。
+
+** 风险与后续
+
+- 两段基准都依赖外部 DWC/design root；缺失时分别 SKIP，没有外部 IP 的
+  checkout 仍可跑完整 ctest（perf 只打印 SKIP）。IB 计数和 connrule 连接数会随 vendor/95P
+  语料更新而变化，届时需重录基线；阈值保留 2–3x 余量。
+- `cmn700_ptwrp` 的 14.5 s 由 1888 万次 `regex_search` 主导，是线性
+  规则×连接成本；literal 前后缀预筛可再降，但本轮未做，避免改变规则
+  语义。防“按连接构造 regex”退化的确定性检查是 `regex-compiles ≤
+  rules`，不是 wall clock。
+- IB 基准对每个文件单独解析（不共享 SourceManager），37 个失败文件
+  是 vendor 宏缺失，属于基线而非产品回归；`failed ≤ 20%` 只防语料
+  异常。
+- 裸 `i.lo`（`ScopedName` 点分隔）在 base 类型未解析时仍是 warning +
+  原样输出；`(i).lo` 已 fail-closed。若后续把 named selector 的
+  unresolved 情况提升为 fatal，需要按 scope 区分 `u.sig` 层次引用。
+- `MHDLC_CONNECTION_RULE_STATS` 是 opt-in stderr 诊断；正常编译输出
+  不变。统计为进程级单线程计数，不支持并发 inference。

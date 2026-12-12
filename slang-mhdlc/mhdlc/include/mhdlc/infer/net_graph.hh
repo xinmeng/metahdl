@@ -81,6 +81,24 @@ struct TypeResult {
 std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const mhdlc::ModuleDB& db,
                                                std::vector<Diagnostic>& diagnostics);
 
+/// Cumulative connection-rule work of this process.
+///
+/// Used by the performance test (and `MHDLC_CONNECTION_RULE_STATS=1`) to make
+/// the rule-processing shape observable without changing normal output:
+/// `regexCompiles` must grow with the number of rules, never with
+/// rules x connections.
+struct ConnectionRuleStats {
+  /// Rule declarations applied (regex and prefix/suffix rules).
+  size_t rules = 0;
+  /// Successful regex compilations. One per regex rule, not per connection.
+  size_t regexCompiles = 0;
+  /// Rule x eligible-connection applications.
+  size_t applications = 0;
+};
+
+ConnectionRuleStats connectionRuleStats();
+void resetConnectionRuleStats();
+
 /// Unifies the types of typed instance ports and explicit declarations.
 ///
 /// An undeclared net adopts the type of the typed port it connects to; a net

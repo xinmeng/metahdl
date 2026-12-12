@@ -16,6 +16,8 @@ namespace {
 using namespace slang;
 using namespace slang::syntax;
 
+ConnectionRuleStats gConnectionRuleStats;
+
 const ModuleInterface* lookupModule(const ModuleDB& db, std::string_view name) {
   return const_cast<ModuleDB&>(db).find(name);
 }
@@ -217,79 +219,127 @@ std::string decodeCaseMarkers(std::string_view replaced) {
   return result;
 }
 
-void applyRegexRule(InstanceConnection& connection, std::string_view rule,
-                    std::vector<Diagnostic>& diagnostics) {
+/// Outcome of parsing one `s<delim>pattern<delim>replacement<delim>flags` rule.
+enum class RegexRuleStatus { Ok, BadRule, BadRegex };
+
+/// Parses and compiles a connection regex rule once per rule.
+///
+/// The regex is deliberately not built per connection: a large IP module can
+/// have thousands of ports and a top can apply hundreds of rules, so compiling
+/// here keeps the cost at rules + rule x connections instead of
+/// rules x connections regex compilations.
+RegexRuleStatus compileRegexRule(std::string_view rule, std::string& pattern,
+                                 std::string& encodedReplacement, std::regex& regex) {
   // Rules have the form s<delim>pattern<delim>replacement<delim>flags.
-  if (rule.size() < 4 || rule[0] != 's') {
-    diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.bad-connection-rule", "invalid connection regex rule '" +
-                                                std::string(rule) + "'"));
-    return;
-  }
+  if (rule.size() < 4 || rule[0] != 's')
+    return RegexRuleStatus::BadRule;
   const char delim = rule[1];
   const size_t patternEnd = rule.find(delim, 2);
-  if (patternEnd == std::string_view::npos) {
-    diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.bad-connection-rule", "invalid connection regex rule '" +
-                                                std::string(rule) + "'"));
-    return;
-  }
+  if (patternEnd == std::string_view::npos)
+    return RegexRuleStatus::BadRule;
   const size_t replacementEnd = rule.find(delim, patternEnd + 1);
-  const std::string pattern(rule.substr(2, patternEnd - 2));
+  pattern = std::string(rule.substr(2, patternEnd - 2));
   const std::string replacement =
       std::string(rule.substr(patternEnd + 1, replacementEnd == std::string_view::npos
                                                      ? std::string_view::npos
                                                      : replacementEnd - patternEnd - 1));
   try {
-    const std::regex regex(pattern);
-    // `match_not_null` keeps a rule like `s/(.*)/.../` from also replacing the
-    // empty match at the end of the name, which would append the replacement
-    // text a second time (legacy did the same).
-    const std::string expanded =
-        std::regex_replace(connection.netName, regex, encodeReplacement(replacement),
-                           std::regex_constants::match_not_null);
-    const std::string replaced = decodeCaseMarkers(expanded);
-    if (replaced.empty()) {
-      // Legacy drops the net when the rewrite is empty: the port stays
-      // unconnected.
-      connection.netName.clear();
-      connection.constantText.clear();
-      connection.plainNet = false;
-      connection.explicitSlice = false;
-      connection.unconnected = true;
-      return;
-    }
-    if (startsWithDigit(replaced)) {
-      // Legacy turns numeric results into constants instead of nets; keep the
-      // replaced text so lowering prints `.port(1'b0)` rather than losing the
-      // connection.
-      connection.netName.clear();
-      connection.constantText = replaced;
-      connection.plainNet = false;
-      connection.explicitSlice = false;
-      connection.unconnected = false;
-      return;
-    }
-    connection.netName = replaced;
-    connection.constantText.clear();
+    // `optimize` pays off because a rule is applied to every connection of an
+    // instance: a large IP module can have thousands of ports while a top has
+    // hundreds of rules.
+    regex = std::regex(pattern, std::regex_constants::optimize);
   }
   catch (const std::regex_error&) {
-    diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.bad-connection-rule", "invalid connection regex '" + pattern + "'",
-        connection.location));
+    return RegexRuleStatus::BadRegex;
   }
+  encodedReplacement = encodeReplacement(replacement);
+  return RegexRuleStatus::Ok;
+}
+
+void applyRegexRule(InstanceConnection& connection, const std::regex& regex,
+                    const std::string& encodedReplacement) {
+  // `match_not_null` keeps a rule like `s/(.*)/.../` from also replacing the
+  // empty match at the end of the name, which would append the replacement
+  // text a second time (legacy did the same).
+  // Most rules do not match most connection names on a large interface; the
+  // search avoids building a replacement string for every non-match.
+  if (!std::regex_search(connection.netName, regex,
+                         std::regex_constants::match_not_null))
+    return;
+  const std::string expanded =
+      std::regex_replace(connection.netName, regex, encodedReplacement,
+                         std::regex_constants::match_not_null);
+  const std::string replaced = decodeCaseMarkers(expanded);
+  if (replaced.empty()) {
+    // Legacy drops the net when the rewrite is empty: the port stays
+    // unconnected.
+    connection.netName.clear();
+    connection.constantText.clear();
+    connection.plainNet = false;
+    connection.explicitSlice = false;
+    connection.unconnected = true;
+    return;
+  }
+  if (startsWithDigit(replaced)) {
+    // Legacy turns numeric results into constants instead of nets; keep the
+    // replaced text so lowering prints `.port(1'b0)` rather than losing the
+    // connection.
+    connection.netName.clear();
+    connection.constantText = replaced;
+    connection.plainNet = false;
+    connection.explicitSlice = false;
+    connection.unconnected = false;
+    return;
+  }
+  connection.netName = replaced;
+  connection.constantText.clear();
 }
 
 void applyRule(std::vector<InstanceConnection>& connections,
                const MetaHDLConnectionRuleSyntax& rule,
                std::vector<Diagnostic>& diagnostics) {
+  ++gConnectionRuleStats.rules;
   if (rule.regex) {
     const std::string text = ruleText(rule.regex);
+    std::string pattern;
+    std::string encodedReplacement;
+    std::regex regex;
+    const RegexRuleStatus status =
+        compileRegexRule(text, pattern, encodedReplacement, regex);
+    if (status == RegexRuleStatus::Ok)
+      ++gConnectionRuleStats.regexCompiles;
     for (auto& connection : connections) {
       if (connection.unconnected || connection.netName.empty() ||
           connection.direction == PortDir::Interface)
         continue;
-      applyRegexRule(connection, text, diagnostics);
+      ++gConnectionRuleStats.applications;
+      // Invalid rules stay reported per connection, as before, but the
+      // pattern/compilation work is shared.
+      switch (status) {
+        case RegexRuleStatus::BadRule:
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.bad-connection-rule",
+              "invalid connection regex rule '" + text + "'"));
+          break;
+        case RegexRuleStatus::BadRegex:
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.bad-connection-rule",
+              "invalid connection regex '" + pattern + "'", connection.location));
+          break;
+        case RegexRuleStatus::Ok:
+          try {
+            applyRegexRule(connection, regex, encodedReplacement);
+          }
+          catch (const std::regex_error&) {
+            // Compilation succeeded, but a runtime complexity/stack error can
+            // still surface; report it at this connection and keep going like
+            // the per-connection implementation did.
+            diagnostics.push_back(Diagnostic::error(
+                "mhdl::infer.bad-connection-rule",
+                "invalid connection regex '" + pattern + "'", connection.location));
+          }
+          break;
+      }
     }
     return;
   }
@@ -299,12 +349,17 @@ void applyRule(std::vector<InstanceConnection>& connections,
     if (connection.unconnected || connection.netName.empty() ||
         connection.direction == PortDir::Interface)
       continue;
+    ++gConnectionRuleStats.applications;
     connection.netName = isPrefix ? affix + connection.netName
                                   : connection.netName + affix;
   }
 }
 
 } // namespace
+
+ConnectionRuleStats connectionRuleStats() { return gConnectionRuleStats; }
+
+void resetConnectionRuleStats() { gConnectionRuleStats = {}; }
 
 void NetGraph::addDriver(std::string_view name, SourceLocation location,
                          const void* site) {
