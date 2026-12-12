@@ -41,6 +41,18 @@ std::string_view directionKeyword(mhdlc::PortDir dir) {
   return "";
 }
 
+/// Appends a data port's unpacked dimensions after the port name. PortInfo
+/// stores the inner text without brackets, joined by `][` for multiple
+/// dimensions, so one bracket pair wraps the whole run (`[3:0][7:0]`). The
+/// packed range stays separate: the dimensions are storage shape, not width.
+void appendPortDimensions(std::string& text, const mhdlc::PortInfo& info) {
+  if (info.arrayDimExpr.empty())
+    return;
+  text += " [";
+  text += info.arrayDimExpr;
+  text += ']';
+}
+
 /// Forced width output must not turn an unresolved symbolic join into a bogus
 /// scalar range; such widths are a fatal inference diagnostic.
 std::string forcedRange(const infer::WidthExpr& width, bool force) {
@@ -94,6 +106,9 @@ std::string verilogPortDeclaration(const infer::InferredPort& port, const Option
   }
   text += ' ';
   text += info.name;
+  // A data-port unpacked dimension follows the name in both ANSI-style SV port
+  // declarations and Verilog-2001 non-ANSI port declarations.
+  appendPortDimensions(text, info);
   text += ';';
   return text;
 }
@@ -138,9 +153,12 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
   if (info.isTyped) {
     // A typed port is declared by its type name/text. Appending widthExpr
     // would declare a second packed dimension (`frame_s [32:0]`), and
-    // forceWidthOutput must not add `[0:0]` to a named type either.
+    // forceWidthOutput must not add `[0:0]` to a named type either. An
+    // unpacked declarator dimension is independent of the packed type width
+    // and stays after the name.
     text += ' ';
     text += info.name;
+    appendPortDimensions(text, info);
     text += ';';
     return text;
   }
@@ -154,6 +172,7 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
   }
   text += ' ';
   text += info.name;
+  appendPortDimensions(text, info);
   text += ';';
   return text;
 }

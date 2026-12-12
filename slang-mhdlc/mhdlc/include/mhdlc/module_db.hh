@@ -57,8 +57,16 @@ struct PortInfo {
   std::string typeName;    // typedef name; empty for inline types
   std::string typePackage; // package owning typeName
   IbTypeKind typeKind = IbTypeKind::Unknown;
-  /// Unpacked range inner text after the declarator, e.g. "P_TLPEL_COUNT_PER_Q-1:0".
+  /// Unpacked/declarator range inner text after the port name, without the
+  /// outer brackets: `P_TLPEL_COUNT_PER_Q-1:0`, `N:0`. Multiple simple
+  /// dimensions are joined by `][` (`3:0][7:0`), the same convention as
+  /// widthExpr; emission wraps the whole run in one bracket pair. Used by
+  /// interface ports (interface-instance array shape) and data ports (port
+  /// array shape). Empty when there is none.
   std::string arrayDimExpr;
+  /// True when the unpacked dimensions are unsupported (unsized/dynamic,
+  /// associative, queue, or a non-simple selector): no text is recorded and
+  /// consumers must not invent a shape.
   bool arrayDimUnknown = false;
 };
 

@@ -1019,31 +1019,40 @@ PortTypeMetadata resolvePortType(const SourceManager& sourceManager,
   return meta;
 }
 
-/// Unpacked dimension after a declarator: inner range text without brackets.
+/// Unpacked dimensions after a declarator: inner range text without brackets.
+///
+/// Multiple simple ranges join exactly like packed dimensions, e.g.
+/// `[3:0][7:0]` becomes `3:0][7:0`; emission wraps the whole run in one
+/// bracket pair. An unsupported dimension (unsized/dynamic, associative, ...)
+/// fails closed: no text is recorded and @a unknown is set.
 void unpackedDimensions(const SourceManager& sourceManager,
                         const SyntaxList<VariableDimensionSyntax>& dims,
                         std::string& expr, bool& unknown) {
   if (dims.empty())
     return;
-  if (dims.size() != 1) {
-    unknown = true;
-    return;
+  std::string joined;
+  for (const auto* dim : dims) {
+    if (!dim || !dim->specifier ||
+        dim->specifier->kind != SyntaxKind::RangeDimensionSpecifier) {
+      unknown = true;
+      return;
+    }
+    const SelectorSyntax* selector =
+        dim->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+    if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect) {
+      unknown = true;
+      return;
+    }
+    std::string text = stripWhitespace(rawText(sourceManager, *selector));
+    if (text.empty()) {
+      unknown = true;
+      return;
+    }
+    if (!joined.empty())
+      joined += "][";
+    joined += std::move(text);
   }
-  const auto* dim = *dims.begin();
-  if (!dim || !dim->specifier ||
-      dim->specifier->kind != SyntaxKind::RangeDimensionSpecifier) {
-    unknown = true;
-    return;
-  }
-  const SelectorSyntax* selector =
-      dim->specifier->as<RangeDimensionSpecifierSyntax>().selector;
-  if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect) {
-    unknown = true;
-    return;
-  }
-  expr = stripWhitespace(rawText(sourceManager, *selector));
-  if (expr.empty())
-    unknown = true;
+  expr = std::move(joined);
 }
 
 struct PortHeaderInfo {

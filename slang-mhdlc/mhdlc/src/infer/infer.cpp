@@ -68,6 +68,19 @@ slang::SourceLocation signalLocation(const DeclIR* decl, const NetGraph::Node* n
   return {};
 }
 
+/// Converts the bracket-inclusive declarator dimension text (`[N:0]`,
+/// `[3:0][7:0]`) from DeclIR to the PortInfo convention: inner text without the
+/// outer brackets, multiple dimensions joined by `][` (`N:0`, `3:0][7:0`), the
+/// same representation PortInfo.widthExpr uses for packed dimensions. Lowering
+/// wraps the whole run in one bracket pair.
+std::string portArrayDimExpr(std::string_view unpackedDimsText) {
+  if (unpackedDimsText.size() < 2 || unpackedDimsText.front() != '[' ||
+      unpackedDimsText.back() != ']')
+    return {};
+  std::string inner(unpackedDimsText.substr(1, unpackedDimsText.size() - 2));
+  return inner;
+}
+
 void appendDiagnostics(std::vector<Diagnostic>& destination,
                        const std::vector<Diagnostic>& source) {
   for (const auto& diagnostic : source) {
@@ -2331,6 +2344,13 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       else if (decl->type) {
         port.info.typeText = portTypeText(*decl->type);
       }
+    }
+    // Unpacked dimensions are storage shape: they stay after the port name and
+    // never fold into widthExpr (the element width). Text that cannot be
+    // preserved verbatim fails closed instead of being emitted as a scalar.
+    if (!signal.unpackedDimsText.empty()) {
+      port.info.arrayDimExpr = portArrayDimExpr(signal.unpackedDimsText);
+      port.info.arrayDimUnknown = port.info.arrayDimExpr.empty();
     }
     result.iface.ports.push_back(port.info);
     result.ports.push_back(std::move(port));

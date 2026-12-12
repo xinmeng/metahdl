@@ -347,12 +347,8 @@ void validateVerilogDeclarations(const infer::InferredModule& inferred) {
                   decl->location);
     }
     if (decl && decl->declarator) {
-      if (!decl->declarator->dimensions.empty()) {
-        unsupported("signal '" + signal.name +
-                        "' has unpacked dimensions that Verilog-2001 cannot represent "
-                        "in this declaration",
-                    decl->location);
-      }
+      // Unpacked declarator dimensions are preserved verbatim after the name
+      // (M2-B); only the initializer and type forms stay unsupported.
       if (decl->declarator->initializer) {
         unsupported("signal '" + signal.name +
                         "' has a declaration initializer; initialized declarations are "
