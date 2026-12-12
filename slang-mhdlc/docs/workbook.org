@@ -605,6 +605,9 @@ AnnotateMacros = 1 << 5
   中 `pcie*.mhdl`、`cmn700_ptwrp.mhdl` 等大量 `s/pattern/replacement/` 规则
   测试编译性能，统计规则数/连接数、wall time 与峰值内存，确认没有
   “规则数 × 连接数”异常退化，并补充可重复的基准或阈值检查。
+- [ ] 检查一次编译中，定义在单独文件里的 package 是否按 SV IEEE 规范
+  全局可见（不依赖 include 顺序或同一 compilation unit）；核对 liblist/
+  filelist、编译单元边界和 `$unit` 作用域行为，并补相应测试。
 
 ** 测试目录重组（M2 开发任务完成后执行）
 把 `tests/slang-mhdlc` 按编译器功能领域重组成子目录，保留现有 runner：
