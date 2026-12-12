@@ -194,7 +194,9 @@ struct GenerateIterationScope {
 
 /// Everything the generate inference needs from the module pipeline.
 struct GenerateInferenceContext {
-  const ModuleIR& module;
+  /// The module IR under inference. Inference annotates planned constant loops
+  /// (`GenerateNodeIR::planned`) in place.
+  ModuleIR& module;
   const ParamEnv& params;
   const ModuleDB& db;
   NetGraph& graph;
@@ -218,9 +220,9 @@ struct GenerateInferenceContext {
 /// constructs are skipped, so the historical pass-through output/net graph is
 /// unchanged. Outer-net edges and width constraints are merged into
 /// @c context.graph / @c context.constraints; local names never reach the
-/// module IR.
+/// module IR. Planned loops are annotated in place for lowering.
 std::vector<InferredGenerate> inferGenerateLoops(
-    const ModuleIR& ir, GenerateInferenceContext& context);
+    ModuleIR& ir, GenerateInferenceContext& context);
 
 /// Statistics about the slang type oracle (Phase B) round trips.
 struct InferenceStats {
@@ -254,9 +256,10 @@ struct InferredModule {
   std::vector<InferredInterfaceInstance> interfaceInstances;
   /// Checked FSM blocks, in source order.
   std::vector<FsmInfo> fsms;
-  /// Constant generate-loop iterations, in source order (M2 A2). Nothing is
-  /// emitted from these results yet: `collectGenerateDiagnostics` still fails
-  /// active constructs closed until lowering lands in A3.
+  /// Constant generate-loop iterations, in source order (M2 A2). Lowering
+  /// synthesizes every `GenerateNodeIR::planned` loop from these results at the
+  /// original member slot (M2 A3); the local names stay as written and
+  /// @c generateSubst maps them to their output identity.
   std::vector<InferredGenerate> generates;
   /// Structured diagnostics, sorted by source location. Inference never throws
   /// for user errors; callers decide how to report them.

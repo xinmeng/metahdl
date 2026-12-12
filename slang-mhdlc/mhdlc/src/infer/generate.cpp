@@ -233,6 +233,34 @@ bool hasExplicitWidth(const DeclIR& decl) {
   return true;
 }
 
+/// Base identifier of an lvalue (`q`, `q[0]`, `q.field`), or an empty string
+/// for every other expression. Mirrors the net-graph lvalue walk.
+std::string lvalueBaseName(const ExpressionSyntax& expr) {
+  switch (expr.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::IdentifierSelectName:
+      return std::string(
+          expr.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    case SyntaxKind::ElementSelectExpression:
+      return lvalueBaseName(
+          *expr.as<ElementSelectExpressionSyntax>().left);
+    case SyntaxKind::MemberAccessExpression:
+      return lvalueBaseName(*expr.as<MemberAccessExpressionSyntax>().left);
+    case SyntaxKind::ParenthesizedExpression:
+      return lvalueBaseName(
+          *expr.as<ParenthesizedExpressionSyntax>().expression);
+    case SyntaxKind::ScopedName: {
+      auto& scoped = expr.as<ScopedNameSyntax>();
+      if (scoped.separator.kind == slang::parsing::TokenKind::Dot)
+        return lvalueBaseName(*scoped.left);
+      return {};
+    }
+    default:
+      return {};
+  }
+}
+
 /// A local-generated name (a synthesized `nonport` or a MetaHDL instance) must
 /// be parameterized by the loops enclosing it; A2 never invents an implicit
 /// subscript.
@@ -399,13 +427,13 @@ InferredInstance makeLocalInstance(const ResolvedInstance& resolved,
   return instance;
 }
 
-void walkConstruct(const GenerateNodeIR& node, const GenerateSubst& parentSubst,
+void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    const Scope& parentScope, const ParamEnv& parentParams,
                    GenerateInferenceContext& context,
                    std::vector<InferredGenerate>& out, bool forced);
 
 /// Builds and infers one iteration of a constant loop.
-void inferIteration(const ModuleIR& module, const GenerateNodeIR& node,
+void inferIteration(ModuleIR& module, GenerateNodeIR& node,
                     const GenerateScopeIR& branch, const GeneratePlan& plan,
                     size_t iteration, int64_t value, const GenerateSubst& parentSubst,
                     const Scope& parentScope, const ParamEnv& parentParams,
@@ -469,6 +497,21 @@ void inferIteration(const ModuleIR& module, const GenerateNodeIR& node,
                        subst, context.diagnostics);
   }
 
+  // A name written by an ff target or an instance connection that is neither
+  // declared in this iteration nor known at module level gets no module-level
+  // storage: inside a constant loop its identity must come from the genvars.
+  // Register such a name as an implicit local signal so it is declared in the
+  // iteration block and never leaks into the module port list.
+  std::set<std::string> localNames;
+  for (const DeclIR& decl : branch.decls)
+    localNames.insert(decl.name);
+  std::map<std::string, slang::SourceLocation> implicitLocals;
+
+  const auto moduleLevelName = [&](std::string_view name) {
+    return module.moduleScope &&
+           module.moduleScope->resolve(name) != NameClass::Unknown;
+  };
+
   // The local ModuleIR owns the iteration scope only while the walk runs; it
   // is handed back to the iteration environment at the end so late constraint
   // evaluation still sees a live scope.
@@ -484,6 +527,38 @@ void inferIteration(const ModuleIR& module, const GenerateNodeIR& node,
     }
   } restore{*state, local};
   Scope& localScope = *local.moduleScope;
+
+  const auto addImplicitLocal = [&](const std::string& name,
+                                    slang::SourceLocation location) {
+    if (name.empty() || localNames.contains(name) || moduleLevelName(name))
+      return;
+    if (!state->widths.contains(name)) {
+      localScope.addSignal(name, nullptr);
+      state->widths.emplace(name, WidthExpr::unknown());
+      context.generatedNames.insert(name);
+    }
+    localNames.insert(name);
+    implicitLocals.emplace(name, location);
+  };
+
+  for (const BlockIR& block : branch.blocks) {
+    if (block.kind != BlockIR::Kind::FF || !block.syntax)
+      continue;
+    for (const auto* item : block.syntax->as<MetaHDLFFStatementSyntax>().items) {
+      if (!item || !item->target)
+        continue;
+      const std::string base = lvalueBaseName(*item->target);
+      if (base.empty() || localNames.contains(base) || moduleLevelName(base))
+        continue;
+      if (!subst.owns(base)) {
+        checkGeneratedName(base, node.genvarName,
+                           item->target->getFirstToken().location(), subst,
+                           context.diagnostics);
+        continue;
+      }
+      addImplicitLocal(base, item->target->getFirstToken().location());
+    }
+  }
 
   local.decls = branch.decls;
   local.params = branch.params;
@@ -531,6 +606,19 @@ void inferIteration(const ModuleIR& module, const GenerateNodeIR& node,
 
   const std::vector<ResolvedInstance> resolved =
       resolveInstances(local, context.db, context.diagnostics);
+  // Instance connection nets parameterized by the enclosing loop are implicit
+  // locals as well; an unparameterized connection keeps the historical outer
+  // net behavior (for example an explicit `.o1(gen_out)`).
+  for (const ResolvedInstance& instance : resolved) {
+    for (const InstanceConnection& connection : instance.connections) {
+      if (connection.netName.empty() || connection.isInterface)
+        continue;
+      if (!subst.owns(connection.netName))
+        continue;
+      addImplicitLocal(connection.netName, connection.location);
+    }
+  }
+
   std::vector<ParamEnv> instanceEnvs;
   instanceEnvs.reserve(resolved.size());
   for (const ResolvedInstance& instance : resolved) {
@@ -612,6 +700,17 @@ void inferIteration(const ModuleIR& module, const GenerateNodeIR& node,
                                             localGraph, localProceduralSites, node,
                                             iteration, subst));
   }
+  for (const auto& [name, location] : implicitLocals) {
+    DeclIR synthetic;
+    synthetic.kind = DeclIR::Kind::NonPort;
+    synthetic.name = name;
+    synthetic.direction = mhdlc::PortDir::NonPort;
+    synthetic.inGenerate = true;
+    synthetic.location = location;
+    entry.signals.push_back(makeLocalSignal(synthetic, *state, localScope, types,
+                                            localGraph, localProceduralSites, node,
+                                            iteration, subst));
+  }
   std::sort(entry.signals.begin(), entry.signals.end(),
             [](const InferredSignal& lhs, const InferredSignal& rhs) {
               return lhs.name < rhs.name;
@@ -644,7 +743,7 @@ void inferIteration(const ModuleIR& module, const GenerateNodeIR& node,
   }
 }
 
-void walkConstruct(const GenerateNodeIR& node, const GenerateSubst& parentSubst,
+void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    const Scope& parentScope, const ParamEnv& parentParams,
                    GenerateInferenceContext& context,
                    std::vector<InferredGenerate>& out, bool forced) {
@@ -666,7 +765,14 @@ void walkConstruct(const GenerateNodeIR& node, const GenerateSubst& parentSubst,
     case GenerateKind::Loop: {
       const GeneratePlan plan =
           planGenerate(node, parentScope, context.diagnostics);
-      if (plan.mode != GeneratePlan::Mode::ConstLoop || plan.values.empty())
+      if (plan.mode != GeneratePlan::Mode::ConstLoop)
+        return;
+      // A constant loop is fully planned even when it is zero-trip: lowering
+      // replaces the construct (possibly with nothing) instead of printing the
+      // original `for` header.
+      node.planned = true;
+      node.plannedIterations = plan.values.size();
+      if (plan.values.empty())
         return;
       if (node.branches.empty())
         return;
@@ -1085,12 +1191,271 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
 }
 
 std::vector<InferredGenerate> inferGenerateLoops(
-    const ModuleIR& ir, GenerateInferenceContext& context) {
+    ModuleIR& ir, GenerateInferenceContext& context) {
   std::vector<InferredGenerate> result;
   for (const GenerateMemberIR& member : ir.body) {
     if (member.node)
       walkConstruct(*member.node, GenerateSubst(), *ir.moduleScope, context.params,
                     context, result, /* forced */ false);
+  }
+  return result;
+}
+
+namespace {
+
+/// Label used in `generate-unsupported` diagnostics for a member lowering
+/// cannot synthesize. Empty for a member that is printed as pass-through.
+std::string_view lowerGapLabel(const GenerateMemberIR& member) {
+  if (!member.syntax)
+    return {};
+  switch (member.syntax->kind) {
+    case SyntaxKind::MetaHDLFFStatement:
+      return "ff";
+    case SyntaxKind::MetaHDLFSMStatement:
+      return "fsm";
+    case SyntaxKind::MetaHDLFSMNCStatement:
+      return "fsm_nc";
+    case SyntaxKind::MetaHDLControlStatement:
+      return "metahdl control";
+    case SyntaxKind::MetaHDLMessageStatement:
+      return "metahdl message";
+    case SyntaxKind::MetaHDLExitStatement:
+      return "metahdl exit";
+    case SyntaxKind::MetaHDLParseStatement:
+      return "metahdl parse";
+    case SyntaxKind::MetaHDLRawCode:
+      return "rawcode";
+    case SyntaxKind::MetaHDLNonPortDeclaration:
+      return "nonport";
+    case SyntaxKind::MetaHDLForcePortDeclaration:
+      return "force port";
+    case SyntaxKind::PortDeclaration:
+      return "port declaration";
+    case SyntaxKind::MetaHDLInstance:
+      return "instance";
+    case SyntaxKind::FunctionDeclaration:
+    case SyntaxKind::TaskDeclaration:
+      return "subroutine";
+    default:
+      break;
+  }
+  // `moda u;` is a data declaration in the CST whose type names a module.
+  if (member.kind == GenerateMemberIR::Kind::Instance && member.containsMetaHDL)
+    return "instance";
+  return {};
+}
+
+GenerateGap makeGap(const GenerateMemberIR& member, std::string label) {
+  GenerateGap gap;
+  gap.member = member.syntax;
+  gap.label = std::move(label);
+  return gap;
+}
+
+bool scopeLowerable(const GenerateScopeIR& scope, bool loopBody, GenerateGap& gap);
+
+/// Checks a nested construct printed or expanded inside an enclosing scope.
+bool nestedLowerable(const GenerateMemberIR& member, GenerateGap& gap) {
+  const GenerateNodeIR& nested = *member.node;
+  if (nested.kind == GenerateKind::Region) {
+    for (const GenerateBranchIR& branch : nested.branches) {
+      if (!scopeLowerable(branch.scope, /* loopBody */ false, gap))
+        return false;
+    }
+    return true;
+  }
+  if (nested.kind == GenerateKind::Loop && nested.planned) {
+    for (const GenerateBranchIR& branch : nested.branches) {
+      if (!scopeLowerable(branch.scope, /* loopBody */ true, gap))
+        return false;
+    }
+    return true;
+  }
+  // An unplanned loop or an active if/case cannot be unrolled; a pure
+  // SystemVerilog construct is printed with substitution.
+  if (nested.containsMetaHDL) {
+    gap = makeGap(member, nested.kind == GenerateKind::Loop ? "loop"
+                             : nested.kind == GenerateKind::If ? "if"
+                                                               : "case");
+    return false;
+  }
+  return true;
+}
+
+bool memberLowerable(const GenerateMemberIR& member, bool loopBody,
+                     GenerateGap& gap) {
+  if (member.node)
+    return nestedLowerable(member, gap);
+  if (!member.syntax)
+    return true;
+  switch (member.kind) {
+    case GenerateMemberIR::Kind::Verbatim:
+    case GenerateMemberIR::Kind::Parameter:
+      return true;
+    case GenerateMemberIR::Kind::Decl:
+      switch (member.syntax->kind) {
+        case SyntaxKind::PortDeclaration:
+        case SyntaxKind::MetaHDLForcePortDeclaration:
+          gap = makeGap(member, "port declaration");
+          return false;
+        case SyntaxKind::MetaHDLNonPortDeclaration:
+          if (!loopBody) {
+            gap = makeGap(member, "nonport");
+            return false;
+          }
+          return true;
+        case SyntaxKind::DataDeclaration:
+          // A module/`moda` instance is inferred only inside a loop branch.
+          if (member.containsMetaHDL && !loopBody) {
+            gap = makeGap(member, "instance");
+            return false;
+          }
+          return true;
+        default:
+          return true;
+      }
+    case GenerateMemberIR::Kind::Instance:
+      if (member.containsMetaHDL && !loopBody) {
+        gap = makeGap(member, "instance");
+        return false;
+      }
+      return true;
+    case GenerateMemberIR::Kind::Block:
+      switch (member.syntax->kind) {
+        case SyntaxKind::MetaHDLRawCode:
+          gap = makeGap(member, "rawcode");
+          return false;
+        case SyntaxKind::MetaHDLControlStatement:
+          gap = makeGap(member, "metahdl control");
+          return false;
+        case SyntaxKind::MetaHDLMessageStatement:
+          gap = makeGap(member, "metahdl message");
+          return false;
+        case SyntaxKind::MetaHDLExitStatement:
+          gap = makeGap(member, "metahdl exit");
+          return false;
+        case SyntaxKind::MetaHDLParseStatement:
+          gap = makeGap(member, "metahdl parse");
+          return false;
+        case SyntaxKind::MetaHDLFFStatement:
+        case SyntaxKind::MetaHDLFSMStatement:
+        case SyntaxKind::MetaHDLFSMNCStatement:
+          // ff/fsm blocks are synthesized only in an inferred loop branch.
+          if (!loopBody) {
+            gap = makeGap(member, std::string(lowerGapLabel(member)));
+            return false;
+          }
+          return true;
+        default:
+          return true;
+      }
+    case GenerateMemberIR::Kind::Subroutine:
+      gap = makeGap(member, "subroutine");
+      return false;
+    case GenerateMemberIR::Kind::Nested:
+      return false;
+  }
+  return false;
+}
+
+/// Checks every member of @a scope. An interface instance is always a gap:
+/// inference does not model it inside a generate iteration.
+bool scopeLowerable(const GenerateScopeIR& scope, bool loopBody, GenerateGap& gap) {
+  if (scope.interfaceInstance) {
+    gap.member = scope.interfaceInstance;
+    gap.label = "interface instance";
+    return false;
+  }
+  for (const GenerateMemberIR& member : scope.members) {
+    if (!memberLowerable(member, loopBody, gap))
+      return false;
+  }
+  return true;
+}
+
+bool nodeLowerable(const GenerateNodeIR& node, GenerateGap& gap) {
+  switch (node.kind) {
+    case GenerateKind::Loop:
+      if (!node.planned) {
+        gap.member = node.syntax;
+        gap.label = "loop";
+        return false;
+      }
+      break;
+    case GenerateKind::Region:
+      break;
+    case GenerateKind::If:
+    case GenerateKind::Case:
+      // A pure SystemVerilog if/case is printed with substitution; an active
+      // one needs constant branch selection, which is a later task.
+      if (node.containsMetaHDL) {
+        gap.member = node.syntax;
+        gap.label = node.kind == GenerateKind::If ? "if" : "case";
+        return false;
+      }
+      return true;
+  }
+  const bool loopBody = node.kind == GenerateKind::Loop;
+  for (const GenerateBranchIR& branch : node.branches) {
+    if (!scopeLowerable(branch.scope, loopBody, gap))
+      return false;
+  }
+  return true;
+}
+
+void appendGenerateUnsupported(const GenerateMemberIR& member, std::string_view label,
+                               std::vector<Diagnostic>& diagnostics) {
+  diagnostics.push_back(Diagnostic::error(
+      "mhdl::infer.generate-unsupported",
+      "MetaHDL '" + std::string(label) +
+          "' inside a generate region is not supported in M1; deferred to M2",
+      member.syntax->getFirstToken().location()));
+}
+
+void walkGapScope(const GenerateScopeIR& scope, std::vector<Diagnostic>& diagnostics);
+
+void walkGapNode(const GenerateNodeIR& node, std::vector<Diagnostic>& diagnostics) {
+  if (generateNodeLowerable(node))
+    return;
+  for (const GenerateBranchIR& branch : node.branches)
+    walkGapScope(branch.scope, diagnostics);
+}
+
+void walkGapScope(const GenerateScopeIR& scope, std::vector<Diagnostic>& diagnostics) {
+  for (const GenerateMemberIR& member : scope.members) {
+    if (!member.syntax)
+      continue;
+    std::string_view label = lowerGapLabel(member);
+    if (label.empty() && scope.interfaceInstance == member.syntax)
+      label = "interface instance";
+    if (!label.empty()) {
+      appendGenerateUnsupported(member, label, diagnostics);
+      continue;
+    }
+    if (member.node)
+      walkGapNode(*member.node, diagnostics);
+  }
+}
+
+} // namespace
+
+std::optional<GenerateGap> findGenerateGap(const GenerateNodeIR& node) {
+  GenerateGap gap;
+  if (nodeLowerable(node, gap))
+    return std::nullopt;
+  return gap;
+}
+
+bool generateNodeLowerable(const GenerateNodeIR& node) {
+  GenerateGap gap;
+  return nodeLowerable(node, gap);
+}
+
+std::vector<Diagnostic> collectGenerateGaps(const ModuleIR& ir) {
+  std::vector<Diagnostic> result;
+  for (const GenerateMemberIR& member : ir.body) {
+    if (member.node)
+      walkGapNode(*member.node, result);
   }
   return result;
 }

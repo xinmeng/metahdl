@@ -72,6 +72,19 @@ bool isInstanceDeclaration(const DataDeclarationSyntax& decl, const ModuleDB& db
   return false;
 }
 
+/// Type name of a single-declarator `Type name;` declaration, or an empty view
+/// for every other declaration form.
+std::string_view namedTypeName(const DataDeclarationSyntax& decl) {
+  if (!decl.modifiers.empty() || decl.declarators.size() != 1)
+    return {};
+  if (!decl.type || decl.type->kind != SyntaxKind::NamedType)
+    return {};
+  auto& named = decl.type->as<NamedTypeSyntax>();
+  if (named.name->kind != SyntaxKind::IdentifierName)
+    return {};
+  return named.name->as<IdentifierNameSyntax>().identifier.valueText();
+}
+
 const SyntaxNode* caseItemClause(const CaseItemSyntax& item) {
   switch (item.kind) {
     case SyntaxKind::StandardCaseItem:
@@ -1242,6 +1255,13 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db) {
           scope.instances.push_back(std::move(instance));
           break;
         }
+        // Inference has no model for an interface instance inside a generate
+        // iteration; remember the first one so lowering can fail closed with a
+        // precise diagnostic instead of emitting a plain net declaration.
+        const std::string_view typeName = namedTypeName(decl);
+        if (!typeName.empty() && scope.interfaceInstance == nullptr &&
+            db.findInterface(typeName) != nullptr)
+          scope.interfaceInstance = member.syntax;
         appendDeclarators(scope.decls, DeclIR::Kind::Data, *member.syntax, decl.type,
                           decl.declarators, /* isPort */ false,
                           /* hasDirection */ false, PortDir::NonPort, db,

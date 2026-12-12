@@ -95,4 +95,44 @@ struct GeneratePlan {
 GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
                           std::vector<Diagnostic>& diagnostics);
 
+/// One member of an active generate construct that task A3 cannot lower.
+struct GenerateGap {
+  /// Offending member; null when @a node itself is the unsupported construct
+  /// (a symbolic loop or an `if`/`case` branch).
+  const slang::syntax::MemberSyntax* member = nullptr;
+  /// Short member label used in the diagnostic (`rawcode`, `instance`, ...).
+  std::string label;
+};
+
+/// Returns the first reason @a node cannot be synthesized by lowering.
+///
+/// A construct is lowerable when lowering can replace it at its original
+/// member slot without emitting invalid SystemVerilog:
+///
+/// - a constant `for` generate loop with a complete iteration plan
+///   (`GenerateNodeIR::planned`, including a zero-trip loop) whose members are
+///   all declarations, pass-through SystemVerilog members, inferred ff/fsm
+///   blocks, inferred MetaHDL instances, local parameters, or nested lowerable
+///   loops;
+/// - a `generate ... endgenerate` region whose members are all lowerable or
+///   pure SystemVerilog pass-through;
+/// - a pure SystemVerilog `if`/`case` construct printed with substitution.
+///
+/// Rawcode, `metahdl` control/message/exit/parse statements, port declarations,
+/// subroutines, interface instances, symbolic loops and `if`/`case` constructs
+/// that contain MetaHDL keep the surrounding construct fail-closed.
+std::optional<GenerateGap> findGenerateGap(const GenerateNodeIR& node);
+
+/// True when lowering synthesizes @a node instead of printing it as-is.
+bool generateNodeLowerable(const GenerateNodeIR& node);
+
+/// Collects the fail-closed diagnostics of every generate construct that
+/// lowering will not synthesize.
+///
+/// This replaces the blanket `collectGenerateDiagnostics` walk for
+/// `inferModule`: a lowerable construct contributes no diagnostic (A3 lowers
+/// it), every other active construct keeps reporting its MetaHDL members as
+/// `mhdl::infer.generate-unsupported`, in source order.
+std::vector<Diagnostic> collectGenerateGaps(const ModuleIR& ir);
+
 } // namespace mhdlc::infer

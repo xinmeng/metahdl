@@ -71,15 +71,16 @@ std::string renameBase(std::string_view text, std::string_view netName) {
 }
 
 /// Prints one expanded connection expression.
-std::string connectionExpression(const infer::InstanceConnection& connection) {
+std::string connectionExpression(const infer::InstanceConnection& connection,
+                                 const EmitContext& ctx) {
   // A numeric regex replacement is a constant connection; W3 carries the
   // replaced literal text because legacy mhdlc prints the literal itself.
   if (!connection.constantText.empty())
     return connection.constantText;
   if (!connection.expr)
-    return connection.netName;
+    return mapGeneratedName(ctx, connection.netName);
 
-  const std::string text = expressionText(*connection.expr);
+  const std::string text = generatedExpressionText(*connection.expr, ctx);
   if (connection.netName.empty()) {
     // A regex rule can rewrite a plain net to an empty name; W3 represents
     // that as an unconnected port. Literal and non-lvalue expressions are
@@ -88,16 +89,18 @@ std::string connectionExpression(const infer::InstanceConnection& connection) {
       return {};
     return text;
   }
-  if (text == connection.netName)
+  const std::string netName = mapGeneratedName(ctx, connection.netName);
+  if (text == netName)
     return text;
-  return renameBase(text, connection.netName);
+  return renameBase(text, netName);
 }
 
 /// Prints the parameter override list in CST order. Named overrides print as
 /// `.P(expr)`; MetaHDL's `P = expr` spelling is a named override and is
 /// normalized to the same form. Ordered overrides keep their positional form.
 std::string parameterOverrides(
-    const slang::syntax::ParameterValueAssignmentSyntax* parameters) {
+    const slang::syntax::ParameterValueAssignmentSyntax* parameters,
+    const EmitContext& ctx) {
   if (!parameters)
     return {};
 
@@ -111,7 +114,7 @@ std::string parameterOverrides(
       part += named.name.valueText();
       part += '(';
       if (named.expr)
-        part += expressionText(*named.expr);
+        part += generatedExpressionText(*named.expr, ctx);
       part += ')';
       parts.push_back(std::move(part));
       continue;
@@ -127,13 +130,13 @@ std::string parameterOverrides(
         std::string part = ".";
         part += binary.left->as<IdentifierNameSyntax>().identifier.valueText();
         part += '(';
-        part += expressionText(*binary.right);
+        part += generatedExpressionText(*binary.right, ctx);
         part += ')';
         parts.push_back(std::move(part));
         continue;
       }
     }
-    parts.push_back(expr ? expressionText(*expr) : std::string());
+    parts.push_back(expr ? generatedExpressionText(*expr, ctx) : std::string());
   }
 
   std::string result;
@@ -158,9 +161,9 @@ bool isInterfaceInstanceMember(const infer::InferredModule& inferred,
 
 void appendInterfaceInstance(std::string& out,
                              const infer::InferredInterfaceInstance& instance,
-                             const EmitContext&) {
+                             const EmitContext& ctx) {
   std::string text(instance.interfaceName);
-  const std::string parameters = parameterOverrides(instance.parameters);
+  const std::string parameters = parameterOverrides(instance.parameters, ctx);
   if (!parameters.empty()) {
     text += " #(";
     text += parameters;
@@ -179,7 +182,8 @@ void appendInterfaceInstance(std::string& out,
 }
 
 void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
-                         std::string_view instanceName, const EmitContext& ctx) {
+                         std::string_view instanceName, const EmitContext& ctx,
+                         int indent) {
   if (!instance.moduleFound) {
     throw LowerError(Diagnostic{"mhdl::lower.unknown-module",
                                 "module '" + instance.moduleName +
@@ -215,7 +219,7 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
                    });
 
   std::string header(instance.moduleName);
-  const std::string parameters = parameterOverrides(instance.parameters);
+  const std::string parameters = parameterOverrides(instance.parameters, ctx);
   if (!parameters.empty()) {
     header += " #(";
     header += parameters;
@@ -225,23 +229,23 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
   header += instanceName;
 
   if (connections.empty()) {
-    appendLine(out, kModuleIndent, header + " ();");
+    appendLine(out, indent, header + " ();");
     return;
   }
 
-  appendLine(out, kModuleIndent, header + " (");
+  appendLine(out, indent, header + " (");
   for (size_t i = 0; i < connections.size(); ++i) {
     const infer::InstanceConnection& connection = *connections[i];
     std::string line = ".";
     line += connection.portName;
     line += '(';
-    line += connectionExpression(connection);
+    line += connectionExpression(connection, ctx);
     line += ')';
     if (i + 1 != connections.size())
       line += ',';
-    appendLine(out, kConnectionIndent, line);
+    appendLine(out, indent + (kConnectionIndent - kModuleIndent), line);
   }
-  appendLine(out, kModuleIndent, ");");
+  appendLine(out, indent, ");");
 }
 
 } // namespace mhdlc::lower

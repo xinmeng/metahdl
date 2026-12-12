@@ -6,9 +6,10 @@ namespace mhdlc::lower {
 
 namespace {
 
-constexpr int kBodyIndent = 3;
-constexpr int kBranchIndent = 6;
-constexpr int kItemIndent = 9;
+/// Indentation of the `if`/`else` branches and of the items inside them,
+/// relative to the block indentation.
+constexpr int kBranchOffset = 3;
+constexpr int kItemOffset = 6;
 
 /// The token whose leading trivia carries the same-line comment after item
 /// @a index (the next item, or `endff` for the last item).
@@ -25,9 +26,9 @@ slang::parsing::Token tokenAfterItem(
 void appendFfItem(std::string& out,
                   const slang::syntax::MetaHDLFFItemSyntax& item,
                   const slang::syntax::ExpressionSyntax& value, int indent,
-                  std::string_view trailingComment) {
-  std::string line =
-      expressionText(*item.target) + " <= " + expressionText(value) + ";";
+                  std::string_view trailingComment, const EmitContext& ctx) {
+  std::string line = generatedExpressionText(*item.target, ctx) + " <= " +
+                     generatedExpressionText(value, ctx) + ";";
   appendTrailingComment(line, trailingComment);
   appendLine(out, indent, line);
 }
@@ -35,13 +36,14 @@ void appendFfItem(std::string& out,
 } // namespace
 
 void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSyntax& ff,
-                   const infer::ModuleIR& ir, size_t order, const EmitContext& ctx) {
-  const std::string clock = ffClockName(ir, ff, order);
+                   const infer::ModuleIR& ir, size_t order, const EmitContext& ctx,
+                   int indent) {
+  const std::string clock = mapGeneratedName(ctx, ffClockName(ir, ff, order));
   // W3 (net_graph.cpp:380-393) resolves a missing token independently: explicit
   // token first, then `metahdl clock/reset` in effect at the block, then the
   // documented default. The always_ff must use the same names or its
   // sensitivity list disagrees with the inferred ports.
-  const std::string reset = ffResetName(ir, ff, order);
+  const std::string reset = mapGeneratedName(ctx, ffResetName(ir, ff, order));
 
   const slang::parsing::Token headerNext =
       ff.items.empty() ? ff.endKeyword : ff.items[0]->getFirstToken();
@@ -53,21 +55,23 @@ void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSynt
       (ctx.verilog() ? "always @(posedge " : "always_ff @(posedge ") + clock +
       " or negedge " + reset + ")";
   appendTrailingComment(headerLine, headerComment);
-  appendLine(out, kBodyIndent, headerLine);
+  appendLine(out, indent, headerLine);
 
-  appendLine(out, kBranchIndent, "if (!" + reset + ") begin");
+  appendLine(out, indent + kBranchOffset, "if (!" + reset + ") begin");
   for (size_t i = 0; i < ff.items.size(); ++i) {
     const auto* item = ff.items[i];
     if (!item || !item->resetValue)
       continue;
-    appendLeadingComments(out, kItemIndent, item->getFirstToken(),
+    appendLeadingComments(out, indent + kItemOffset,
+                          item->getFirstToken(),
                           /* skipFirstLine */ true);
-    appendFfItem(out, *item, *item->resetValue, kItemIndent,
-                 sameLineTrailingComment(tokenAfterItem(ff, i)));
+    appendFfItem(out, *item, *item->resetValue,
+                 indent + kItemOffset,
+                 sameLineTrailingComment(tokenAfterItem(ff, i)), ctx);
   }
-  appendLine(out, kBranchIndent, "end");
+  appendLine(out, indent + kBranchOffset, "end");
 
-  appendLine(out, kBranchIndent, "else begin");
+  appendLine(out, indent + kBranchOffset, "else begin");
   for (size_t i = 0; i < ff.items.size(); ++i) {
     const auto* item = ff.items[i];
     if (!item)
@@ -76,12 +80,13 @@ void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSynt
     // reset branch; emit them here only for the items that appear first in the
     // else branch.
     if (!item->resetValue)
-      appendLeadingComments(out, kItemIndent, item->getFirstToken(),
+      appendLeadingComments(out, indent + kItemOffset,
+                            item->getFirstToken(),
                             /* skipFirstLine */ true);
-    appendFfItem(out, *item, *item->expr, kItemIndent,
-                 sameLineTrailingComment(tokenAfterItem(ff, i)));
+    appendFfItem(out, *item, *item->expr, indent + kItemOffset,
+                 sameLineTrailingComment(tokenAfterItem(ff, i)), ctx);
   }
-  appendLine(out, kBranchIndent, "end");
+  appendLine(out, indent + kBranchOffset, "end");
 }
 
 } // namespace mhdlc::lower

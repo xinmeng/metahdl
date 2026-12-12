@@ -467,6 +467,183 @@ void validateVerilogInterfaces(const infer::InferredModule& inferred) {
   }
 }
 
+/// Generate construct owned by @a member, or null for a plain body member.
+const infer::GenerateNodeIR* generateNodeOfMember(
+    const infer::InferredModule& inferred,
+    const slang::syntax::MemberSyntax& member) {
+  for (const auto& entry : inferred.ir.body) {
+    if (entry.syntax == &member)
+      return entry.node;
+  }
+  return nullptr;
+}
+
+/// True when @a node is synthesized by lowering instead of printed verbatim.
+bool isSynthesizedGenerate(const infer::GenerateNodeIR& node) {
+  return node.planned || node.containsMetaHDL;
+}
+
+/// Scans the synthesized form of one generate scope (M2 A3).
+///
+/// Active generate constructs are removed from the CST path: the loop header
+/// and the MetaHDL members never reach the output. Their replacements are
+/// checked here instead, on the inference tables lowering consumes.
+void scanGeneratedScope(const infer::InferredModule& inferred,
+                        const infer::GenerateScopeIR& scope, bool loopBody);
+
+void scanGeneratedNode(const infer::InferredModule& inferred,
+                       const infer::GenerateNodeIR& node) {
+  if (const auto gap = infer::findGenerateGap(node)) {
+    const slang::SourceLocation location =
+        gap->member ? gap->member->getFirstToken().location()
+                    : node.syntax->getFirstToken().location();
+    unsupported("MetaHDL '" + gap->label +
+                    "' inside an active generate construct cannot be translated "
+                    "to Verilog-2001",
+                location);
+  }
+  for (const auto& branch : node.branches)
+    scanGeneratedScope(inferred, branch.scope, node.kind == infer::GenerateKind::Loop);
+}
+
+void scanGeneratedScope(const infer::InferredModule& inferred,
+                        const infer::GenerateScopeIR& scope, bool loopBody) {
+  if (scope.interfaceInstance) {
+    unsupported("an interface instance inside an active generate construct is "
+                "not supported in Verilog-2001",
+                scope.interfaceInstance->getFirstToken().location());
+  }
+  for (const auto& decl : scope.decls) {
+    if (decl.isPort || decl.kind == infer::DeclIR::Kind::Port)
+      unsupported("a port declaration inside an active generate construct is "
+                  "not legal Verilog-2001",
+                  decl.location);
+    if (decl.type && !isVerilogVectorType(*decl.type)) {
+      unsupported("declaration '" + decl.name + "' has type '" + describe(*decl.type) +
+                      "' that Verilog-2001 cannot represent exactly",
+                  decl.location);
+    }
+  }
+
+  for (const auto& member : scope.members) {
+    if (!member.syntax)
+      continue;
+    if (member.node) {
+      const infer::GenerateNodeIR& nested = *member.node;
+      if (nested.kind == infer::GenerateKind::Region && isSynthesizedGenerate(nested)) {
+        scanGeneratedNode(inferred, nested);
+        continue;
+      }
+      if (nested.kind == infer::GenerateKind::Loop && nested.planned) {
+        scanGeneratedNode(inferred, nested);
+        continue;
+      }
+      if (nested.containsMetaHDL)
+        unsupported("an active generate construct nested in a generate loop "
+                    "cannot be translated to Verilog-2001",
+                    member.syntax->getFirstToken().location());
+      scanVerilogSyntax(*member.syntax);
+      continue;
+    }
+
+    switch (member.syntax->kind) {
+      case SyntaxKind::MetaHDLNonPortDeclaration:
+      case SyntaxKind::MetaHDLForcePortDeclaration:
+        if (!loopBody)
+          unsupported("a MetaHDL declaration inside a generate construct cannot "
+                      "be translated to Verilog-2001",
+                      member.syntax->getFirstToken().location());
+        break;
+      case SyntaxKind::MetaHDLInstance:
+        if (!loopBody)
+          unsupported("a MetaHDL instance inside a generate construct cannot be "
+                      "translated to Verilog-2001",
+                      member.syntax->getFirstToken().location());
+        scanVerilogSyntax(*member.syntax);
+        break;
+      case SyntaxKind::MetaHDLRawCode:
+      case SyntaxKind::MetaHDLControlStatement:
+      case SyntaxKind::MetaHDLMessageStatement:
+      case SyntaxKind::MetaHDLExitStatement:
+      case SyntaxKind::MetaHDLParseStatement:
+        unsupported("MetaHDL '" +
+                        std::string(member.syntax->getFirstToken().valueText()) +
+                        "' inside an active generate construct cannot be "
+                        "translated to Verilog-2001",
+                    member.syntax->getFirstToken().location());
+      case SyntaxKind::MetaHDLFFStatement: {
+        if (!loopBody)
+          unsupported("an ff block inside a generate construct cannot be "
+                      "translated to Verilog-2001",
+                      member.syntax->getFirstToken().location());
+        auto& ff = member.syntax->as<MetaHDLFFStatementSyntax>();
+        for (const auto* item : ff.items) {
+          if (!item)
+            continue;
+          if (item->target)
+            scanVerilogSyntax(*item->target);
+          if (item->expr)
+            scanVerilogSyntax(*item->expr);
+          if (item->resetValue)
+            scanVerilogSyntax(*item->resetValue);
+        }
+        break;
+      }
+      case SyntaxKind::MetaHDLFSMStatement:
+      case SyntaxKind::MetaHDLFSMNCStatement: {
+        if (!loopBody)
+          unsupported("an fsm block inside a generate construct cannot be "
+                      "translated to Verilog-2001",
+                      member.syntax->getFirstToken().location());
+        auto& fsm = member.syntax->as<MetaHDLFSMStatementSyntax>();
+        for (const auto* statement : fsm.statements) {
+          if (statement)
+            scanVerilogSyntax(*statement);
+        }
+        for (const auto* state : fsm.states) {
+          if (state && state->body)
+            scanVerilogSyntax(*state->body);
+        }
+        break;
+      }
+      case SyntaxKind::FunctionDeclaration:
+      case SyntaxKind::TaskDeclaration:
+        unsupported("a function/task declaration inside an active generate "
+                    "construct cannot be translated to Verilog-2001",
+                    member.syntax->getFirstToken().location());
+      default:
+        scanVerilogSyntax(*member.syntax);
+        break;
+    }
+  }
+}
+
+/// Validates the lowered form of every active generate construct (M2 A3).
+void validateVerilogGenerates(const infer::InferredModule& inferred) {
+  for (const auto& generate : inferred.generates) {
+    for (const auto& signal : generate.signals) {
+      if (signal.isTyped) {
+        unsupported("generated signal '" + signal.name + "' has type '" +
+                        (signal.typeText.empty() ? signal.typeName : signal.typeText) +
+                        "' that Verilog-2001 cannot represent exactly",
+                    signal.location);
+      }
+      if (signal.driverKind == infer::DriverKind::Mixed) {
+        unsupported("generated net '" + signal.name +
+                        "' is driven both procedurally and continuously; "
+                        "Verilog-2001 cannot declare it as wire or reg",
+                    signal.location);
+      }
+    }
+  }
+  for (const auto& member : inferred.ir.body) {
+    if (!member.node)
+      continue;
+    if (isSynthesizedGenerate(*member.node))
+      scanGeneratedNode(inferred, *member.node);
+  }
+}
+
 void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
                             const infer::InferredModule& inferred) {
   validateVerilogInterfaces(inferred);
@@ -474,6 +651,7 @@ void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
   validateVerilogDeclarations(inferred);
   validateVerilogParameters(unit);
   validateVerilogBodies(inferred);
+  validateVerilogGenerates(inferred);
 
   for (const auto* member : unit.members) {
     if (!member)
@@ -505,6 +683,21 @@ void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
       case SyntaxKind::MetaHDLRawCode:
         // Synthesized or explicitly raw output: checked above / user-owned.
         continue;
+      case SyntaxKind::GenerateRegion:
+      case SyntaxKind::LoopGenerate:
+      case SyntaxKind::IfGenerate:
+      case SyntaxKind::CaseGenerate:
+      case SyntaxKind::GenerateBlock: {
+        // An active construct is removed from the CST output; its lowered form
+        // is validated by validateVerilogGenerates() instead. A pass-through
+        // construct still reaches the output verbatim.
+        const infer::GenerateNodeIR* node =
+            generateNodeOfMember(inferred, *member);
+        if (node && isSynthesizedGenerate(*node))
+          continue;
+        scanVerilogSyntax(*member);
+        continue;
+      }
       case SyntaxKind::FinalBlock:
         unsupported("a 'final' block has no Verilog-2001 spelling",
                     member->getFirstToken().location());
@@ -516,7 +709,6 @@ void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
       case SyntaxKind::InitialBlock:
       case SyntaxKind::FunctionDeclaration:
       case SyntaxKind::TaskDeclaration:
-      case SyntaxKind::GenerateRegion:
       case SyntaxKind::HierarchyInstantiation:
       case SyntaxKind::GenvarDeclaration:
       case SyntaxKind::DataDeclaration:
@@ -571,22 +763,33 @@ void appendToken(std::string& out, const slang::parsing::Token& token,
                  const EmitContext& ctx, TypeContext typeContext) {
   for (const auto& trivia : token.trivia())
     out += trivia.getRawText();
-  if (!token.isMissing())
-    out += tokenText(token, ctx, typeContext);
+  if (token.isMissing())
+    return;
+  // Generate substitution is a token-level rename: only real identifier tokens
+  // are mapped, so literals, comments, escaped identifiers and keywords are
+  // never touched.
+  if (ctx.generateSubst &&
+      token.kind == slang::parsing::TokenKind::Identifier) {
+    out += mapGeneratedName(ctx, token.valueText());
+    return;
+  }
+  out += tokenText(token, ctx, typeContext);
 }
 
 void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx,
                 TypeContext typeContext, std::string_view nsName);
 
 /// Prints a `goto T;` statement as `<nsName> = T;`, keeping the goto keyword's
-/// leading trivia so the replacement stays on its original line.
+/// leading trivia so the replacement stays on its original line. The target
+/// state label is mapped through the generate substitution like every other
+/// identifier of a synthesized chunk.
 void appendGotoReplacement(std::string& out, const MetaHDLGotoStatementSyntax& go,
-                           std::string_view nsName) {
+                           std::string_view nsName, const EmitContext& ctx) {
   for (const auto& trivia : go.keyword.trivia())
     out += trivia.getRawText();
   out += nsName;
   out += " = ";
-  out += go.target.valueText();
+  out += mapGeneratedName(ctx, go.target.valueText());
   out += ";";
 }
 
@@ -679,7 +882,7 @@ void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx
                 TypeContext typeContext, std::string_view nsName) {
   // FSM state bodies replace `goto` with a next-state assignment (Task 29).
   if (!nsName.empty() && node.kind == SyntaxKind::MetaHDLGotoStatement) {
-    appendGotoReplacement(out, node.as<MetaHDLGotoStatementSyntax>(), nsName);
+    appendGotoReplacement(out, node.as<MetaHDLGotoStatementSyntax>(), nsName, ctx);
     return;
   }
 
@@ -767,7 +970,9 @@ std::string macroCaseHeaderText(std::string_view modifier,
 }
 
 std::string dialectText(const SyntaxNode& node, const EmitContext& ctx) {
-  if (!ctx.verilog())
+  // Byte-identical pass-through when no generate substitution is active; the
+  // token printer is only needed to rename generate-local identifiers.
+  if (!ctx.verilog() && ctx.generateSubst == nullptr)
     return syntaxText(node);
   std::string out;
   appendNode(out, node, ctx, TypeContext::Variable, {});

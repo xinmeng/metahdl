@@ -79,6 +79,16 @@ std::vector<std::string> instanceOutputNames(const infer::InferredModule& inferr
   return names;
 }
 
+/// Generate construct owned by @a member, or null for a plain body member.
+const infer::GenerateNodeIR* generateNodeOfMember(
+    const infer::ModuleIR& ir, const slang::syntax::MemberSyntax& member) {
+  for (const auto& entry : ir.body) {
+    if (entry.syntax == &member)
+      return entry.node;
+  }
+  return nullptr;
+}
+
 /// Members that are replaced by synthesized declarations or consumed by
 /// lowering. Everything else is emitted as an unmodified body member.
 bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
@@ -230,6 +240,8 @@ std::string_view sourceFileName(const EmitContext& ctx, slang::SourceLocation lo
   return ctx.sourceManager->getFileName(location);
 }
 
+} // namespace
+
 /// `` `line <line> "<file>" 0`` for a synthesized chunk. Output is opt-in via
 /// `-CL`; `-L` overrides it and disables the directives again.
 ///
@@ -237,6 +249,9 @@ std::string_view sourceFileName(const EmitContext& ctx, slang::SourceLocation lo
 /// - the synthesized declaration section is anchored at source line 1;
 /// - every lowered `ff`/`fsm`/instance chunk is anchored at the line of its
 ///   first source token;
+/// - every synthesized generate construct (M2 A3) is anchored at its first
+///   source token; every iteration repeats the same anchor and each emitted
+///   member keeps its own anchor where it has one;
 /// - the directive is the last preamble line, directly before the first
 ///   generated code line, so that line maps 1:1 to the source line;
 /// - rawcode is emitted verbatim without an inner directive; an unmodified
@@ -244,19 +259,24 @@ std::string_view sourceFileName(const EmitContext& ctx, slang::SourceLocation lo
 ///   at its own first token, after its leading comment/blank-line trivia.
 void appendLineDirective(std::string& out, const EmitContext& ctx,
                          slang::SourceLocation location,
-                         std::optional<size_t> lineOverride = std::nullopt) {
+                         std::optional<size_t> lineOverride) {
   if (!ctx.options.lineDirective || ctx.options.noLineDirective ||
       !ctx.sourceManager || !location.valid())
     return;
   const size_t line = lineOverride.value_or(ctx.sourceManager->getLineNumber(location));
-  out += "`line ";
-  out += std::to_string(line);
-  out += " \"";
-  out += std::string(sourceFileName(ctx, location));
-  out += "\" 0\n";
+  std::string directive = "`line ";
+  directive += std::to_string(line);
+  directive += " \"";
+  directive += std::string(sourceFileName(ctx, location));
+  directive += "\" 0\n";
+  // Repeating the same anchor back-to-back adds no information; collapse it so
+  // a construct and its first member (or two synthesized anchors at the same
+  // source line) produce one directive.
+  if (out.size() >= directive.size() &&
+      out.compare(out.size() - directive.size(), directive.size(), directive) == 0)
+    return;
+  out += directive;
 }
-
-} // namespace
 
 bool isSynthesizedMember(const slang::syntax::MemberSyntax& member,
                          const infer::ModuleIR& ir) {
@@ -558,6 +578,12 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
 
   const std::vector<std::string> instanceNames = instanceOutputNames(inferred);
 
+  // M2 A3: active constant generate loops (and the regions that contain them)
+  // are synthesized at their original member slot. The emitter consumes
+  // `InferredModule::generates` in source order, so it lives across the whole
+  // body loop.
+  GenerateEmitter generateEmitter(inferred, ctx);
+
   size_t fallbackOrder = 0;
   bool firstChunk = true;
   // The declaration section is synthesized, so the first body chunk needs a
@@ -614,22 +640,41 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       continue;
     }
 
-    // Interface instances are emitted as one synthesized declaration group
-    // before the first module instance; their source position is consumed.
-    if (isInterfaceInstanceMember(inferred, *member)) {
-      emitInterfaceInstances();
-      continue;
-    }
-
-    // Leading comment trivia of a replaced member (ff/fsm/instance/rawcode) is
-    // carried into its synthesized output. The first chunk is normalized to the
-    // one blank line that follows the declaration section.
+    // Leading comment trivia of a replaced member (ff/fsm/instance/rawcode/
+    // generate construct) is carried into its synthesized output. The first
+    // chunk is normalized to the one blank line that follows the declaration
+    // section.
     auto synthesizedLeading = [&]() {
       std::string leading = leadingTriviaText(member->getFirstToken());
       if (firstChunk)
         leading = std::string(stripLeadingNewlines(leading));
       return leading;
     };
+
+    // A synthesized generate construct replaces its original member slot. Pure
+    // pass-through SystemVerilog constructs fall through to the unmodified
+    // member path below and stay byte-identical.
+    const infer::GenerateNodeIR* generateNode =
+        generateNodeOfMember(inferred.ir, *member);
+    if (generateNode &&
+        (generateNode->planned || generateNode->containsMetaHDL)) {
+      emitInterfaceInstances();
+      std::string body = generateEmitter.emit(*generateNode);
+      if (!body.empty()) {
+        appendSynthesizedChunk(out, synthesizedLeading(), std::move(body),
+                               firstChunk);
+        firstChunk = false;
+        needLineDirective = true;
+      }
+      continue;
+    }
+
+    // Interface instances are emitted as one synthesized declaration group
+    // before the first module instance; their source position is consumed.
+    if (isInterfaceInstanceMember(inferred, *member)) {
+      emitInterfaceInstances();
+      continue;
+    }
 
     // MetaHDL instances (including the `moda u;` declaration fallback) are
     // replaced by explicit `.port(expr)` connections from W3's resolution.

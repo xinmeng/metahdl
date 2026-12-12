@@ -1753,11 +1753,11 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
 
-  // Generate regions are printed verbatim in M1; a MetaHDL construct nested in
-  // one would reach the output as unexpanded syntax. Fail closed before any
-  // lowering runs (I2). The walk uses the IR generate tree, so it sees exactly
-  // the constructs that lowering will synthesize once they are supported.
-  appendDiagnostics(result.diagnostics, collectGenerateDiagnostics(result.ir));
+  // MetaHDL constructs inside a generate region that lowering cannot
+  // synthesize must fail closed before any output is produced (I2). The walk
+  // runs after generate inference (see below) so a constant `for` loop that
+  // task A3 lowers reports no diagnostic, while `if`/`case`, symbolic loops,
+  // rawcode/control statements and interface instances still do.
 
   // `metahdl name;` is accepted by the parser but does nothing; report the
   // legacy warning once per statement. The statement itself is a no-op for
@@ -1973,6 +1973,12 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       generateLocalNames, generateProceduralSites,
       result.diagnostics};
   result.generates = inferGenerateLoops(result.ir, generateContext);
+
+  // Fail closed on every active generate construct lowering will not
+  // synthesize. Constant loops lowered by A3 are silent; `if`/`case`,
+  // symbolic loops, rawcode/control members, subroutines and interface
+  // instances inside an active loop keep their `generate-unsupported` error.
+  appendDiagnostics(result.diagnostics, collectGenerateGaps(result.ir));
 
   for (const auto& [name, node] : graph.nodes()) {
     (void)node;

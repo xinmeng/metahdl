@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,6 +30,13 @@ struct EmitContext {
   /// Optional source manager for opt-in `-CL` `line directives.
   /// `Options::noLineDirective` (`-L`) overrides and suppresses them.
   const slang::SourceManager* sourceManager = nullptr;
+  /// Generate-iteration name substitution (M2 A3). Null outside a synthesized
+  /// generate chunk; identifier tokens owned by it are renamed in the output.
+  const infer::GenerateSubst* generateSubst = nullptr;
+  /// Module IR of the enclosing module. Keeps module-level names (ports, nets,
+  /// parameters and subroutines) spelled exactly as written while
+  /// @c generateSubst renames the generate-local ones.
+  const infer::ModuleIR* generateModule = nullptr;
 
   bool verilog() const { return dialect == Dialect::Verilog2001; }
   CaseModifier caseModifier() const { return options.caseModifier; }
@@ -82,6 +91,36 @@ std::string dialectText(const slang::syntax::SyntaxNode& node, const EmitContext
 /// (Task 29 FSM lowering). Used for FSM prologue statements and state bodies.
 std::string dialectTextWithGoto(const slang::syntax::SyntaxNode& node,
                                 std::string_view nsName, const EmitContext& ctx);
+
+/// Maps one identifier of a synthesized generate chunk through
+/// @c ctx.generateSubst (M2 A3).
+///
+/// A name is renamed only when the substitution chain owns it (a standalone
+/// genvar or a `_<genvar>` segment) and it is not a module-level name: ports,
+/// nets, parameters and subroutines of the enclosing module keep their source
+/// spelling even when they contain a `_<genvar>` segment. Returns @a name
+/// unchanged outside a generated chunk.
+std::string mapGeneratedName(const EmitContext& ctx, std::string_view name);
+
+/// Applies the same identifier-boundary mapping to synthesized text (a declared
+/// range, unpacked dimensions or type text). Comments, string literals, escaped
+/// identifiers and based-literal digits are copied verbatim.
+std::string substituteIdentifierText(std::string_view text, const EmitContext& ctx);
+
+/// Prints @a expr like expressionText, with generate substitution applied when
+/// the context carries a chain. Leading trivia is excluded exactly like
+/// expressionText.
+std::string generatedExpressionText(const slang::syntax::ExpressionSyntax& expr,
+                                    const EmitContext& ctx);
+
+/// Appends a `` `line <line> "<file>" 0`` directive for a synthesized chunk.
+///
+/// Output is opt-in via `-CL`; `-L` overrides it and disables the directives
+/// again. The directive starts in column 0 and is the last preamble line
+/// before the first generated code line.
+void appendLineDirective(std::string& out, const EmitContext& ctx,
+                         slang::SourceLocation location,
+                         std::optional<size_t> lineOverride = std::nullopt);
 
 /// Applies the case-modifier policy to one `unique`/`priority` modifier:
 /// Propagate keeps it, Eliminate drops it. Returns the modifier phrase without
@@ -179,9 +218,11 @@ std::string fsmResetName(const infer::ModuleIR& ir,
                          const slang::syntax::MetaHDLFSMStatementSyntax& fsm, size_t order);
 
 /// Appends the `always_ff` (SV) or `always` (Verilog) block generated for an
-/// `ff-endff` block (Task 28).
+/// `ff-endff` block (Task 28). @a indent is the block indentation; the inner
+/// branches are indented three spaces deeper per level.
 void appendFfBlock(std::string& out, const slang::syntax::MetaHDLFFStatementSyntax& ff,
-                   const infer::ModuleIR& ir, size_t order, const EmitContext& ctx);
+                   const infer::ModuleIR& ir, size_t order, const EmitContext& ctx,
+                   int indent = 3);
 
 /// Appends the synthesized declarations of an FSM block: one-hot state
 /// constants, `_STATE_` indices and the `<name>_cs` / `<name>_ns` registers.
@@ -190,17 +231,48 @@ void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
                             std::vector<DeclEntry>& out, const EmitContext& ctx);
 
 /// Appends the sequential (unless `fsm_nc`) and combinational parts of an FSM
-/// block (Task 29).
+/// block (Task 29). @a indent is the block indentation; nested levels are three
+/// spaces deeper.
 void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
-                    const infer::ModuleIR& ir, size_t order, const EmitContext& ctx);
+                    const infer::ModuleIR& ir, size_t order, const EmitContext& ctx,
+                    int indent = 3);
 
 /// Appends one MetaHDL instance with every port connection expanded to an
 /// explicit `.port(expr)` (Task 30). Throws `LowerError` with
 /// `mhdl::lower.unknown-module` when the module was not resolved by ModuleDB,
 /// and with `mhdl::verilog-unsupported` for interface connections in
-/// Verilog-2001 mode.
+/// Verilog-2001 mode. @a indent is the block indentation; connections are
+/// indented three spaces deeper.
 void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
-                         std::string_view instanceName, const EmitContext& ctx);
+                         std::string_view instanceName, const EmitContext& ctx,
+                         int indent = 3);
+
+/// Emits the active generate constructs of one module (M2 A3).
+///
+/// Inference produced `InferredModule::generates` in pre-order: an outer loop
+/// iteration before its nested iterations. Lowering walks the generate tree in
+/// the same order and consumes the entries with a single cursor, so the
+/// synthesized output is deterministic.
+class GenerateEmitter {
+public:
+  GenerateEmitter(const infer::InferredModule& inferred, const EmitContext& ctx);
+  ~GenerateEmitter();
+  GenerateEmitter(const GenerateEmitter&) = delete;
+  GenerateEmitter& operator=(const GenerateEmitter&) = delete;
+
+  /// Returns the synthesized body (with `line anchors and a final newline) for
+  /// @a node at its module-body member slot. An empty string means the
+  /// construct expands to nothing (a zero-trip loop).
+  ///
+  /// Throws `LowerError` with `mhdl::lower.generate-unsupported` when the
+  /// construct cannot be lowered; inference reports the same constructs as
+  /// `mhdl::infer.generate-unsupported` before lowering runs.
+  std::string emit(const infer::GenerateNodeIR& node);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 /// Appends parameters, port declarations and internal net declarations.
 void appendDeclarations(std::string& out, const infer::InferredModule& inferred,

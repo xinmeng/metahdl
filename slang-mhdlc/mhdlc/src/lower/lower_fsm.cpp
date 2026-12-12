@@ -9,8 +9,6 @@ namespace mhdlc::lower {
 
 namespace {
 
-constexpr int kBodyIndent = 3;
-
 std::string_view trimLeft(std::string_view text) {
   size_t begin = 0;
   while (begin < text.size() &&
@@ -68,8 +66,8 @@ void appendStateCaseItem(std::string& out, const slang::syntax::MetaHDLFSMStateS
   // level under it is the block content).
   appendReindented(body, indent, dialectTextWithGoto(*state.body, nsName, ctx));
 
-  const std::string label =
-      csName + "[_" + std::string(state.label.valueText()) + "_]";
+  const std::string label = csName + "[_" +
+                            mapGeneratedName(ctx, state.label.valueText()) + "_]";
   if (body.empty()) {
     std::string line = label + " : ;";
     appendTrailingComment(line, trailingComment);
@@ -96,7 +94,7 @@ void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
   if (states == 0)
     return;
   const std::string range = stateRange(states);
-  std::string name(fsm.name.valueText());
+  const std::string name = mapGeneratedName(ctx, fsm.name.valueText());
   // Verilog-2001 has neither `const` nor a typed constant declaration. The
   // one-hot states become vector localparams and the state indices integer
   // localparams, both of which are elaboration-time constants.
@@ -108,7 +106,8 @@ void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
     const auto* state = fsm.states[i];
     if (!state || state->label.isMissing())
       continue;
-    const std::string stateName(state->label.valueText());
+    const std::string stateName =
+        mapGeneratedName(ctx, state->label.valueText());
     out.push_back(DeclEntry{
         stateName, stateKeyword + "[" + range + "] " + stateName + " = " +
                        std::to_string(states) + "'b" + oneHotBits(states, i) + ";"});
@@ -123,12 +122,13 @@ void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
 }
 
 void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
-                    const infer::ModuleIR& ir, size_t order, const EmitContext& ctx) {
+                    const infer::ModuleIR& ir, size_t order, const EmitContext& ctx,
+                    int indent) {
   const size_t states = fsm.states.size();
   if (states == 0)
     return;
 
-  const std::string name(fsm.name.valueText());
+  const std::string name = mapGeneratedName(ctx, fsm.name.valueText());
   const std::string csName = name + "_cs";
   const std::string nsName = name + "_ns";
   const bool nonSequential =
@@ -145,24 +145,24 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
   // Sequential part: reset to the first declared state, then load the next
   // state register. fsm_nc omits this part entirely (the user writes it).
   if (!nonSequential) {
-    const std::string clock = fsmClockName(ir, fsm, order);
-    const std::string reset = fsmResetName(ir, fsm, order);
+    const std::string clock = mapGeneratedName(ctx, fsmClockName(ir, fsm, order));
+    const std::string reset = mapGeneratedName(ctx, fsmResetName(ir, fsm, order));
     const std::string firstState =
         fsm.states[0] && !fsm.states[0]->label.isMissing()
-            ? std::string(fsm.states[0]->label.valueText())
+            ? mapGeneratedName(ctx, fsm.states[0]->label.valueText())
             : std::string();
     std::string headerLine =
         (ctx.verilog() ? "always @(posedge " : "always_ff @(posedge ") + clock +
         " or negedge " + reset + ")";
     appendTrailingComment(headerLine, headerComment);
-    appendLine(out, kBodyIndent, headerLine);
-    appendLine(out, kBodyIndent * 2, "if (!" + reset + ") begin");
+    appendLine(out, indent, headerLine);
+    appendLine(out, indent + 3, "if (!" + reset + ") begin");
     if (!firstState.empty())
-      appendLine(out, kBodyIndent * 3, csName + " <= " + firstState + ";");
-    appendLine(out, kBodyIndent * 2, "end");
-    appendLine(out, kBodyIndent * 2, "else begin");
-    appendLine(out, kBodyIndent * 3, csName + " <= " + nsName + ";");
-    appendLine(out, kBodyIndent * 2, "end");
+      appendLine(out, indent + 6, csName + " <= " + firstState + ";");
+    appendLine(out, indent + 3, "end");
+    appendLine(out, indent + 3, "else begin");
+    appendLine(out, indent + 6, csName + " <= " + nsName + ";");
+    appendLine(out, indent + 3, "end");
     appendBlankLine(out);
   }
 
@@ -171,7 +171,7 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
   std::string combHeader = ctx.verilog() ? "always @* begin" : "always_comb begin";
   if (nonSequential)
     appendTrailingComment(combHeader, headerComment);
-  appendLine(out, kBodyIndent, combHeader);
+  appendLine(out, indent, combHeader);
 
   bool firstStatement = true;
   for (size_t i = 0; i < fsm.statements.size(); ++i) {
@@ -190,7 +190,7 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
     firstStatement = false;
 
     std::string rendered;
-    appendReindented(rendered, kBodyIndent * 2, text);
+    appendReindented(rendered, indent + 3, text);
     // Preserve the comment that followed this prologue statement's last line.
     const slang::parsing::Token next =
         i + 1 < fsm.statements.size() ? fsm.statements[i + 1]->getFirstToken()
@@ -205,13 +205,13 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
   if (ctx.verilog() && ctx.caseModifier() == CaseModifier::Macro) {
     out += macroCaseHeaderText(
         "unique", "case", "1'b1",
-        std::string(static_cast<size_t>(kBodyIndent * 2), ' '));
+        std::string(static_cast<size_t>(indent + 3), ' '));
     out += '\n';
   }
   else {
     const std::string casePrefix =
         ctx.verilog() ? caseModifierText("unique", ctx.caseModifier()) : "unique";
-    appendLine(out, kBodyIndent * 2,
+    appendLine(out, indent + 3,
                casePrefix.empty() ? "case (1'b1)" : casePrefix + " case (1'b1)");
   }
   for (size_t i = 0; i < fsm.states.size(); ++i) {
@@ -220,15 +220,15 @@ void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSy
       continue;
     // Comments above the state label. The first trivia line is the previous
     // header/state's same-line comment, which is emitted as a trailing comment.
-    appendLeadingComments(out, kBodyIndent * 3, state->label,
+    appendLeadingComments(out, indent + 6, state->label,
                           /* skipFirstLine */ true);
-    appendStateCaseItem(out, *state, nsName, csName, kBodyIndent * 3,
+    appendStateCaseItem(out, *state, nsName, csName, indent + 6,
                         sameLineTrailingComment(tokenAfterState(fsm, i)), ctx);
   }
-  appendLine(out, kBodyIndent * 3,
+  appendLine(out, indent + 6,
              "default: " + nsName + " = " + std::to_string(states) + "'hX;");
-  appendLine(out, kBodyIndent * 2, "endcase");
-  appendLine(out, kBodyIndent, "end");
+  appendLine(out, indent + 3, "endcase");
+  appendLine(out, indent, "end");
 }
 
 } // namespace mhdlc::lower

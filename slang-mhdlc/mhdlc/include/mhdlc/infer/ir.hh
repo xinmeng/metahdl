@@ -293,7 +293,8 @@ struct GenerateMemberIR {
   size_t index = 0;
   /// Nested construct of a Nested member; owned by the enclosing scope (or by
   /// ModuleIR::generateNodes for a module-body member). Null otherwise.
-  const GenerateNodeIR* node = nullptr;
+  /// Non-const because inference annotates planned constant loops in place.
+  GenerateNodeIR* node = nullptr;
   /// True when this member is MetaHDL (ff/fsm/fsm_nc/nonport/MetaHDL or `moda`
   /// instance) or nests a construct that is.
   bool containsMetaHDL = false;
@@ -319,6 +320,11 @@ struct GenerateScopeIR {
   std::vector<std::unique_ptr<GenerateNodeIR>> nodes;
   /// True when this scope or any nested construct contains MetaHDL.
   bool containsMetaHDL = false;
+  /// First interface instance declaration (`bus_if bus_k();`) of this scope.
+  /// Inference does not model interface instances inside an active generate
+  /// construct, so lowering reports this member and refuses to emit instead of
+  /// degrading the declaration to a plain net. Null when there is none.
+  const slang::syntax::MemberSyntax* interfaceInstance = nullptr;
 };
 
 /// One branch of a generate construct (`if`/`else`, one `case` item, or the
@@ -354,6 +360,15 @@ struct GenerateNodeIR {
   bool containsMetaHDL = false;
   /// Source-order position among all generate constructs of the module.
   size_t order = 0;
+  /// Set by inference (M2 A2) for an active loop whose iteration plan is
+  /// complete: a constant loop, including a zero-trip loop. Lowering
+  /// synthesizes every planned loop and prints every other construct as-is.
+  bool planned = false;
+  /// Number of iterations of the plan recorded by inference. The same node can
+  /// have a different count in each enclosing iteration when its bound uses an
+  /// outer genvar; lowering reads the per-iteration count from
+  /// `InferredGenerate::iterationCount` instead.
+  size_t plannedIterations = 0;
 };
 
 /// A `metahdl` control statement (`metahdl portchk;`,
