@@ -369,6 +369,10 @@ struct GenerateNodeIR {
   /// outer genvar; lowering reads the per-iteration count from
   /// `InferredGenerate::iterationCount` instead.
   size_t plannedIterations = 0;
+  /// Branch selected by a constant `if`/`case` generate. Equal to
+  /// `branches.size()` when no branch is selected (an `if (0)` without an
+  /// `else`, or a `case` with no matching item and no `default`).
+  size_t plannedBranch = 0;
 };
 
 /// A `metahdl` control statement (`metahdl portchk;`,

@@ -1831,25 +1831,44 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
 - 纯 SV generate 区域继续走 verbatim 路径，输出不变；零次循环整段
   消失。
 
+** Task B：常量 if/case 选择
+
+- `planGenerate` 现在对 `if`/`case` 求常量：`if (1)` 选 then，
+  `if (0)` 选 else（无 else 则无分支）；`case` 按源顺序求 selector 和
+  item 常量，命中即选，未命中用 `default`，两者都没有报
+  `mhdl::infer.generate-case-no-match`。
+- `inferScope` 复用于“一个循环迭代”和“一个选中分支”：分支不新建
+  genvar，只继承外层 `GenerateSubst`；分支内的局部声明/ff/fsm/实例
+  与循环体走同一套推断。选中分支在 `GenerateNodeIR::plannedBranch`
+  记录，未选分支不参与 gap 检查和 lowering。
+- lowering 用 `begin : <branch-label>`（无标签时
+  `genblk_<order>`）合成选中分支，不输出原 `if/case` 条件；无选中
+  分支时整段消失。`-verilog` 只扫描选中分支。
+- 测试：`if (1)`/`if (0)`/无 else、`case` 命中/default/无匹配、循环
+  内嵌套 `if (1)` 的 genvar 链、lowering 只输出选中分支；纯 SV
+  generate 用例不变。
+
 ** 验证数据（2026-12-12，本机）
 
 - `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过（新增
   `lower-generate`）。
-- 新增 git-ignored 测试：`infer_generate_test.cpp`（25 例，399 断言，
-  覆盖嵌套/参数/零次/超限/隐式 ff 与实例网/负例）、
-  `lower_generate_test.cpp`（5 例，42 断言，覆盖常量循环、零次、纯 SV
-  透传、注释、Verilog-2001；正例均 elaborate 0 error）。
+- 新增 git-ignored 测试：`infer_generate_test.cpp`（30 例，460 断言，
+  覆盖嵌套/参数/零次/超限/隐式 ff 与实例网/常量 if/case/负例）、
+  `lower_generate_test.cpp`（8 例，62 断言，覆盖常量循环、零次、纯 SV
+  透传、注释、Verilog-2001、if/case 选择；正例均 elaborate 0 error）。
 - golden：新增 `generate_const`（`nonport [k:0] w_k`、`modc` 实例、
-  `ff` 目标 `q_k`、`-CL`）与 `generate_passthrough`；全部 golden 通过。
+  `ff` 目标 `q_k`、`-CL`）、`generate_if`（if/case 选中分支）与
+  `generate_passthrough`；全部 golden 通过。
 - real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
   28 ok / 22 error，manifest 未变；无 ok 回退。
 
 ** 边界与后续
 
-- 常量 `if/case` 仍报 `mhdl::infer.generate-unsupported`；Task B 实现
-  分支选择。
-- 参数符号循环/符号 `if/case` 尚未展开；Task C 实现单次符号分析与
-  分支类型一致性。
+- 参数符号循环/符号 `if/case` 尚未展开，当前仍报
+  `mhdl::infer.generate-unsupported`；Task C 实现单次符号分析与分支
+  类型一致性。
+- pattern/`matches` 形式的 case generate 以及非常量 case item 仍按符号
+  构造处理。
 - active generate 内的 interface 实例、rawcode/`metahdl` control/
   subroutine/port declaration 仍 fail-closed。
 - pass-through 成员的行尾注释（`assign w_k = i; // tail`）仍可能丢失；

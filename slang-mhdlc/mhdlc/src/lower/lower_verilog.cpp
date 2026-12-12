@@ -502,6 +502,13 @@ void scanGeneratedNode(const infer::InferredModule& inferred,
                     "to Verilog-2001",
                 location);
   }
+  if (node.kind == infer::GenerateKind::If ||
+      node.kind == infer::GenerateKind::Case) {
+    if (node.plannedBranch < node.branches.size())
+      scanGeneratedScope(inferred, node.branches[node.plannedBranch].scope,
+                         /* loopBody */ true);
+    return;
+  }
   for (const auto& branch : node.branches)
     scanGeneratedScope(inferred, branch.scope, node.kind == infer::GenerateKind::Loop);
 }

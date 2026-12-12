@@ -432,13 +432,18 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    GenerateInferenceContext& context,
                    std::vector<InferredGenerate>& out, bool forced);
 
-/// Builds and infers one iteration of a constant loop.
-void inferIteration(ModuleIR& module, GenerateNodeIR& node,
-                    const GenerateScopeIR& branch, const GeneratePlan& plan,
-                    size_t iteration, int64_t value, const GenerateSubst& parentSubst,
-                    const Scope& parentScope, const ParamEnv& parentParams,
-                    GenerateInferenceContext& context,
-                    std::vector<InferredGenerate>& out) {
+/// Builds and infers one loop iteration or one selected if/case branch.
+///
+/// A loop iteration binds its genvar and receives a fresh `GenerateSubst`
+/// link; a selected branch keeps the enclosing chain unchanged
+/// (`bindGenvar == false`) and only contributes a branch-scoped environment.
+void inferScope(ModuleIR& module, GenerateNodeIR& node,
+                const GenerateScopeIR& branch, const GeneratePlan& plan,
+                size_t iteration, int64_t value, const GenerateSubst& subst,
+                bool bindGenvar, const Scope& parentScope,
+                const ParamEnv& parentParams,
+                GenerateInferenceContext& context,
+                std::vector<InferredGenerate>& out) {
   auto holder = std::make_unique<GenerateIterationScope>();
   GenerateIterationScope* state = holder.get();
   // The iteration environment survives the call: generated constraints keep a
@@ -447,14 +452,17 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
   context.scopes.push_back(std::move(holder));
 
   state->scope = Scope::createGenerateScope(parentScope);
-  state->scope->addParam(node.genvarName, nullptr, nullptr);
-  state->paramValues[node.genvarName] = WidthExpr::constant(value);
+  if (bindGenvar) {
+    state->scope->addParam(node.genvarName, nullptr, nullptr);
+    state->paramValues[node.genvarName] = WidthExpr::constant(value);
+  }
   state->lookup = std::make_unique<GenerateWidthLookup>(
       state->widths, state->paramValues, parentScope.widthLookup());
   state->scope->setWidthLookup(state->lookup.get());
 
   ParamEnv localParams = parentParams;
-  localParams.bind(node.genvarName, WidthExpr::constant(value));
+  if (bindGenvar)
+    localParams.bind(node.genvarName, WidthExpr::constant(value));
 
   // Local parameters are constants visible in this iteration only.
   for (const ParamIR& param : branch.params) {
@@ -479,22 +487,27 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
       state->explicitWidths.insert(decl.name);
   }
 
-  const GenerateSubst subst(&parentSubst, node.genvarName, value);
-  for (const DeclIR& decl : branch.decls) {
-    if (decl.kind == DeclIR::Kind::NonPort)
-      checkGeneratedName(decl.name, node.genvarName, decl.location, subst,
+  // A top-level selected if/case has no genvar chain: its names are ordinary
+  // module-level identities and need no parameterization. The same construct
+  // nested in a loop inherits the enclosing chain and must obey its rules.
+  if (!subst.empty()) {
+    const std::string genvar = subst.genvar();
+    for (const DeclIR& decl : branch.decls) {
+      if (decl.kind == DeclIR::Kind::NonPort)
+        checkGeneratedName(decl.name, genvar, decl.location, subst,
+                           context.diagnostics);
+    }
+    for (const InstanceIR& instance : branch.instances) {
+      checkGeneratedName(instance.instanceName, genvar, instance.location, subst,
                          context.diagnostics);
-  }
-  for (const InstanceIR& instance : branch.instances) {
-    checkGeneratedName(instance.instanceName, node.genvarName, instance.location,
-                       subst, context.diagnostics);
-  }
-  for (const BlockIR& block : branch.blocks) {
-    if (block.kind != BlockIR::Kind::FSM || !block.syntax)
-      continue;
-    const auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
-    checkGeneratedName(fsm.name.valueText(), node.genvarName, fsm.name.location(),
-                       subst, context.diagnostics);
+    }
+    for (const BlockIR& block : branch.blocks) {
+      if (block.kind != BlockIR::Kind::FSM || !block.syntax)
+        continue;
+      const auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
+      checkGeneratedName(fsm.name.valueText(), genvar, fsm.name.location(), subst,
+                         context.diagnostics);
+    }
   }
 
   // A name written by an ff target or an instance connection that is neither
@@ -507,9 +520,11 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
     localNames.insert(decl.name);
   std::map<std::string, slang::SourceLocation> implicitLocals;
 
-  const auto moduleLevelName = [&](std::string_view name) {
-    return module.moduleScope &&
-           module.moduleScope->resolve(name) != NameClass::Unknown;
+  // Names visible in the enclosing scope (module-level or an outer generate
+  // scope) keep their outer identity; only genuinely new names become
+  // iteration-local storage.
+  const auto outerName = [&](std::string_view name) {
+    return parentScope.resolve(name) != NameClass::Unknown;
   };
 
   // The local ModuleIR owns the iteration scope only while the walk runs; it
@@ -530,7 +545,7 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
 
   const auto addImplicitLocal = [&](const std::string& name,
                                     slang::SourceLocation location) {
-    if (name.empty() || localNames.contains(name) || moduleLevelName(name))
+    if (name.empty() || localNames.contains(name) || outerName(name))
       return;
     if (!state->widths.contains(name)) {
       localScope.addSignal(name, nullptr);
@@ -541,22 +556,25 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
     implicitLocals.emplace(name, location);
   };
 
-  for (const BlockIR& block : branch.blocks) {
-    if (block.kind != BlockIR::Kind::FF || !block.syntax)
-      continue;
-    for (const auto* item : block.syntax->as<MetaHDLFFStatementSyntax>().items) {
-      if (!item || !item->target)
+  if (!subst.empty()) {
+    for (const BlockIR& block : branch.blocks) {
+      if (block.kind != BlockIR::Kind::FF || !block.syntax)
         continue;
-      const std::string base = lvalueBaseName(*item->target);
-      if (base.empty() || localNames.contains(base) || moduleLevelName(base))
-        continue;
-      if (!subst.owns(base)) {
-        checkGeneratedName(base, node.genvarName,
-                           item->target->getFirstToken().location(), subst,
-                           context.diagnostics);
-        continue;
+      for (const auto* item :
+           block.syntax->as<MetaHDLFFStatementSyntax>().items) {
+        if (!item || !item->target)
+          continue;
+        const std::string base = lvalueBaseName(*item->target);
+        if (base.empty() || localNames.contains(base) || outerName(base))
+          continue;
+        if (!subst.owns(base)) {
+          checkGeneratedName(base, subst.genvar(),
+                             item->target->getFirstToken().location(), subst,
+                             context.diagnostics);
+          continue;
+        }
+        addImplicitLocal(base, item->target->getFirstToken().location());
       }
-      addImplicitLocal(base, item->target->getFirstToken().location());
     }
   }
 
@@ -689,7 +707,9 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
   entry.scope = &branch;
   entry.mode = plan.mode;
   entry.branch = plan.branch;
-  entry.iterationCount = plan.values.size();
+  entry.iterationCount = plan.mode == GeneratePlan::Mode::ConstLoop
+                             ? plan.values.size()
+                             : 1;
   entry.iteration = iteration;
   entry.value = value;
   entry.subst = subst;
@@ -743,6 +763,19 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
   }
 }
 
+/// Builds and infers one iteration of a constant loop.
+void inferIteration(ModuleIR& module, GenerateNodeIR& node,
+                    const GenerateScopeIR& branch, const GeneratePlan& plan,
+                    size_t iteration, int64_t value,
+                    const GenerateSubst& parentSubst, const Scope& parentScope,
+                    const ParamEnv& parentParams,
+                    GenerateInferenceContext& context,
+                    std::vector<InferredGenerate>& out) {
+  const GenerateSubst subst(&parentSubst, node.genvarName, value);
+  inferScope(module, node, branch, plan, iteration, value, subst,
+             /* bindGenvar */ true, parentScope, parentParams, context, out);
+}
+
 void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    const Scope& parentScope, const ParamEnv& parentParams,
                    GenerateInferenceContext& context,
@@ -785,9 +818,22 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
       return;
     }
     case GenerateKind::If:
-    case GenerateKind::Case:
-      // Constant if/case expansion is task B; A2 infers constant loops only.
+    case GenerateKind::Case: {
+      const GeneratePlan plan =
+          planGenerate(node, parentScope, context.diagnostics);
+      if (plan.mode != GeneratePlan::Mode::SelectedIf &&
+          plan.mode != GeneratePlan::Mode::SelectedCase)
+        return;
+      node.planned = true;
+      node.plannedBranch = plan.branch;
+      if (plan.branch >= node.branches.size())
+        return; // no selected branch: emits nothing
+      inferScope(context.module, node, node.branches[plan.branch].scope, plan,
+                 /* iteration */ 0, /* value */ 0, parentSubst,
+                 /* bindGenvar */ false, parentScope, parentParams, context,
+                 out);
       return;
+    }
   }
 }
 
@@ -931,12 +977,89 @@ std::optional<int64_t> GenerateSubst::value() const {
 GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
                           std::vector<Diagnostic>& diagnostics) {
   GeneratePlan plan;
-  if (node.kind == GenerateKind::If) {
-    plan.mode = GeneratePlan::Mode::SymIf;
-    return plan;
-  }
-  if (node.kind == GenerateKind::Case) {
-    plan.mode = GeneratePlan::Mode::SymCase;
+  if (node.kind == GenerateKind::If || node.kind == GenerateKind::Case) {
+    // Constant conditions select exactly one branch; a parameter-dependent
+    // condition is a symbolic construct handled by task C.
+    plan.mode = node.kind == GenerateKind::If ? GeneratePlan::Mode::SymIf
+                                              : GeneratePlan::Mode::SymCase;
+    if (!node.condition) {
+      reportUnresolvedBound(node, nullptr,
+                            node.kind == GenerateKind::If ? "if condition"
+                                                          : "case selector",
+                            diagnostics);
+      return plan;
+    }
+    PlanLookup lookup(scope);
+    Scope evaluator(&scope);
+    evaluator.setWidthLookup(&lookup);
+    const WidthExpr condition = evalConstant(*node.condition, evaluator);
+    if (condition.isUnknown()) {
+      reportUnresolvedBound(node, node.condition,
+                            node.kind == GenerateKind::If ? "if condition"
+                                                          : "case selector",
+                            diagnostics);
+      return plan;
+    }
+    if (!condition.isConstant())
+      return plan; // symbolic: no expansion in task B
+
+    if (node.kind == GenerateKind::If) {
+      plan.mode = GeneratePlan::Mode::SelectedIf;
+      if (condition.value != 0)
+        plan.branch = 0;
+      else
+        plan.branch = node.branches.size() > 1 ? 1 : node.branches.size();
+      return plan;
+    }
+
+    plan.mode = GeneratePlan::Mode::SelectedCase;
+    size_t defaultBranch = node.branches.size();
+    for (size_t index = 0; index < node.branches.size(); ++index) {
+      const CaseItemSyntax* item = node.branches[index].item;
+      if (!item)
+        continue;
+      if (item->kind == SyntaxKind::DefaultCaseItem) {
+        if (defaultBranch == node.branches.size())
+          defaultBranch = index;
+        continue;
+      }
+      if (item->kind != SyntaxKind::StandardCaseItem)
+        return plan; // pattern/matches forms stay symbolic for now
+      bool matched = false;
+      for (const auto* expr :
+           item->as<StandardCaseItemSyntax>().expressions) {
+        if (!expr)
+          continue;
+        const WidthExpr value = evalConstant(*expr, evaluator);
+        if (value.isConstant()) {
+          if (value.value == condition.value) {
+            matched = true;
+            break;
+          }
+        }
+        else if (value.isUnknown()) {
+          reportUnresolvedBound(node, expr, "case item", diagnostics);
+          return plan;
+        }
+        else {
+          return plan; // symbolic case item
+        }
+      }
+      if (matched) {
+        plan.branch = index;
+        return plan;
+      }
+    }
+    if (defaultBranch != node.branches.size()) {
+      plan.branch = defaultBranch;
+      return plan;
+    }
+    plan.branch = node.branches.size();
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.generate-case-no-match",
+        "constant case generate has no matching item and no default branch",
+        node.syntax ? node.syntax->getFirstToken().location()
+                    : slang::SourceLocation()));
     return plan;
   }
   if (node.kind != GenerateKind::Loop) {
@@ -1271,6 +1394,13 @@ bool nestedLowerable(const GenerateMemberIR& member, GenerateGap& gap) {
     }
     return true;
   }
+  if ((nested.kind == GenerateKind::If || nested.kind == GenerateKind::Case) &&
+      nested.planned) {
+    if (nested.plannedBranch >= nested.branches.size())
+      return true;
+    return scopeLowerable(nested.branches[nested.plannedBranch].scope,
+                          /* loopBody */ true, gap);
+  }
   // An unplanned loop or an active if/case cannot be unrolled; a pure
   // SystemVerilog construct is printed with substitution.
   if (nested.containsMetaHDL) {
@@ -1386,8 +1516,15 @@ bool nodeLowerable(const GenerateNodeIR& node, GenerateGap& gap) {
       break;
     case GenerateKind::If:
     case GenerateKind::Case:
-      // A pure SystemVerilog if/case is printed with substitution; an active
-      // one needs constant branch selection, which is a later task.
+      // A pure SystemVerilog if/case is printed with substitution. An active
+      // one is lowerable once inference selected a constant branch; only that
+      // branch has to be valid.
+      if (node.planned) {
+        if (node.plannedBranch >= node.branches.size())
+          return true;
+        return scopeLowerable(node.branches[node.plannedBranch].scope,
+                              /* loopBody */ true, gap);
+      }
       if (node.containsMetaHDL) {
         gap.member = node.syntax;
         gap.label = node.kind == GenerateKind::If ? "if" : "case";
@@ -1417,6 +1554,12 @@ void walkGapScope(const GenerateScopeIR& scope, std::vector<Diagnostic>& diagnos
 void walkGapNode(const GenerateNodeIR& node, std::vector<Diagnostic>& diagnostics) {
   if (generateNodeLowerable(node))
     return;
+  if ((node.kind == GenerateKind::If || node.kind == GenerateKind::Case) &&
+      node.planned) {
+    if (node.plannedBranch < node.branches.size())
+      walkGapScope(node.branches[node.plannedBranch].scope, diagnostics);
+    return;
+  }
   for (const GenerateBranchIR& branch : node.branches)
     walkGapScope(branch.scope, diagnostics);
 }

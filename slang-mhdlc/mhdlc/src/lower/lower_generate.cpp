@@ -421,6 +421,8 @@ struct GenerateEmitter::Impl {
 
   std::string emitLoopIterations(const infer::GenerateNodeIR& node, int indent,
                                  const EmitContext& ctx);
+  std::string emitSelectedBranch(const infer::GenerateNodeIR& node, int indent,
+                                 const EmitContext& ctx);
   std::string emitNestedRegion(const infer::GenerateNodeIR& node, int indent,
                                const EmitContext& ctx);
   void emitMember(std::string& out, const infer::GenerateMemberIR& member,
@@ -452,6 +454,50 @@ std::string GenerateEmitter::Impl::emitNestedRegion(
   return out;
 }
 
+std::string GenerateEmitter::Impl::emitSelectedBranch(
+    const infer::GenerateNodeIR& node, int indent, const EmitContext& ctx) {
+  if (!node.planned)
+    throwUnsupported(node.kind == infer::GenerateKind::If ? "if" : "case",
+                     nodeLocation(node));
+  if (node.plannedBranch >= node.branches.size())
+    return {};
+
+  const infer::InferredGenerate* entry = nullptr;
+  if (cursor < inferred.generates.size() &&
+      inferred.generates[cursor].node == &node) {
+    entry = &inferred.generates[cursor++];
+  }
+  if (!entry)
+    throwUnsupported(node.kind == infer::GenerateKind::If ? "if" : "case",
+                     nodeLocation(node));
+
+  const infer::GenerateBranchIR& branch = node.branches[node.plannedBranch];
+  std::string label = bodyLabel(branch.body);
+  if (!label.empty())
+    label = mapGeneratedName(ctx, label);
+  else
+    label = "genblk_" + std::to_string(node.order);
+
+  EmitContext inner = withSubst(entry->subst);
+  std::string declarations =
+      iterationDeclarations(*entry, indent + kBlockOffset, inner);
+  if (declarations.empty() && entry->scope->members.empty())
+    return {};
+
+  std::string out;
+  appendLineDirective(out, inner,
+                      branch.body ? branch.body->getFirstToken().location()
+                                  : nodeLocation(node));
+  appendLine(out, indent, "begin : " + label);
+  if (!declarations.empty()) {
+    appendLineDirective(out, inner, nodeLocation(node));
+    out += declarations;
+  }
+  emitScopeMembers(out, *entry->scope, indent + kBlockOffset, inner, entry);
+  appendLine(out, indent, "end");
+  return out;
+}
+
 void GenerateEmitter::Impl::emitMember(std::string& out,
                                        const infer::GenerateMemberIR& member,
                                        int indent, const EmitContext& ctx,
@@ -467,6 +513,12 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
     }
     if (nested.kind == infer::GenerateKind::Loop && nested.planned) {
       out += emitLoopIterations(nested, indent, ctx);
+      return;
+    }
+    if ((nested.kind == infer::GenerateKind::If ||
+         nested.kind == infer::GenerateKind::Case) &&
+        nested.planned) {
+      out += emitSelectedBranch(nested, indent, ctx);
       return;
     }
     if (nested.containsMetaHDL)
@@ -687,10 +739,9 @@ std::string GenerateEmitter::emit(const infer::GenerateNodeIR& node) {
       break;
     case infer::GenerateKind::If:
     case infer::GenerateKind::Case:
-      // Only an active if/case reaches lowering and the gap check above rejects
-      // it; a pure SystemVerilog construct is never intercepted by lower.cpp.
-      throwUnsupported(node.kind == infer::GenerateKind::If ? "if" : "case",
-                       nodeLocation(node));
+      inner = impl_->emitSelectedBranch(node, kModuleIndent + kBlockOffset,
+                                        impl_->base);
+      break;
   }
   if (inner.empty())
     return {};
