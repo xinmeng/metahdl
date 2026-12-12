@@ -80,18 +80,27 @@ std::string ParsedMetaHDLFile::postProcessedText() const {
   // Only printable trivia is emitted. Directives (including the MetaHDL `let`,
   // `for`, `if`, ... forms) and skipped tokens are preprocessor bookkeeping
   // whose raw text is empty; disabled branches must not reappear either.
-  auto appendTrivia = [](std::string& out, const slang::parsing::Token& token) {
+  std::string result;
+  size_t outputLine = 1;
+  auto appendText = [&result, &outputLine](std::string_view text) {
+    result += text;
+    for (char c : text) {
+      if (c == '\n')
+        ++outputLine;
+    }
+  };
+  auto appendTrivia = [&appendText](const slang::parsing::Token& token) {
     bool hasWhitespace = false;
     for (const auto& trivia : token.trivia()) {
       switch (trivia.kind) {
         case slang::parsing::TriviaKind::Whitespace:
         case slang::parsing::TriviaKind::EndOfLine:
           hasWhitespace = true;
-          out += trivia.getRawText();
+          appendText(trivia.getRawText());
           break;
         case slang::parsing::TriviaKind::LineComment:
         case slang::parsing::TriviaKind::BlockComment:
-          out += trivia.getRawText();
+          appendText(trivia.getRawText());
           break;
         default:
           break;
@@ -100,24 +109,54 @@ std::string ParsedMetaHDLFile::postProcessedText() const {
     return hasWhitespace;
   };
 
-  std::string result;
+  // `-CL` anchors the preserved expansion to the original source, using the
+  // same directive shape as the generated SystemVerilog. A directive is
+  // emitted for the first token and whenever the emitted text no longer lines
+  // up with the token's source line (loop replay, include files, skipped
+  // directives). `-L` disables them, matching generated-output behavior.
+  const bool lineDirectives = opt_.lineDirective && !opt_.noLineDirective;
+  bool wroteToken = false;
+  std::string lastFile;
+
   bool first = true;
   while (true) {
     slang::parsing::Token token = preprocessor.next();
     if (token.kind == slang::parsing::TokenKind::EndOfFile) {
       // Keep trailing comments / the final newline so the preserved file is a
       // faithful text rendition of the expansion.
-      appendTrivia(result, token);
+      appendTrivia(token);
       break;
     }
 
-    const bool hadWhitespace = appendTrivia(result, token);
+    const bool hadWhitespace = appendTrivia(token);
+    bool wroteLineDirective = false;
+    if (lineDirectives && token.location().valid()) {
+      const slang::SourceLocation location = token.location();
+      const size_t sourceLine = sourceManager.getLineNumber(location);
+      const std::string_view sourceFile = sourceManager.getFileName(location);
+      if (!wroteToken || sourceFile != lastFile || outputLine != sourceLine) {
+        if (!result.empty() && result.back() != '\n')
+          appendText("\n");
+        appendText("`line ");
+        appendText(std::to_string(sourceLine));
+        appendText(" \"");
+        appendText(sourceFile);
+        appendText("\" 0\n");
+        // The directive maps the next physical line to sourceLine; keep the
+        // running comparison in that coordinate space.
+        outputLine = sourceLine;
+        lastFile = sourceFile;
+        wroteLineDirective = true;
+      }
+    }
+
     // Expansion can concatenate tokens whose trivia carries no separating
     // whitespace; keep the text readable without changing the token stream.
-    if (!first && !hadWhitespace)
-      result.push_back(' ');
-    result += token.rawText();
+    if (!first && !hadWhitespace && !wroteLineDirective)
+      appendText(" ");
+    appendText(token.rawText());
     first = false;
+    wroteToken = true;
   }
   return result;
 }

@@ -43,8 +43,10 @@ public:
   /// options and serializes the expanded token stream (printable leading
   /// trivia plus token raw text). MetaHDL directives are consumed by the
   /// preprocessor and are not part of the result, so the text shows the
-  /// expansion only. The parse state and diagnostics of this object are left
-  /// untouched; this is used by `--preserve-postpp-file`.
+  /// expansion only. With `-CL` (and no `-L`) the text is anchored to the
+  /// original source with `` `line <line> "<file>" 0`` directives, matching
+  /// the generated SystemVerilog. The parse state and diagnostics of this
+  /// object are left untouched; this is used by `--preserve-postpp-file`.
   std::string postProcessedText() const;
 
   /// The single implicit MetaHDL module parsed from the file, or nullptr when
