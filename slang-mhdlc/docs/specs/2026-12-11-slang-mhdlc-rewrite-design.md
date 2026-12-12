@@ -391,6 +391,23 @@ slang-mhdlc/
   自动互连；局部变量作用域；-verilog 不兼容报错。
 - 验收：特性矩阵全过；IB 大型库 header 解析基线达标。
 
+M2 类型化连接与参数规则（2026-12-12 补充）：
+
+- **struct/union/enum 端口**：与端口相连的网必须使用同一种类型定义（保留
+  package 限定名或等价 import），不得退化为同宽的 `logic` 向量。类型宽度由
+  typedef 解析；类型带参数时宽度保持符号化，不得按实例值折叠丢失参数。
+- **interface 端口**：连接必须是同一 interface 类型的实例，并校验 modport；
+  `.mhdl` 支持 interface 实例声明。类型不匹配、modport 不匹配或未连接时报错
+  （M2 窄规则，不做猜测性互连）。
+- **参数传递**：模块例化与 interface 实例的参数覆盖都要输出到生成的 SV；
+  影响 struct/interface 定义宽度的参数随实例传递并保持参数化。
+- **package 依赖**：struct/参数/类型定义位于 package 时，生成的 SV 必须
+  `import` 对应 package（去重、位于使用之前），或使用等价的限定名；
+  `-verilog` 模式下 package 相关类型报 `mhdl::verilog-unsupported`。
+- **验收**：DWC `dllp_struct`（33 bit，`pex16_cx_pl_pkg`）与 Ordrb interface
+  用例在无需手工向量、无需名称透传的情况下完成类型化推断并 elaborate；
+  类型/modport/参数不一致的负例必须报错并带源位置。
+
 ### M3 整合与发布
 
 - design-analysis-mode 正式命名与别名弃用流程、文档更新（metahdl_doc.org）、

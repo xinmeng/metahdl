@@ -1086,6 +1086,28 @@ M1 验收按“生成代码可 parse+elaborate、接口/结构等价”判定，
 - **per-module 重排版开关**：M1 固定 CST 保真打印，无 per-module 重排版
   开关。
 
+*** M2 类型化连接与 package 验收（2026-12-12 补充）
+
+- **struct/union/enum**：连接到 typed 端口的网必须声明为同一种类型
+  （package 限定名保留），不得退化为同宽 `logic` 向量；推断出的网继承
+  IB 端口的类型。typedef 宽度由 package/编译单元解析，参数化宽度保持
+  符号化。
+- **interface**：连接必须是同类型 interface 实例并校验 modport；
+  `.mhdl` 增加 interface 实例声明；类型/modport 不匹配或未连接报错。
+- **参数传递**：模块与 interface 实例的参数覆盖写入生成 SV；影响
+  struct/interface 宽度的参数随实例传递。
+- **package import**：生成声明引用了 package 内 struct/参数/类型时，
+  自动在生成 SV 中 import 对应 package（去重、位于使用前）；Verilog
+  模式报 `mhdl::verilog-unsupported`。
+- **改造点**：IB 需建立 typedef/struct/enum 宽度与 package 依赖表；
+  `ModulePort`/`DeclIR` 增加类型名、package、modport 与类型参数；
+  推断做类型一致性检查而不是仅宽度约束；lowering 输出类型化声明、
+  interface 实例与 import。
+- **测试升级**：M2 落地后 `dwc/infer_struct_ports` 应自动得到 33-bit
+  `dllp_struct` 类型（无需 `infer_struct_vectors` 的手写向量）；
+  `infer_if_*` 从名称透传升级为 interface 实例 + modport 校验；补充
+  类型/modport/参数不匹配的负例。现有 M1 用例在升级前继续固定现状。
+
 *** 与旧 mhdlc 的行为差异（有意保留）
 
 - 无尺寸算术按计划取 32 bit（旧工具 1 bit）；sink-only 信号仍为 1 bit。
