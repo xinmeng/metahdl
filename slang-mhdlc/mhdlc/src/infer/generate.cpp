@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -31,6 +32,8 @@ using namespace slang::syntax;
 /// so a runaway loop would be more expensive to infer than to elaborate. A loop
 /// that exceeds the cap is reported and not expanded.
 constexpr size_t kMaxGenerateIterations = 4096;
+
+const ExpressionSyntax& stripParens(const ExpressionSyntax& expr);
 
 std::string locationText(slang::SourceLocation location) {
   if (!location.valid())
@@ -727,6 +730,80 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
       context.graph.addSink(name, sink);
   }
 
+  // A constant loop that runs N times instantiates its body N times, so a
+  // driver of an outer net inside the body drives that net N times. The source
+  // construct is inferred once, which would otherwise collapse those repeated
+  // drivers into one site; add one synthetic site per repetition so the
+  // direction lint reports the multi-driver exactly like N unrolled copies.
+  //
+  // Only whole-net targets count: a genvar-indexed slice (`out[k]`, or an
+  // instance port connected to `out[k]`) drives a different bit in every
+  // iteration, so treating it as repeated would be a false positive.
+  if (context.loopRepeatsExact && context.loopRepeats > 1) {
+    // A nested pair of loops at the per-loop cap could repeat a driver
+    // millions of times; the lint message only needs a bounded count.
+    constexpr size_t kMaxReportedRepeats = 256;
+    const size_t repeats =
+        std::min(context.loopRepeats, kMaxReportedRepeats);
+    std::set<std::string> wholeNetDrivers;
+    for (const ResolvedInstance& instance : resolved) {
+      for (const InstanceConnection& connection : instance.connections) {
+        if (connection.plainNet && !connection.netName.empty() &&
+            (connection.direction == mhdlc::PortDir::Output ||
+             connection.direction == mhdlc::PortDir::Inout))
+          wholeNetDrivers.insert(connection.netName);
+      }
+    }
+    for (const BlockIR& block : local.blocks) {
+      if (!block.syntax)
+        continue;
+      if (block.kind == BlockIR::Kind::ContinuousAssign) {
+        for (const auto* assignment :
+             block.syntax->as<ContinuousAssignSyntax>().assignments) {
+          if (!assignment)
+            continue;
+          const ExpressionSyntax& target = stripParens(*assignment);
+          if (target.kind != SyntaxKind::AssignmentExpression)
+            continue;
+          const ExpressionSyntax& lhs =
+              stripParens(*target.as<BinaryExpressionSyntax>().left);
+          if (lhs.kind == SyntaxKind::IdentifierName)
+            wholeNetDrivers.insert(
+                std::string(lhs.as<IdentifierNameSyntax>().identifier.valueText()));
+        }
+      }
+      else if (block.kind == BlockIR::Kind::FF) {
+        for (const auto* item :
+             block.syntax->as<MetaHDLFFStatementSyntax>().items) {
+          if (!item || !item->target)
+            continue;
+          const ExpressionSyntax& target = stripParens(*item->target);
+          if (target.kind == SyntaxKind::IdentifierName)
+            wholeNetDrivers.insert(std::string(
+                target.as<IdentifierNameSyntax>().identifier.valueText()));
+        }
+      }
+    }
+
+    for (const std::string& name : wholeNetDrivers) {
+      if (context.generatedNames.contains(name))
+        continue;
+      const NetGraph::Node* graphNode = localGraph.find(name);
+      if (!graphNode || graphNode->drivers.empty())
+        continue;
+      std::set<const void*> sites;
+      for (const void* site : graphNode->driverSites)
+        sites.insert(site);
+      if (sites.empty())
+        sites.insert(nullptr);
+      for (size_t repeat = 1; repeat < repeats; ++repeat) {
+        for (size_t site = 0; site < sites.size(); ++site)
+          context.graph.addDriver(name, graphNode->drivers.front(),
+                                  context.makeRepeatDriverSite());
+      }
+    }
+  }
+
   std::set<const void*> localProceduralSites;
   for (const BlockIR& block : local.blocks) {
     if (block.syntax && proceduralBlockKind(block.kind)) {
@@ -756,9 +833,10 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   entry.scope = &branch;
   entry.mode = plan.mode;
   entry.branch = plan.branch;
-  entry.iterationCount = plan.mode == GeneratePlan::Mode::ConstLoop
-                             ? plan.values.size()
-                             : 1;
+  // Loops are inferred once and re-emitted with their original control
+  // syntax; only constructs inferred per iteration (none today) would carry a
+  // larger count.
+  entry.iterationCount = 1;
   entry.iteration = iteration;
   entry.value = value;
   entry.subst = subst;
@@ -810,20 +888,6 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
       walkConstruct(*member.node, subst, localScope, localParams, context, out,
                     /* forced */ true);
   }
-}
-
-/// Builds and infers one iteration of a constant loop.
-void inferIteration(ModuleIR& module, GenerateNodeIR& node,
-                    const GenerateScopeIR& branch, const GeneratePlan& plan,
-                    size_t iteration, int64_t value,
-                    const GenerateSubst& parentSubst, const Scope& parentScope,
-                    const ParamEnv& parentParams,
-                    GenerateInferenceContext& context,
-                    std::vector<InferredGenerate>& out) {
-  const GenerateSubst subst(&parentSubst, node.genvarName, value);
-  inferScope(module, node, branch, plan, iteration, value,
-             WidthExpr::constant(value), subst, /* bindGenvar */ true,
-             parentScope, parentParams, context, out);
 }
 
 /// Compares the local signals inferred for every branch of a symbolic if/case.
@@ -886,39 +950,48 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
     case GenerateKind::Loop: {
       const GeneratePlan plan =
           planGenerate(node, parentScope, context.diagnostics);
-      if (plan.mode == GeneratePlan::Mode::SymLoop) {
-        if (!plan.symbolic)
-          return; // unresolved bound: already reported
+      const bool constant = plan.mode == GeneratePlan::Mode::ConstLoop;
+      if (!constant && !plan.symbolic)
+        return; // unresolved bound: already reported
+      // A zero-trip constant loop elaborates to nothing, exactly like lowering
+      // it away; there is no body left to infer or emit.
+      if (constant && plan.values.empty()) {
         node.planned = true;
-        node.symbolic = true;
-        node.plannedIterations = 1;
-        if (node.branches.empty())
-          return;
-        const GenerateSubst subst(&parentSubst, node.genvarName, std::nullopt);
-        inferScope(context.module, node, node.branches.front().scope, plan,
-                   /* iteration */ 0, /* value */ 0,
-                   WidthExpr::symbol(node.genvarName), subst,
-                   /* bindGenvar */ true, parentScope, parentParams, context,
-                   out);
+        node.plannedIterations = 0;
         return;
       }
-      if (plan.mode != GeneratePlan::Mode::ConstLoop)
+      if (node.branches.empty()) {
+        node.planned = true;
         return;
-      // A constant loop is fully planned even when it is zero-trip: lowering
-      // replaces the construct (possibly with nothing) instead of printing the
-      // original `for` header.
+      }
+      // Preserve the generate construct: infer the body exactly once with the
+      // genvar bound symbolically, so lowering re-emits the original
+      // `for (genvar ...)` header and never substitutes iteration constants
+      // into names, widths or expressions. The constant iteration values only
+      // tell repeated-driver analysis how many elaborated copies exist.
       node.planned = true;
-      node.plannedIterations = plan.values.size();
-      if (plan.values.empty())
-        return;
-      if (node.branches.empty())
-        return;
-      const GenerateScopeIR& branch = node.branches.front().scope;
-      for (size_t iteration = 0; iteration < plan.values.size(); ++iteration) {
-        inferIteration(context.module, node, branch, plan, iteration,
-                       plan.values[iteration], parentSubst, parentScope,
-                       parentParams, context, out);
+      node.symbolic = true;
+      node.plannedIterations = 1;
+      const size_t savedRepeats = context.loopRepeats;
+      const bool savedExact = context.loopRepeatsExact;
+      if (constant) {
+        const size_t count = plan.values.size();
+        context.loopRepeats =
+            context.loopRepeats > std::numeric_limits<size_t>::max() / count
+                ? std::numeric_limits<size_t>::max()
+                : context.loopRepeats * count;
       }
+      else {
+        context.loopRepeatsExact = false;
+      }
+      const GenerateSubst subst(&parentSubst, node.genvarName, std::nullopt);
+      inferScope(context.module, node, node.branches.front().scope, plan,
+                 /* iteration */ 0, /* value */ 0,
+                 WidthExpr::symbol(node.genvarName), subst,
+                 /* bindGenvar */ true, parentScope, parentParams, context,
+                 out);
+      context.loopRepeats = savedRepeats;
+      context.loopRepeatsExact = savedExact;
       return;
     }
     case GenerateKind::If:
@@ -929,6 +1002,11 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
         node.planned = true;
         node.symbolic = true;
         const size_t begin = out.size();
+        // A symbolic condition may select a different branch per iteration,
+        // so repeated-driver extrapolation cannot state a driver count for
+        // anything in either branch.
+        const bool savedExact = context.loopRepeatsExact;
+        context.loopRepeatsExact = false;
         for (size_t index = 0; index < node.branches.size(); ++index) {
           GeneratePlan branchPlan = plan;
           branchPlan.branch = index;
@@ -938,6 +1016,7 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                      /* bindGenvar */ false, parentScope, parentParams, context,
                      out);
         }
+        context.loopRepeatsExact = savedExact;
         checkSymbolicBranchConsistency(node, out, begin, context.diagnostics);
         return;
       }
@@ -1436,6 +1515,299 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
   return plan;
 }
 
+namespace {
+
+/// Driver counts of one generate subtree, keyed by the source net name.
+///
+/// A pure SystemVerilog generate tree is printed verbatim and never enters the
+/// inference net graph, so repeated drivers of the same outer net inside a
+/// `for` loop would escape the module-level multi-driver lint. This pass walks
+/// those trees directly: unconditional members sum, if/case branches take the
+/// per-branch maximum (they are mutually exclusive), and loops multiply by
+/// their constant iteration count.
+struct PassThroughDriverCount {
+  size_t count = 0;
+  slang::SourceLocation location;
+};
+
+using PassThroughDriverMap = std::map<std::string, PassThroughDriverCount>;
+
+void addPassThroughDriver(PassThroughDriverMap& drivers, std::string_view name,
+                          slang::SourceLocation location, size_t count = 1) {
+  if (name.empty())
+    return;
+  auto [it, inserted] = drivers.try_emplace(std::string(name));
+  if (inserted || it->second.count == 0)
+    it->second.location = location;
+  it->second.count += count;
+}
+
+void sumPassThroughDrivers(PassThroughDriverMap& destination,
+                           const PassThroughDriverMap& source,
+                           size_t multiplier = 1) {
+  for (const auto& [name, info] : source)
+    addPassThroughDriver(destination, name, info.location,
+                         info.count * multiplier);
+}
+
+void maxPassThroughDrivers(PassThroughDriverMap& destination,
+                           const PassThroughDriverMap& source) {
+  for (const auto& [name, info] : source) {
+    auto [it, inserted] = destination.try_emplace(name);
+    if (inserted || info.count > it->second.count) {
+      it->second.count = info.count;
+      it->second.location = info.location;
+    }
+  }
+}
+
+bool isAssignTargetKind(SyntaxKind kind) {
+  switch (kind) {
+    case SyntaxKind::AssignmentExpression:
+    case SyntaxKind::NonblockingAssignmentExpression:
+    case SyntaxKind::AddAssignmentExpression:
+    case SyntaxKind::SubtractAssignmentExpression:
+    case SyntaxKind::MultiplyAssignmentExpression:
+    case SyntaxKind::DivideAssignmentExpression:
+    case SyntaxKind::ModAssignmentExpression:
+    case SyntaxKind::AndAssignmentExpression:
+    case SyntaxKind::OrAssignmentExpression:
+    case SyntaxKind::XorAssignmentExpression:
+    case SyntaxKind::LogicalLeftShiftAssignmentExpression:
+    case SyntaxKind::LogicalRightShiftAssignmentExpression:
+    case SyntaxKind::ArithmeticLeftShiftAssignmentExpression:
+    case SyntaxKind::ArithmeticRightShiftAssignmentExpression:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void collectProceduralTargets(
+    const SyntaxNode& node,
+    std::vector<std::pair<std::string, slang::SourceLocation>>& targets) {
+  if (isAssignTargetKind(node.kind)) {
+    auto& binary = node.as<BinaryExpressionSyntax>();
+    if (binary.left) {
+      const ExpressionSyntax& lhs = stripParens(*binary.left);
+      if (lhs.kind == SyntaxKind::IdentifierName) {
+        const auto& identifier =
+            lhs.as<IdentifierNameSyntax>().identifier;
+        targets.emplace_back(std::string(identifier.valueText()),
+                             identifier.location());
+      }
+    }
+  }
+  for (uint32_t index = 0; index < node.getChildCount(); ++index) {
+    if (const SyntaxNode* child = node.childNode(index))
+      collectProceduralTargets(*child, targets);
+  }
+}
+
+void collectPassThroughScopeLocals(const GenerateScopeIR& scope,
+                                   std::set<std::string>& locals);
+
+void collectPassThroughNodeLocals(const GenerateNodeIR& node,
+                                  std::set<std::string>& locals) {
+  for (const auto& branch : node.branches)
+    collectPassThroughScopeLocals(branch.scope, locals);
+}
+
+void collectPassThroughScopeLocals(const GenerateScopeIR& scope,
+                                   std::set<std::string>& locals) {
+  // Pure scopes are not populated into inference lists; read the declaration
+  // names from the CST members directly.
+  for (const auto& member : scope.members) {
+    if (member.syntax) {
+      if (member.syntax->kind == SyntaxKind::DataDeclaration) {
+        for (const auto* declarator :
+             member.syntax->as<DataDeclarationSyntax>().declarators) {
+          if (declarator && !declarator->name.isMissing())
+            locals.insert(std::string(declarator->name.valueText()));
+        }
+      }
+      else if (member.syntax->kind == SyntaxKind::NetDeclaration) {
+        for (const auto* declarator :
+             member.syntax->as<NetDeclarationSyntax>().declarators) {
+          if (declarator && !declarator->name.isMissing())
+            locals.insert(std::string(declarator->name.valueText()));
+        }
+      }
+    }
+    if (member.node)
+      collectPassThroughNodeLocals(*member.node, locals);
+  }
+  for (const auto& decl : scope.decls) {
+    if (!decl.name.empty())
+      locals.insert(decl.name);
+  }
+}
+
+PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
+                                            const Scope& moduleScope,
+                                            std::vector<Diagnostic>& scratch);
+
+PassThroughDriverMap analyzePassThroughScope(const GenerateScopeIR& scope,
+                                             const Scope& moduleScope,
+                                             std::vector<Diagnostic>& scratch) {
+  PassThroughDriverMap drivers;
+  for (const auto& member : scope.members) {
+    if (member.syntax) {
+      switch (member.syntax->kind) {
+        case SyntaxKind::ContinuousAssign: {
+          for (const auto* assignment :
+               member.syntax->as<ContinuousAssignSyntax>().assignments) {
+            if (!assignment)
+              continue;
+            const ExpressionSyntax& expression = stripParens(*assignment);
+            if (expression.kind != SyntaxKind::AssignmentExpression)
+              continue;
+            const auto& binary = expression.as<BinaryExpressionSyntax>();
+            if (!binary.left)
+              continue;
+            const ExpressionSyntax& lhs = stripParens(*binary.left);
+            if (lhs.kind == SyntaxKind::IdentifierName) {
+              const auto& identifier =
+                  lhs.as<IdentifierNameSyntax>().identifier;
+              addPassThroughDriver(drivers, identifier.valueText(),
+                                   identifier.location());
+            }
+          }
+          break;
+        }
+        case SyntaxKind::AlwaysBlock:
+        case SyntaxKind::AlwaysCombBlock:
+        case SyntaxKind::AlwaysFFBlock:
+        case SyntaxKind::AlwaysLatchBlock:
+        case SyntaxKind::InitialBlock:
+        case SyntaxKind::FinalBlock: {
+          auto& procedural =
+              member.syntax->as<ProceduralBlockSyntax>();
+          std::vector<std::pair<std::string, slang::SourceLocation>> targets;
+          if (procedural.statement)
+            collectProceduralTargets(*procedural.statement, targets);
+          // One procedural block is one driver site per net, regardless of how
+          // many paths inside it assign the same net.
+          std::set<std::string> seen;
+          for (const auto& [name, location] : targets) {
+            if (seen.insert(name).second)
+              addPassThroughDriver(drivers, name, location);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    if (member.node)
+      sumPassThroughDrivers(
+          drivers,
+          analyzePassThroughNode(*member.node, moduleScope, scratch));
+  }
+  return drivers;
+}
+
+PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
+                                            const Scope& moduleScope,
+                                            std::vector<Diagnostic>& scratch) {
+  PassThroughDriverMap drivers;
+  switch (node.kind) {
+    case GenerateKind::Region:
+      for (const auto& branch : node.branches)
+        sumPassThroughDrivers(
+            drivers,
+            analyzePassThroughScope(branch.scope, moduleScope, scratch));
+      return drivers;
+    case GenerateKind::Loop: {
+      // A symbolic or unresolved bound cannot state an iteration count; stay
+      // silent instead of guessing, matching the inferred-loop policy.
+      const GeneratePlan plan =
+          planGenerate(node, moduleScope, scratch);
+      if (plan.mode != GeneratePlan::Mode::ConstLoop || plan.symbolic ||
+          plan.values.empty() || node.branches.empty())
+        return drivers;
+      PassThroughDriverMap body = analyzePassThroughScope(
+          node.branches.front().scope, moduleScope, scratch);
+      // Names declared inside the loop are per-iteration storage, not one
+      // shared outer net.
+      std::set<std::string> locals;
+      collectPassThroughScopeLocals(node.branches.front().scope, locals);
+      if (!node.genvarName.empty())
+        locals.insert(node.genvarName);
+      for (auto it = body.begin(); it != body.end();) {
+        if (locals.contains(it->first))
+          it = body.erase(it);
+        else
+          ++it;
+      }
+      sumPassThroughDrivers(drivers, body, plan.values.size());
+      return drivers;
+    }
+    case GenerateKind::If:
+    case GenerateKind::Case: {
+      GeneratePlan plan = planGenerate(node, moduleScope, scratch);
+      if (plan.mode == GeneratePlan::Mode::SelectedIf ||
+          plan.mode == GeneratePlan::Mode::SelectedCase) {
+        if (plan.branch < node.branches.size())
+          return analyzePassThroughScope(node.branches[plan.branch].scope,
+                                         moduleScope, scratch);
+        return drivers;
+      }
+      if (!plan.symbolic)
+        return drivers;
+      // Symbolic branches are mutually exclusive: the driver count of one
+      // execution is the maximum over branches.
+      for (const auto& branch : node.branches)
+        maxPassThroughDrivers(
+            drivers,
+            analyzePassThroughScope(branch.scope, moduleScope, scratch));
+      return drivers;
+    }
+  }
+  return drivers;
+}
+
+void lintPassThroughGenerateLoops(const GenerateNodeIR& node,
+                                  const Scope& moduleScope,
+                                  std::vector<Diagnostic>& diagnostics) {
+  if (node.containsMetaHDL)
+    return; // active inference owns every construct in this subtree
+  if (node.kind == GenerateKind::Loop) {
+    if (node.branches.empty())
+      return;
+    std::vector<Diagnostic> scratch;
+    PassThroughDriverMap drivers =
+        analyzePassThroughNode(node, moduleScope, scratch);
+    std::set<std::string> locals;
+    collectPassThroughScopeLocals(node.branches.front().scope, locals);
+    if (!node.genvarName.empty())
+      locals.insert(node.genvarName);
+    for (const auto& [name, info] : drivers) {
+      if (locals.contains(name) || info.count <= 1)
+        continue;
+      // An undeclared LHS in a generate block creates an implicit net that is
+      // local to that generated block, so only a declared module-level net can
+      // be multiply driven from here.
+      if (moduleScope.resolve(name) != NameClass::ModuleSignal)
+        continue;
+      diagnostics.push_back(Diagnostic::warning(
+          "mhdl::infer.multi-driver",
+          "net '" + name + "' has " + std::to_string(info.count) +
+              " drivers",
+          info.location));
+    }
+    return;
+  }
+  for (const auto& branch : node.branches) {
+    for (const auto& member : branch.scope.members) {
+      if (member.node)
+        lintPassThroughGenerateLoops(*member.node, moduleScope, diagnostics);
+    }
+  }
+}
+
+} // namespace
+
 std::vector<InferredGenerate> inferGenerateLoops(
     ModuleIR& ir, GenerateInferenceContext& context) {
   std::vector<InferredGenerate> result;
@@ -1443,6 +1815,11 @@ std::vector<InferredGenerate> inferGenerateLoops(
     if (member.node)
       walkConstruct(*member.node, GenerateSubst(), *ir.moduleScope, context.params,
                     context, result, /* forced */ false);
+  }
+  for (const GenerateMemberIR& member : ir.body) {
+    if (member.node)
+      lintPassThroughGenerateLoops(*member.node, *ir.moduleScope,
+                                   context.diagnostics);
   }
   return result;
 }

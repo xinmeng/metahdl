@@ -1913,6 +1913,57 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
 - rawcode/`metahdl` control/port declaration/interface instance 出现在
   活动 generate（含符号构造任一分支）仍 fail-closed。
 
+** 2026-12-12 语义修正：常量循环不再展开
+
+用户反馈指出，把 genvar 替换成迭代常数（`begin : g_0`、
+`logic [1:0] w_1`）不是 generate 语义。现在常量循环与参数循环走同一
+条符号路径：
+
+- 推断：`walkConstruct` 对常量非零循环只调用一次 `inferScope`，
+  genvar 绑定为 `WidthExpr::symbol`，`GenerateSubst` 链为 `nullopt`；
+  `node.symbolic=true`。局部声明/隐式网/ff/fsm/实例名保持源码拼写，
+  宽度保留符号表达式（`w_k` 为 `k+1`，实例输出为 `k+6`）。
+  `inferIteration` 与逐迭代入口删除。
+- lowering：`emitSymbolicLoop` 重发原始
+  `for (genvar k = init; cond; step) begin : label`，不再生成
+  `g_<n>` 块，也不替换名字/位宽。零次常量循环仍判定为无展开，整段
+  消失（`emitLoopIterations` 只服务这个分支）。
+- 多驱动：常量循环体推断一次，但 elaboration 会产生 N 个副本。
+  `GenerateInferenceContext` 新增 `loopRepeats`/`loopRepeatsExact`，
+  按嵌套常量循环计数相乘；`inferScope` 对合并到模块图的每个外层网
+  驱动补充 `loopRepeats-1` 个合成 driver site，由现有
+  `mhdl::infer.multi-driver` lint 报告 `net 'out' has N drivers`
+  （例如用户例 `for (k<2) modc u_k(.o1(out))` → 2 drivers）。只有整网
+  目标计重复：genvar 索引的位片（`.o1(out[k])`、`out[k] = ...`）每
+  迭代驱动不同位，不报 multidriver。符号边界或符号 if/case 分支无法
+  确定执行次数，保持静默；genvar 参数化的局部网不计重复。
+- 纯 SV 透传循环的多驱动：`generate_syntax.mhdl` 里
+  `for (genvar k = 0; k < 2; k++) assign dup = d[k];` 起初不报
+  multidriver。根因是 `walkConstruct` 对
+  `!node.containsMetaHDL` 的构造直接返回（纯 SV 交给透传，不需要
+  推断），重复驱动计数也随之跳过。修复为独立的 CST 扫描
+  `lintPassThroughGenerateLoops`：对纯 SV generate 构造按
+  “无成员计数相加、if/case 选中分支、符号分支取各分支最大、常量循环
+  乘以迭代次数、零次/符号/未决循环跳过”的口径统计整网左值驱动数；
+  循环体/块内声明的局部名与 genvar 先剔除，且只有解析为模块级信号的
+  名字才报告（未声明名字在 generate 块内是块级隐式网，每块独立）。
+  连续赋值按 LHS 裸标识符计一次，过程块按每条 always/initial 中每个
+  被赋裸网计一次；实例出的合成 driver site 天然表现为多条。该扫描只
+  补透传树的计数，active 树仍由推断路径负责，二者不重叠。
+- 测试：`infer_generate_test.cpp` 全量改写为“单次符号推断”，新增
+  重复驱动正/反例（单次循环、`out_k` 参数化网、嵌套 2×2=4 drives、
+  常量 if 分支内重复、位片不误报、符号边界/符号 if 分支静默，以及
+  纯 SV 透传循环的整网重复、循环内局部名、过程块重复与常量 if 选择）；
+  `lower_generate_test.cpp` 断言循环头逐字保留、位宽符号化，并新增
+  generate 语法专项 `[lower][generate][syntax]`（region、升/降/复合
+  步进/`!=` 循环头、常量+符号 if/case、多标签/无 default/仅 default
+  case、嵌套循环、未命名块、if 内嵌 case、零次循环，共 12 组源，全部
+  经 slang parse+elaborate 0 error）。
+- golden：`generate_const` 更新为保留循环的形态（`logic [k:0] w_k`、
+  `modc #(.A(k + 1)) u_k (.o1(out_k))`、`q_k` ff）；新增
+  `generate_syntax`（覆盖上述语法形态，31 个 golden 全部逐字节通过并
+  elaborate）。
+
 ** 验证数据（2026-12-12，本机）
 
 - `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过（新增
@@ -1928,8 +1979,29 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
   `generate_passthrough`；全部 golden 通过。
 - real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
   28 ok / 22 error，manifest 未变；无 ok 回退。
+- 2026-12-12 语义修正 + 透传扫描 + 彩色标签后：`mhdlc_tests` 503 例 /
+  4459 断言全过；golden 31/31（含 `generate_syntax` 的
+  `net 'dup' has 2 drivers`）；generate 标签 60 例 / 582 断言全过；
+  `ctest` 38/38 通过（含 security-smmu）。
 
-** 边界与后续
+** 彩色诊断标签（2026-12-12）
+
+- 需求：屏幕上的 error/warning 用不同颜色，柔和且醒目。实现为
+  `printSeverityLabel`（`frontend.cpp`），所有诊断出口统一走它：
+  `printSlangDiagnostics`、driver 的 `printDiagnostic`/
+  `reportInferDiagnostics`/`reportLowerError`/`reportError` 与
+  `catch` 异常分支。
+- 配色（ANSI 256 色，仅染色标签本身，消息正文保持终端默认色）：
+  error `\e[1;38;5;203m`（柔和红）、warning `\e[1;38;5;214m`
+  （柔和琥珀）、note `\e[38;5;110m`（柔和蓝）、fatal
+  `\e[1;38;5;198m`。标签后立即 `\e[0m`。
+- 生效条件：仅 `isatty(STDERR_FILENO)`；`NO_COLOR` 或 `TERM=dumb`
+  时纯文本。重定向到文件/管道的输出不带转义序列，golden 逐字节比较与
+  ctest 日志保持稳定；runner 捕获 stderr 后自行回显，同样不受影响。
+- 验证：`script -q /dev/null` 下警告显示 `1;38;5;214`、错误显示
+  `1;38;5;203`；管道运行 `grep $'\e'` 计数为 0。
+
+** 边界与后续（M2-D）
 
 - pattern/`matches` 形式的 case generate 仍 fail-closed；普通常量/符号
   case 已支持。符号分支之间只比较同名局部信号，FSM 状态常量的同名冲突

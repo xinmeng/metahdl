@@ -224,6 +224,22 @@ struct GenerateInferenceContext {
   /// wire/reg classification.
   std::vector<const void*>& proceduralSites;
   std::vector<Diagnostic>& diagnostics;
+  /// Product of the iteration counts of every enclosing constant loop. A
+  /// driver inside such a loop reaches an outer net once per iteration, just
+  /// like the equivalent unrolled copies would.
+  size_t loopRepeats = 1;
+  /// True while every enclosing loop has a constant iteration count. A
+  /// symbolic bound leaves the repetition count open, so repeated-driver
+  /// linting stays silent instead of guessing.
+  bool loopRepeatsExact = true;
+  /// Synthetic driver-site identities that let the direction lint count one
+  /// repeated driver per loop iteration.
+  std::vector<std::unique_ptr<char>> repeatDriverSites;
+
+  const void* makeRepeatDriverSite() {
+    repeatDriverSites.push_back(std::make_unique<char>(0));
+    return repeatDriverSites.back().get();
+  }
 };
 
 /// Infers the active constant `for` generate loops of @a ir.

@@ -98,8 +98,10 @@ void printDiagnostic(const slang::SourceManager& sourceManager, ControlSeverity 
                      const std::string& code, const std::string& message,
                      slang::SourceLocation location) {
   printLocationPrefix(sourceManager, location);
-  std::fprintf(stderr, "%s: %s [%s]\n", severity == ControlSeverity::Error ? "error" : "warning",
-               message.c_str(), code.c_str());
+  const std::string_view label =
+      severity == ControlSeverity::Error ? "error" : "warning";
+  printSeverityLabel(label);
+  std::fprintf(stderr, ": %s [%s]\n", message.c_str(), code.c_str());
 }
 
 struct DependencyRef {
@@ -365,7 +367,8 @@ void Compiler::reportError(std::string code, std::string message,
     printLocationPrefix(*sourceManager, location);
   else
     std::fputs("slang-mhdlc: ", stderr);
-  std::fprintf(stderr, "error: %s [%s]\n", message.c_str(), code.c_str());
+  printSeverityLabel("error");
+  std::fprintf(stderr, ": %s [%s]\n", message.c_str(), code.c_str());
 }
 
 void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
@@ -419,8 +422,9 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
     }
 
     printLocationPrefix(sourceManager, diagnostic.location);
-    std::fprintf(stderr, "%.*s: %s [%s]\n", static_cast<int>(severity.size()), severity.data(),
-                 diagnostic.message.c_str(), diagnostic.code.c_str());
+    printSeverityLabel(severity);
+    std::fprintf(stderr, ": %s [%s]\n", diagnostic.message.c_str(),
+                 diagnostic.code.c_str());
 
     if (diagnostic.severity != infer::Severity::Warning)
       continue;
@@ -436,7 +440,9 @@ void Compiler::reportLowerError(const lower::LowerError& error,
   hadError_ = true;
   const lower::Diagnostic& diagnostic = error.diagnostic();
   printLocationPrefix(sourceManager, diagnostic.location);
-  std::fprintf(stderr, "error: %s [%s]\n", diagnostic.message.c_str(), diagnostic.code.c_str());
+  printSeverityLabel("error");
+  std::fprintf(stderr, ": %s [%s]\n", diagnostic.message.c_str(),
+               diagnostic.code.c_str());
 }
 
 void Compiler::registerInterface(const ModuleInterface& iface, std::string_view lookupName) {
@@ -570,7 +576,8 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
         printLocationPrefix(*sourceManager, location);
       else
         std::fputs("slang-mhdlc: ", stderr);
-      std::fprintf(stderr, "error: %s\n", e.what());
+      printSeverityLabel("error");
+      std::fprintf(stderr, ": %s\n", e.what());
       return false;
     }
     loadedSystemVerilog_.insert(canonical);

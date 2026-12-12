@@ -1,9 +1,9 @@
-// Constant generate-loop lowering (M2 task A3).
+// Active generate lowering (M2 task A3).
 //
-// Inference (A2) expands every active constant `for` generate loop into one
-// `InferredGenerate` per iteration, in pre-order: an outer iteration first,
-// then its nested iterations. This file rewrites the original construct at its
-// module-body member slot:
+// Inference (A2) plans every active generate construct; lowering rewrites the
+// original construct at its module-body member slot without changing its
+// generate semantics. A `for` generate loop is re-emitted with its original
+// header; the genvar never becomes an iteration constant:
 //
 //     for (genvar k = 0; k < 2; k++) begin : g
 //       nonport [k:0] w_k;
@@ -13,36 +13,30 @@
 // becomes
 //
 //     generate
-//        begin : g_0
-//           logic w_0;
-//           assign w_0 = bus[0:0];
-//        end
-//        begin : g_1
-//           logic [1:0] w_1;
-//           assign w_1 = bus[1:0];
+//        for (genvar k = 0; k < 2; k++) begin : g
+//           logic [k:0] w_k;
+//           assign w_k = bus[k:0];
 //        end
 //     endgenerate
 //
-// - Every iteration gets its own named generate block, so per-iteration
-//   declarations (including FSM state constants) never collide.
-// - The block label is the loop-body label mapped through the iteration's
-//   `GenerateSubst` (`g` -> `g_0`); a label that is not parameterized by the
-//   genvar gets a deterministic `_<iteration index>` suffix so sibling labels
-//   stay unique, and a loop body without a label is named
-//   `genblk_<construct order>_<iteration index>`.
+// - MetaHDL declarations are synthesized from the single symbolic iteration
+//   scope, so per-iteration identities stay parameterized by the genvar and
+//   the elaborated generate blocks keep their own scopes.
+// - A provably zero-trip constant loop elaborates to nothing and is lowered
+//   away.
+// - A constant `if`/`case` still selects its branch; a parameter-dependent
+//   one is re-emitted with its original control syntax.
 // - A pure SystemVerilog `generate ... endgenerate` region without active
 //   constructs keeps the verbatim path in lower.cpp and stays byte-identical.
 //   An active region is re-emitted with its pass-through members re-indented
-//   and every planned loop replaced by its unrolled blocks.
-// - `-CL` anchors: the construct line starts the chunk, every iteration repeats
-//   the same anchor, and each emitted pass-through member / instance / ff / fsm
-//   keeps its own source anchor where it has one.
+//   and every planned construct replaced by its synthesized form.
+// - `-CL` anchors: the construct line starts the chunk, every pass-through
+//   member / instance / ff / fsm keeps its own source anchor where it has one.
 #include "mhdlc/lower/lower_internal.hh"
 
 #include <algorithm>
 #include <cctype>
 #include <map>
-#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -182,7 +176,8 @@ std::string mapGeneratedName(const EmitContext& ctx, std::string_view name) {
   if (!ctx.generateSubst->owns(name))
     return std::string(name);
   // Module-level identities keep their source spelling even when they contain a
-  // `_<genvar>` segment: only the generate-local names are renamed.
+  // `_<genvar>` segment. Preserved generates carry symbolic links, so the
+  // generate-local mapping below is identity.
   if (ctx.generateModule && ctx.generateModule->moduleScope &&
       ctx.generateModule->moduleScope->resolve(name) != infer::NameClass::Unknown)
     return std::string(name);
@@ -437,8 +432,6 @@ struct GenerateEmitter::Impl {
   void emitScopeMembers(std::string& out, const infer::GenerateScopeIR& scope,
                         int indent, const EmitContext& ctx,
                         const infer::InferredGenerate* entry);
-  std::string emitIterationBlock(const infer::InferredGenerate& entry, int indent,
-                                 std::string_view label);
 };
 
 std::string GenerateEmitter::Impl::emitNestedRegion(
@@ -801,76 +794,14 @@ void GenerateEmitter::Impl::emitScopeMembers(
     emitMember(out, member, indent, ctx, entry);
 }
 
-std::string GenerateEmitter::Impl::emitIterationBlock(
-    const infer::InferredGenerate& entry, int indent, std::string_view label) {
-  EmitContext ctx = withSubst(entry.subst);
-  std::string out;
-  appendLineDirective(out, ctx, nodeLocation(*entry.node));
-  appendLine(out, indent, "begin : " + std::string(label));
-  std::string declarations =
-      iterationDeclarations(entry, indent + kBlockOffset, ctx);
-  if (!declarations.empty()) {
-    appendLineDirective(out, ctx, nodeLocation(*entry.node));
-    out += declarations;
-  }
-  emitScopeMembers(out, *entry.scope, indent + kBlockOffset, ctx, &entry);
-  appendLine(out, indent, "end");
-  return out;
-}
-
 std::string GenerateEmitter::Impl::emitLoopIterations(
-    const infer::GenerateNodeIR& node, int indent, const EmitContext&) {
+    const infer::GenerateNodeIR& node, int, const EmitContext&) {
+  // Every loop with iterations is inferred symbolically and emitted by
+  // emitSymbolicLoop. Only a provably zero-trip constant loop reaches this
+  // path, and it elaborates to nothing.
   if (!node.planned)
     throwUnsupported("loop", nodeLocation(node));
-
-  // The inference stream is pre-order and contiguous per node and enclosing
-  // iteration: the next entry of this node carries the iteration count of the
-  // current enclosing iteration.
-  size_t count = 0;
-  if (cursor < inferred.generates.size() &&
-      inferred.generates[cursor].node == &node)
-    count = inferred.generates[cursor].iterationCount;
-  else if (node.plannedIterations != 0)
-    throwUnsupported("loop", nodeLocation(node));
-
-  std::vector<const infer::InferredGenerate*> entries;
-  entries.reserve(count);
-  for (size_t index = 0; index < count; ++index) {
-    if (cursor >= inferred.generates.size() ||
-        inferred.generates[cursor].node != &node)
-      throwUnsupported("loop", nodeLocation(node));
-    entries.push_back(&inferred.generates[cursor++]);
-  }
-
-  // Deterministic unique labels: map the body label through each iteration's
-  // substitution chain; a label without a genvar segment (or an unnamed body)
-  // gets a per-iteration suffix.
-  const std::string source = node.branches.empty()
-                                 ? std::string()
-                                 : bodyLabel(node.branches.front().body);
-  bool duplicated = false;
-  std::set<std::string> used;
-  for (const auto* entry : entries) {
-    if (source.empty())
-      continue;
-    const std::string label = entry->subst.mapIdentifier(source);
-    if (!label.empty() && !used.insert(label).second)
-      duplicated = true;
-  }
-
-  std::string out;
-  appendLineDirective(out, base, nodeLocation(node));
-  for (size_t index = 0; index < entries.size(); ++index) {
-    std::string label;
-    if (!source.empty())
-      label = entries[index]->subst.mapIdentifier(source);
-    if (label.empty())
-      label = "genblk_" + std::to_string(node.order) + "_" + std::to_string(index);
-    else if (duplicated)
-      label += "_" + std::to_string(index);
-    out += emitIterationBlock(*entries[index], indent, label);
-  }
-  return out;
+  return {};
 }
 
 GenerateEmitter::GenerateEmitter(const infer::InferredModule& inferred,

@@ -57,7 +57,7 @@ lexer/parser 以及自研预处理器。其优点：
 | D1 | 可执行文件承载 | C++ 主程序 + `design-analysis-mode` 以子进程调 Python 包 | 编译器前端必须 C++；分析模式复用成熟实现 |
 | D2 | IB 解析边界 | module/interface 体跳过；package/typedef/interface 声明完整解析并建符号 | struct/interface 端口类型需要真实类型系统 |
 | D3 | 推断引擎 | 混合：自研 net 图 + tentative 声明后借 slang elaboration 回填 | 方向推断必须在声明补齐前完成；类型/宽度借力 slang |
-| D4 | generate | 常量边界展开；Parameter/Localparam 边界单次符号化；边界非此二者报错；generate 例化推断信号同步参数化 | 兼顾参数化设计与可判定性 |
+| D4 | generate | 循环保留 generate 语义：常量/参数边界均单次符号化，genvar 不替换为常数；常量迭代数只用于诊断与重复驱动计数；if/case 常量选分支、符号条件双分支；边界不可归约报错 | genvar 常量替换不是 generate 语义，且会掩盖跨迭代多驱动 |
 | D5 | 输出保真 | CST 保真打印（未修改子树按原文 trivia 输出） | 保留注释与格式，diff 最小 |
 | D6 | `-verilog` | 保留；不可表达构造报错 | 兼容老流程，不做有损降级 |
 | D7 | 阶段划分 | M1 兼容 mhdlc → M2 新 SV 语法 → M3 入口整合发布 | 先拿回存量能力，再扩展 |
@@ -236,12 +236,22 @@ mhdl 文件天然支持全部 slang 语法。
 
 - 边界检查：for/if/case-generate 的条件与循环边界必须可归约为编译期常量
   或 Parameter/Localparam，否则报错；沿用 slang `maxGenerateSteps` 兜底。
-- 常量边界：推断图完全展开迭代，genvar 替换为整数；generate 内声明网按
-  迭代独立推断位宽。
+- 常量边界：循环体单次符号化推断并原样重发
+  `for (genvar ... ) begin : label`；genvar 不替换为迭代常数，名字与
+  位宽保留符号形式。常量迭代数仅用于边界检查与重复驱动计数：
+  循环内对同一外层整网的 N 次驱动报告 `mhdl::infer.multi-driver`
+  （`net 'out' has N drivers`）；genvar 索引的位片不算重复。
 - 参数符号边界：循环体单次符号化分析，genvar 参与宽度表达式；generate 内
-  例化推断出的连接信号同步参数化，声明随 generate 块输出。
-- 跨边界名字：generate 内推断名被块外引用时，只允许模块级显式数组（带
-  genvar 索引）或被推断为模块级数组；否则报错。
+  例化推断出的连接信号同步参数化，声明随 generate 块输出。符号边界无法
+  确定迭代数时重复驱动 lint 保持静默。
+- generate 内声明网按循环块作用域独立存在，不在模块级展开为迭代数组。
+- 纯 SV generate 构造（无 MetaHDL 成员）整体透传，不进入推断；其重复
+  驱动由独立的 CST 计数补报：常量循环乘迭代数、if/case 符号分支取最大、
+  零次/符号边界跳过，只报告解析为模块级信号的整网左值（循环块局部名与
+  genvar 除外），诊断同为 `mhdl::infer.multi-driver`。
+- 跨边界名字：generate 内推断名是块局部名，块外引用报
+  `mhdl::infer.generate-cross-block-reference`；只有模块级显式声明
+  （含数组）可以跨块使用。
 - if/case-generate：常量条件选分支；符号条件要求各分支推断类型一致，
   否则报错。
 

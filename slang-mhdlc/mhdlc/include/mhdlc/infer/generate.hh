@@ -13,18 +13,15 @@
 
 namespace mhdlc::infer {
 
-/// Genvar substitution chain of one generate iteration.
+/// Genvar chain of one generate loop nest.
 ///
-/// Inference keeps every local name exactly as written; a `GenerateSubst` only
-/// records how that name maps to the output identity of a concrete iteration:
-///
-/// - a standalone genvar token maps to its decimal value (`i` -> `0`);
-/// - a `_<genvar>` segment whose genvar ends at a `_` or at the end of the
-///   identifier maps to `_<value>` (`q_i_j` -> `q_0_j`);
-/// - nested loops compose because every link of the chain is applied in turn
-///   (`q_i_j` -> `q_0_1`).
-///
-/// A link without a constant value (a symbolic loop) keeps its names unchanged.
+/// Identifiers are atomic: `q_x_y` is one name, never `q`, `x`, `y`, and a
+/// genvar is never expanded inside an identifier. Loops are emitted verbatim,
+/// so every link is created without a constant value and name mapping is
+/// identity; the chain only records which genvars enclose a scope and lets
+/// `owns` apply the MetaHDL naming convention: a compiler-generated local must
+/// embed each enclosing genvar as a `_<genvar>` segment. Module-level
+/// declarations always keep their source identity.
 class GenerateSubst {
 public:
   GenerateSubst() = default;
@@ -35,10 +32,12 @@ public:
   GenerateSubst(const GenerateSubst* parent, std::string genvar,
                 std::optional<int64_t> value);
 
-  /// Maps @a name through every link of the chain.
+  /// Maps @a name through every link of the chain. Links created for the
+  /// preserved-generate pipeline carry no value, so this returns @a name
+  /// unchanged today.
   std::string mapIdentifier(std::string_view name) const;
-  /// Net-name form used for output identity. Currently identical to
-  /// @c mapIdentifier; A3 applies the same token rules to both.
+  /// Net-name form used for output identity; same behavior as
+  /// @c mapIdentifier.
   std::string mapNetName(std::string_view name) const;
 
   /// True when @a name has at least one substitution point from this chain,
@@ -90,10 +89,12 @@ struct GeneratePlan {
 /// Constant `for` loops are evaluated with @a scope's parameter environment:
 /// module parameters fold through their default expressions and local
 /// parameters/genvars of an enclosing iteration resolve through the scope
-/// chain. A symbolic bound yields `Mode::SymLoop` with no values (full symbolic
-/// inference is a later task); a bound that cannot be folded or is not an
-/// integer expression is reported as `mhdl::infer.generate-bounds-unresolved`.
-/// A loop with more than the documented iteration cap is reported as
+/// chain. The values are used for diagnostics and repeated-driver accounting;
+/// the loop body itself is inferred once with a symbolic genvar. A symbolic
+/// bound yields `Mode::SymLoop` with no values. A bound that cannot be folded
+/// or is not an integer expression is reported as
+/// `mhdl::infer.generate-bounds-unresolved`. A loop with more than the
+/// documented iteration cap is reported as
 /// `mhdl::infer.generate-too-many-iterations` and yields no values. Zero-trip
 /// loops yield no values and no diagnostic.
 GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
@@ -113,18 +114,16 @@ struct GenerateGap {
 /// A construct is lowerable when lowering can replace it at its original
 /// member slot without emitting invalid SystemVerilog:
 ///
-/// - a constant `for` generate loop with a complete iteration plan
-///   (`GenerateNodeIR::planned`, including a zero-trip loop) whose members are
-///   all declarations, pass-through SystemVerilog members, inferred ff/fsm
-///   blocks, inferred MetaHDL instances, local parameters, or nested lowerable
-///   loops;
+/// - a planned `for` generate loop (constant or symbolic), which is
+///   re-emitted with its original header and has every MetaHDL member
+///   synthesized from one symbolic iteration scope;
 /// - a `generate ... endgenerate` region whose members are all lowerable or
 ///   pure SystemVerilog pass-through;
 /// - a pure SystemVerilog `if`/`case` construct printed with substitution.
 ///
 /// Rawcode, `metahdl` control/message/exit/parse statements, port declarations,
-/// subroutines, interface instances, symbolic loops and `if`/`case` constructs
-/// that contain MetaHDL keep the surrounding construct fail-closed.
+/// subroutines and interface instances inside an active construct keep the
+/// surrounding construct fail-closed.
 std::optional<GenerateGap> findGenerateGap(const GenerateNodeIR& node);
 
 /// True when lowering synthesizes @a node instead of printing it as-is.

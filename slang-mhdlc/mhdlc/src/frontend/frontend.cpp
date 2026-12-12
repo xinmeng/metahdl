@@ -1,14 +1,50 @@
 #include "mhdlc/frontend/frontend.hh"
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string_view>
+#include <unistd.h>
 
 #include "slang/diagnostics/DiagnosticEngine.h"
 
 namespace mhdlc {
+
+namespace {
+
+bool colorDiagnosticsEnabled() {
+  static const bool enabled = [] {
+    if (std::getenv("NO_COLOR") != nullptr)
+      return false;
+    if (const char* term = std::getenv("TERM");
+        term && std::string_view(term) == "dumb")
+      return false;
+    return ::isatty(STDERR_FILENO) != 0;
+  }();
+  return enabled;
+}
+
+} // namespace
+
+void printSeverityLabel(std::string_view severity) {
+  const char* color = nullptr;
+  if (severity == "error")
+    color = "\x1b[1;38;5;203m";
+  else if (severity == "warning")
+    color = "\x1b[1;38;5;214m";
+  else if (severity == "note")
+    color = "\x1b[38;5;110m";
+  else if (severity == "fatal")
+    color = "\x1b[1;38;5;198m";
+  if (color && colorDiagnosticsEnabled())
+    std::fprintf(stderr, "%s%.*s\x1b[0m", color,
+                 static_cast<int>(severity.size()), severity.data());
+  else
+    std::fprintf(stderr, "%.*s", static_cast<int>(severity.size()),
+                 severity.data());
+}
 
 ParsedMetaHDLFile::ParsedMetaHDLFile(std::string path, std::string text,
                                      const Options& opt) :
@@ -213,7 +249,8 @@ void printSlangDiagnostics(const slang::SourceManager& sourceManager,
       std::fprintf(stderr, "%s: ", location.c_str());
     else
       std::fputs("slang-mhdlc: ", stderr);
-    std::fprintf(stderr, "%s: %s [%s]\n", std::string(severityText).c_str(),
+    printSeverityLabel(severityText);
+    std::fprintf(stderr, ": %s [%s]\n",
                  engine.formatMessage(diagnostic).c_str(),
                  std::string(slang::toString(diagnostic.code)).c_str());
   }
