@@ -78,6 +78,8 @@ M1 编译器模式限制：
   `driver`（SV/MHDL 编译、`-f`、`-l`、用法错误、M1 fail-closed 诊断）、
   `e2e-basic`（输出镜像、`-verilog`、`-CL/-L`、`-C`、`-f`、message/exit、
   循环/缺失依赖、`-mb`/`-ib` 子目录与 `METAHDL_SEARCH_PATH` include 搜索）、
-  `e2e-compile`（生成代码 slang parse+elaborate）、`golden`（7 个逐字节
-  快照）、`dwc`（外部 DWC PCIe 集成，无源码时 SKIP）。
+  `e2e-compile`（生成代码 slang parse+elaborate）、`golden`（14 个逐字节
+  快照，覆盖 ff/fsm/fsm_nc、预处理 `for/while/switch/let/::`、例化规则、
+  metahdl 变量、nonport/rawcode、package/import、初始化声明与 SV 直通）、
+  `dwc`（外部 DWC PCIe 集成，无源码时 SKIP）。
 

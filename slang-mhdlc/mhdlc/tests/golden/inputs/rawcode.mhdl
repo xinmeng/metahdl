@@ -1,0 +1,10 @@
+// rawcode is emitted verbatim.
+
+input clk;
+input d;
+output q;
+
+rawcode
+always_ff @(posedge clk)
+  q <= d;
+endrawcode

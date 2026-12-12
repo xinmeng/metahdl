@@ -1,0 +1,42 @@
+// EVAR clock/reset: ff and fsm omit explicit signals; fsm_nc has no
+// sequential block, and `ff clk;` is a reset-less register.
+
+metahdl clock = clk;
+metahdl reset = rst_n;
+
+input clk;
+input rst_n;
+input start;
+input [3:0] d;
+output busy;
+output [3:0] q;
+output [3:0] q2;
+
+ff;
+  q, d;
+endff
+
+ff clk;
+  q2, d;
+endff
+
+fsm ctrl;
+IDLE: begin
+  busy = 1'b0;
+  if (start) goto RUN;
+  else goto IDLE;
+end
+RUN: begin
+  busy = 1'b1;
+  goto IDLE;
+end
+endfsm
+
+fsm_nc monitor;
+M0: begin
+  goto M1;
+end
+M1: begin
+  goto M0;
+end
+endfsm

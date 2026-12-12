@@ -941,10 +941,16 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
   analysis-dispatch、driver、e2e-basic。
 - `./mhdlc/build/tests/mhdlc_tests` →
   `All tests passed (1977 assertions in 241 test cases)`。
-- golden runner → `golden: 7 case(s) passed`：`ff`、`ff_verilog`、
-  `fsm_cmdrx`、`arbiter`、`moda_top`、`modc_wrap`、`fidelity`；每个用例
-  逐字节比对 `expected/<case>/`，并检查缺失/多余输出、绝对路径和
-  parse/elaborate。最终修复轮与残余修复轮均未修改任何 golden expected 文件。
+- golden runner → `golden: 14 case(s) passed`：`ff`、`ff_verilog`、
+  `fsm_cmdrx`、`arbiter`、`moda_top`、`modc_wrap`、`fidelity`，
+  以及语法覆盖用例 `preproc`（`let` 函数、`` `:: ``、`switch/while`）、
+  `fsm_evar`（EVAR clock/reset、`ff;`、`ff clk;`、`fsm_nc`）、
+  `controls`（modname/outfile/portchk/message、nonport）、`rawcode`、
+  `sv_mix`（package/import、初始化声明、always_comb、裸 generate）、
+  `int_ip_top`（IB int/byte 宽度与默认连接）、`fsm_verilog`
+  （legacy `` `ifdef USE_UNIQUE `` 形式）；每个用例逐字节比对
+  `expected/<case>/`，并检查缺失/多余输出、绝对路径和 parse/elaborate。
+  含 golden expected 的最终修复均在用例扩充前完成，未修改既有 golden。
 - DWC runner → `dwc: ok (942 DWC ports, 942 expanded connections, full
   elaboration, definition resolved)`。接口快照：942 端口、1 参数、
   input=249 / output=693 / inout=0 / interface=0；生成 `top_pcie.sv`
