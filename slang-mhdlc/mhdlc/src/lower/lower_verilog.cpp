@@ -286,6 +286,58 @@ void scanVerilogSyntax(const SyntaxNode& node) {
   }
 }
 
+/// Location of a typed declaration, falling back to the module start so the
+/// diagnostic is never location-less.
+slang::SourceLocation firstTypedLocation(const infer::InferredModule& inferred,
+                                         const MetaHDLModuleSyntax& unit) {
+  for (const auto& decl : inferred.ir.decls) {
+    if (decl.isTyped && decl.location.valid())
+      return decl.location;
+  }
+  for (const auto& signal : inferred.signals) {
+    if (signal.location.valid())
+      return signal.location;
+  }
+  return unit.getFirstToken().location();
+}
+
+/// Verilog-2001 has no package imports and no named/inline struct/union/enum
+/// declarations. Reject the whole typed model before the declaration emitter
+/// can rewrite it into a same-width vector (Task 3).
+void validateVerilogTypedConstructs(const infer::InferredModule& inferred,
+                                    const MetaHDLModuleSyntax& unit) {
+  auto report = [](std::string name, slang::SourceLocation location) {
+    if (name.empty())
+      name = "an unnamed type";
+    unsupported("struct/union/enum/named type '" + name +
+                    "' is not supported in Verilog-2001; use SystemVerilog",
+                location);
+  };
+
+  for (const auto& port : inferred.ports) {
+    if (!port.info.isTyped)
+      continue;
+    const infer::InferredSignal* signal = inferred.findSignal(port.name);
+    report(port.info.typeText.empty() ? port.info.typeName : port.info.typeText,
+           signal ? signal->location : firstTypedLocation(inferred, unit));
+  }
+  for (const auto& signal : inferred.signals) {
+    if (!signal.isTyped)
+      continue;
+    report(signal.typeText.empty() ? signal.typeName : signal.typeText,
+           signal.location);
+  }
+
+  // Package imports are synthesized only for typed declarations, so this is a
+  // consistency guard: if the model still asks for an import, fail at the
+  // first typed declaration rather than emitting a package import in Verilog.
+  if (!inferred.packageImports.empty()) {
+    unsupported("package import '" + inferred.packageImports.front() +
+                    "::*' is not supported in Verilog-2001; use SystemVerilog",
+                firstTypedLocation(inferred, unit));
+  }
+}
+
 void validateVerilogDeclarations(const infer::InferredModule& inferred) {
   for (const auto& signal : inferred.signals) {
     const infer::DeclIR* decl = inferred.ir.findDecl(signal.name);
@@ -403,6 +455,7 @@ void validateVerilogBodies(const infer::InferredModule& inferred) {
 
 void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
                             const infer::InferredModule& inferred) {
+  validateVerilogTypedConstructs(inferred, unit);
   validateVerilogDeclarations(inferred);
   validateVerilogParameters(unit);
   validateVerilogBodies(inferred);

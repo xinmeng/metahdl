@@ -106,24 +106,29 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
 
   std::string text(directionKeyword(info.dir));
   text += ' ';
-  // Typed declarations and their package imports are emitted from M2 Task 3.
-  // Until then keep the M1 vector form: appending widthExpr to a typedef name
-  // would declare a second packed dimension (`frame_s [32:0]`).
-  const bool typed = info.isTyped;
   if (info.dir == mhdlc::PortDir::Inout) {
     // SystemVerilog requires inout ports to be nets. `inout logic` would
     // declare a variable and fail elaboration (InOutPortCannotBeVariable).
     text += "wire";
-    if (!typed && !info.typeText.empty() && info.typeText != "wire") {
+    if (!info.typeText.empty() && info.typeText != "wire") {
       text += ' ';
       text += info.typeText;
     }
   }
-  else if (typed || info.typeText.empty()) {
+  else if (info.typeText.empty()) {
     text += "logic";
   }
   else {
     text += info.typeText;
+  }
+  if (info.isTyped) {
+    // A typed port is declared by its type name/text. Appending widthExpr
+    // would declare a second packed dimension (`frame_s [32:0]`), and
+    // forceWidthOutput must not add `[0:0]` to a named type either.
+    text += ' ';
+    text += info.name;
+    text += ';';
+    return text;
   }
   std::string range = info.widthExpr;
   if (range.empty() && opt.forceWidthOutput)
@@ -178,6 +183,17 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
                         const slang::syntax::MetaHDLModuleSyntax& unit,
                         const Options& opt, const std::vector<DeclEntry>& extraDecls,
                         const EmitContext& ctx) {
+  // Packages that typed ports/signals depend on are imported before any
+  // declaration that names their types. Inference provides them sorted and
+  // deduplicated.
+  bool anyImport = false;
+  for (const auto& package : inferred.packageImports) {
+    appendLine(out, kBodyIndent, "import " + package + "::*;");
+    anyImport = true;
+  }
+  if (anyImport)
+    appendBlankLine(out);
+
   // Parameters and localparams, in declaration order.
   bool anyParameter = false;
   std::vector<std::string> handledParams;
@@ -226,6 +242,16 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
     if (signal.hasInitializer)
       continue;
     std::string text;
+    if (signal.isTyped) {
+      // A typed net keeps its type text; a packed range would declare a
+      // second dimension on the typedef (`frame_s [32:0]`).
+      text = signal.typeText.empty() ? "logic" : signal.typeText;
+      text += ' ';
+      text += signal.name;
+      text += ';';
+      entries.push_back(DeclEntry{signal.name, std::move(text)});
+      continue;
+    }
     if (ctx.verilog()) {
       text = signal.driverKind == infer::DriverKind::Procedural ? "reg" : "wire";
       text += verilogSigning(inferred, signal.name);
