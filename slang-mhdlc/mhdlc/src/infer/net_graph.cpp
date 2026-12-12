@@ -4,6 +4,7 @@
 #include <cctype>
 #include <optional>
 #include <regex>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -296,6 +297,192 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
 
     result.push_back(std::move(resolved));
   }
+  return result;
+}
+
+namespace {
+
+/// Removes all whitespace so inline type spellings that differ only in layout
+/// compare equal.
+std::string normalizeTypeText(std::string_view text) {
+  std::string result;
+  result.reserve(text.size());
+  for (char c : text) {
+    if (!std::isspace(static_cast<unsigned char>(c)))
+      result.push_back(c);
+  }
+  return result;
+}
+
+/// True when two type states describe the same type.
+///
+/// Named types compare by name; a missing package on either side matches any
+/// package (the name is unambiguous enough for the M2 narrow rule). Inline
+/// types have no name and compare by normalized source text.
+bool sameTypeState(const TypeState& lhs, const TypeState& rhs) {
+  if (!lhs.isTyped || !rhs.isTyped)
+    return false;
+  if (!lhs.typeName.empty() && !rhs.typeName.empty()) {
+    if (lhs.typeName != rhs.typeName)
+      return false;
+    return lhs.typePackage.empty() || rhs.typePackage.empty() ||
+           lhs.typePackage == rhs.typePackage;
+  }
+  if (!lhs.typeName.empty() || !rhs.typeName.empty())
+    return false;
+  return !lhs.typeText.empty() &&
+         normalizeTypeText(lhs.typeText) == normalizeTypeText(rhs.typeText);
+}
+
+std::string typeStateLabel(const TypeState& state) {
+  if (!state.typeName.empty()) {
+    if (!state.typePackage.empty())
+      return state.typePackage + "::" + state.typeName;
+    return state.typeName;
+  }
+  return state.typeText.empty() ? std::string("an inline type") : state.typeText;
+}
+
+const mhdlc::PortInfo* findPortInfo(const ResolvedInstance& instance,
+                                    std::string_view name) {
+  if (!instance.interface)
+    return nullptr;
+  for (const auto& port : instance.interface->ports) {
+    if (port.name == name)
+      return &port;
+  }
+  return nullptr;
+}
+
+TypeState typeStateOf(const mhdlc::PortInfo& port) {
+  TypeState state;
+  state.isTyped = true;
+  state.typeName = port.typeName;
+  state.typePackage = port.typePackage;
+  state.typeText = port.typeText;
+  state.typeKind = port.typeKind;
+  return state;
+}
+
+/// Location of the connection expression, falling back to the port/instance
+/// location for rule-derived or unconnected connections.
+slang::SourceLocation connectionLocation(const InstanceConnection& connection) {
+  if (connection.expr) {
+    const slang::SourceLocation start = connection.expr->sourceRange().start();
+    if (start.valid())
+      return start;
+  }
+  return connection.location;
+}
+
+} // namespace
+
+TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
+                         const std::vector<ResolvedInstance>& instances) {
+  TypeResult result;
+
+  // Explicit declarations: a typed declaration carries the net's type state;
+  // every other declaration is a plain logic/integer net, which no typed port
+  // may connect to.
+  std::map<std::string, TypeState> declared;
+  std::set<std::string> declaredPlain;
+  for (const auto& decl : decls) {
+    if (decl.name.empty() || decl.isInterface)
+      continue;
+    if (!decl.isTyped) {
+      declaredPlain.insert(decl.name);
+      continue;
+    }
+    TypeState state;
+    state.isTyped = true;
+    state.typeName = decl.typeName;
+    state.typePackage = decl.typePackage;
+    state.typeText = decl.typeText;
+    state.typeKind = decl.typeKind;
+    auto [it, inserted] = declared.emplace(decl.name, state);
+    if (inserted)
+      continue;
+    // Repeated declarations of one net must use the same type.
+    if (sameTypeState(it->second, state))
+      continue;
+    result.diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.type-mismatch",
+        "net '" + decl.name + "' is declared with conflicting types '" +
+            typeStateLabel(it->second) + "' and '" + typeStateLabel(state) + "'",
+        decl.location));
+  }
+
+  auto reportMismatch = [&result](slang::SourceLocation location, std::string message) {
+    Diagnostic diagnostic =
+        Diagnostic::error("mhdl::infer.type-mismatch", std::move(message), location);
+    if (std::find(result.diagnostics.begin(), result.diagnostics.end(), diagnostic) ==
+        result.diagnostics.end()) {
+      result.diagnostics.push_back(std::move(diagnostic));
+    }
+  };
+
+  for (const auto& resolved : instances) {
+    if (!resolved.interface)
+      continue;
+    for (const auto& connection : resolved.connections) {
+      const mhdlc::PortInfo* port = findPortInfo(resolved, connection.portName);
+      if (!port || !port->isTyped || port->dir == mhdlc::PortDir::Interface)
+        continue;
+      const TypeState portState = typeStateOf(*port);
+      const slang::SourceLocation location = connectionLocation(connection);
+
+      // Typed ports only accept a matching net, never a constant, a
+      // concatenation or a part-select.
+      if (!connection.plainNet || connection.netName.empty()) {
+        if (!connection.unconnected || connection.expr != nullptr ||
+            !connection.constantText.empty()) {
+          reportMismatch(location,
+                         "typed port '" + connection.portName + "' of module '" +
+                             resolved.interface->name +
+                             "' requires a matching net");
+        }
+        continue;
+      }
+
+      const std::string& net = connection.netName;
+      if (declaredPlain.contains(net)) {
+        reportMismatch(location, "net '" + net +
+                                     "' is declared as plain logic but is connected to "
+                                     "typed port '" +
+                                     connection.portName + "' of type '" +
+                                     typeStateLabel(portState) + "'");
+        continue;
+      }
+
+      if (auto declaredIt = declared.find(net); declaredIt != declared.end()) {
+        if (!sameTypeState(declaredIt->second, portState)) {
+          reportMismatch(location, "net '" + net + "' is declared as type '" +
+                                       typeStateLabel(declaredIt->second) +
+                                       "' but is connected to port '" +
+                                       connection.portName + "' of type '" +
+                                       typeStateLabel(portState) + "'");
+        }
+        continue;
+      }
+
+      // Undeclared nets adopt the port type; every later typed connection they
+      // receive must agree.
+      auto [it, inserted] = result.types.emplace(net, portState);
+      if (inserted)
+        continue;
+      if (!sameTypeState(it->second, portState)) {
+        reportMismatch(location, "net '" + net +
+                                     "' is connected to typed ports with incompatible "
+                                     "types '" +
+                                     typeStateLabel(it->second) + "' and '" +
+                                     typeStateLabel(portState) + "'");
+      }
+    }
+  }
+
+  for (const auto& [name, state] : declared)
+    result.types.emplace(name, state);
+
   return result;
 }
 

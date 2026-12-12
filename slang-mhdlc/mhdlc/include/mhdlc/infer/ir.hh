@@ -136,8 +136,22 @@ struct DeclIR {
   mhdlc::PortDir direction = mhdlc::PortDir::Input;
   bool isInterface = false;
   std::string modport;
-  /// Type text for interface ports (the interface type name).
+  /// Type text for interface ports (the interface type name) and for typed
+  /// declarations (the source type text used by lowering).
   std::string typeText;
+  /// True for a named or inline struct/union/enum declaration type.
+  bool isTyped = false;
+  std::string typeName;    // typedef name; empty for inline types
+  std::string typePackage; // package owning typeName
+  IbTypeKind typeKind = IbTypeKind::Unknown;
+  /// True when ModuleDB resolved @c typeName. False for inline types and for
+  /// named types the database does not know; callers report
+  /// `mhdl::infer.unknown-type` for the latter.
+  bool typeResolved = false;
+  /// Packed range text of the resolved typedef (e.g. "32:0"); empty for a
+  /// scalar type or when @c typeWidthUnknown is set.
+  std::string typeWidthExpr;
+  bool typeWidthUnknown = true;
   const slang::syntax::DataTypeSyntax* type = nullptr;
   const slang::syntax::DeclaratorSyntax* declarator = nullptr;
   const slang::syntax::MemberSyntax* member = nullptr;

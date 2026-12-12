@@ -106,17 +106,24 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
 
   std::string text(directionKeyword(info.dir));
   text += ' ';
+  // Typed declarations and their package imports are emitted from M2 Task 3.
+  // Until then keep the M1 vector form: appending widthExpr to a typedef name
+  // would declare a second packed dimension (`frame_s [32:0]`).
+  const bool typed = info.isTyped;
   if (info.dir == mhdlc::PortDir::Inout) {
     // SystemVerilog requires inout ports to be nets. `inout logic` would
     // declare a variable and fail elaboration (InOutPortCannotBeVariable).
     text += "wire";
-    if (!info.typeText.empty() && info.typeText != "wire") {
+    if (!typed && !info.typeText.empty() && info.typeText != "wire") {
       text += ' ';
       text += info.typeText;
     }
   }
+  else if (typed || info.typeText.empty()) {
+    text += "logic";
+  }
   else {
-    text += info.typeText.empty() ? "logic" : info.typeText;
+    text += info.typeText;
   }
   std::string range = info.widthExpr;
   if (range.empty() && opt.forceWidthOutput)

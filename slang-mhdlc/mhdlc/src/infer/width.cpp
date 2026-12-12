@@ -1074,6 +1074,19 @@ const SyntaxList<VariableDimensionSyntax>* packedDimensionsOf(const DataTypeSynt
   }
 }
 
+/// Packed selectors attached to the final identifier of a named type
+/// (`byte_t [3:0]`). More than zero makes the declaration a packed array.
+size_t namedSelectorCount(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierSelectName:
+      return name.as<IdentifierSelectNameSyntax>().selectors.size();
+    case SyntaxKind::ScopedName:
+      return namedSelectorCount(*name.as<ScopedNameSyntax>().right);
+    default:
+      return 0;
+  }
+}
+
 } // namespace
 
 WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
@@ -1108,16 +1121,60 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
     return WidthExpr::constant(1);
   }
   if (type.kind == SyntaxKind::NamedType) {
-    addM2(diagnostics, type, "named/struct type");
+    // Named typedefs are resolved against ModuleDB when the declaration IR is
+    // built; their width is not recoverable from syntax alone.
     return WidthExpr::unknown();
   }
   if (type.kind == SyntaxKind::StructType || type.kind == SyntaxKind::UnionType) {
-    addM2(diagnostics, type, "struct/union type");
-    return WidthExpr::unknown();
+    const auto& record = type.as<StructUnionTypeSyntax>();
+    if (!record.dimensions.empty() ||
+        record.packed.kind == parsing::TokenKind::Unknown) {
+      addM2(diagnostics, type, "unpacked/multi-dimensional struct or union type");
+      return WidthExpr::unknown();
+    }
+    const bool isUnion = type.kind == SyntaxKind::UnionType;
+    int64_t total = 0;
+    for (auto* member : record.members) {
+      if (!member || !member->type)
+        return WidthExpr::unknown();
+      for (auto* declarator : member->declarators) {
+        if (declarator && !declarator->dimensions.empty()) {
+          addM2(diagnostics, type, "unpacked struct/union member");
+          return WidthExpr::unknown();
+        }
+      }
+      const WidthExpr memberWidth = typeWidth(*member->type, scope, diagnostics);
+      const std::optional<int64_t> memberBits = memberWidth.constantValue();
+      if (!memberBits)
+        return WidthExpr::unknown();
+      if (isUnion) {
+        // A packed union is as wide as its widest member, not the sum.
+        total = std::max(total, *memberBits);
+        continue;
+      }
+      const int64_t count = member->declarators.empty()
+                                ? 1
+                                : static_cast<int64_t>(member->declarators.size());
+      int64_t product = 0;
+      if (__builtin_mul_overflow(*memberBits, count, &product) ||
+          __builtin_add_overflow(total, product, &total)) {
+        return WidthExpr::unknown();
+      }
+    }
+    if (total <= 0)
+      return WidthExpr::unknown();
+    return WidthExpr::constant(total);
   }
   if (type.kind == SyntaxKind::EnumType) {
-    addM2(diagnostics, type, "enum type");
-    return WidthExpr::unknown();
+    const auto& enumType = type.as<EnumTypeSyntax>();
+    if (!enumType.dimensions.empty()) {
+      addM2(diagnostics, type, "multi-dimensional enum type");
+      return WidthExpr::unknown();
+    }
+    // An enum without an explicit base type is a 32-bit int.
+    if (!enumType.baseType)
+      return WidthExpr::constant(32);
+    return typeWidth(*enumType.baseType, scope, diagnostics);
   }
   if (KeywordTypeSyntax::isKind(type.kind)) {
     addM2(diagnostics, type, "non-integer keyword type");
@@ -1133,10 +1190,17 @@ bool isUnsupportedDeclType(const DataTypeSyntax& type) {
     case SyntaxKind::ImplicitType:
       return !isSimplePackedArray(type.as<ImplicitTypeSyntax>().dimensions);
     case SyntaxKind::NamedType:
+      // Named types are resolved through ModuleDB (or reported as unknown);
+      // only a packed selector on the type name stays out of M2 scope.
+      return namedSelectorCount(*type.as<NamedTypeSyntax>().name) > 0;
     case SyntaxKind::StructType:
-    case SyntaxKind::UnionType:
+    case SyntaxKind::UnionType: {
+      const auto& record = type.as<StructUnionTypeSyntax>();
+      return !record.dimensions.empty() ||
+             record.packed.kind == parsing::TokenKind::Unknown;
+    }
     case SyntaxKind::EnumType:
-      return true;
+      return !type.as<EnumTypeSyntax>().dimensions.empty();
     default:
       break;
   }

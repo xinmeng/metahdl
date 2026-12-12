@@ -60,13 +60,149 @@ bool isInstanceDeclaration(const DataDeclarationSyntax& decl, const ModuleDB& db
   if (decl.declarators[0]->initializer)
     return false;
   auto name = named.name->as<IdentifierNameSyntax>().identifier.valueText();
-  return lookupModule(db, name) != nullptr;
+  // A module wins over a type of the same name; a name that is only a type is
+  // a declaration (M2 type-aware declarations). Unknown names stay
+  // declarations, preserving the M1 fallback for `Type var;`.
+  if (lookupModule(db, name) != nullptr)
+    return true;
+  if (db.findType(name) != nullptr)
+    return false;
+  return false;
+}
+
+/// The three components of a named type reference: `pkg::name` plus any packed
+/// selectors attached to the final identifier (`name [3:0]`).
+struct NamedTypeParts {
+  std::string package;
+  std::string name;
+  size_t selectorCount = 0;
+  bool valid = false;
+};
+
+std::string finalIdentifier(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::IdentifierSelectName:
+      return std::string(
+          name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    case SyntaxKind::ScopedName:
+      return finalIdentifier(*name.as<ScopedNameSyntax>().right);
+    default:
+      return {};
+  }
+}
+
+size_t finalSelectorCount(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return 0;
+    case SyntaxKind::IdentifierSelectName:
+      return name.as<IdentifierSelectNameSyntax>().selectors.size();
+    case SyntaxKind::ScopedName:
+      return finalSelectorCount(*name.as<ScopedNameSyntax>().right);
+    default:
+      return 1; // unknown name form: never treat it as dimensionless
+  }
+}
+
+std::string leftmostIdentifier(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::IdentifierSelectName:
+      return std::string(
+          name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    case SyntaxKind::ScopedName:
+      return leftmostIdentifier(*name.as<ScopedNameSyntax>().left);
+    default:
+      return {};
+  }
+}
+
+NamedTypeParts splitNamedType(const NamedTypeSyntax& named) {
+  NamedTypeParts parts;
+  const NameSyntax& name = *named.name;
+  parts.name = finalIdentifier(name);
+  if (parts.name.empty())
+    return parts;
+  if (name.kind == SyntaxKind::ScopedName)
+    parts.package = leftmostIdentifier(*name.as<ScopedNameSyntax>().left);
+  parts.selectorCount = finalSelectorCount(name);
+  parts.valid = true;
+  return parts;
+}
+
+/// Typed-declaration metadata resolved from the syntax and ModuleDB.
+struct DeclaredType {
+  bool isTyped = false;
+  std::string typeName;
+  std::string typePackage;
+  std::string typeText;
+  IbTypeKind typeKind = IbTypeKind::Unknown;
+  bool resolved = false;
+  std::string widthExpr;
+  bool widthUnknown = true;
+};
+
+/// Resolves the declaration type of one declarator group.
+///
+/// Named types are looked up in the module database. Inline struct/union/enum
+/// types are self-contained: they have no name/package but keep their source
+/// text for lowering. Every other type is a plain vector and leaves the typed
+/// fields empty.
+DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db) {
+  DeclaredType result;
+  if (!type)
+    return result;
+  if (type->kind == SyntaxKind::NamedType) {
+    const NamedTypeParts parts = splitNamedType(type->as<NamedTypeSyntax>());
+    result.isTyped = true;
+    result.typeName = parts.name;
+    result.typePackage = parts.package;
+    result.typeText = parts.name;
+    if (result.typeText.empty())
+      result.typeText = printCompact(*type);
+    // Packed selectors on a named type form a packed array. M2 keeps those
+    // unresolved instead of guessing a single typedef width.
+    if (!parts.valid || parts.selectorCount > 0)
+      return result;
+    const IbTypeInfo* info = db.findType(parts.name);
+    if (!info || (!parts.package.empty() && info->package != parts.package))
+      return result;
+    result.typeName = info->name;
+    result.typePackage = info->package;
+    result.typeKind = info->kind;
+    result.resolved = true;
+    result.widthExpr = info->widthExpr;
+    result.widthUnknown = info->widthUnknown;
+    return result;
+  }
+  switch (type->kind) {
+    case SyntaxKind::StructType:
+      result.isTyped = true;
+      result.typeKind = IbTypeKind::Struct;
+      break;
+    case SyntaxKind::UnionType:
+      result.isTyped = true;
+      result.typeKind = IbTypeKind::Union;
+      break;
+    case SyntaxKind::EnumType:
+      result.isTyped = true;
+      result.typeKind = IbTypeKind::Enum;
+      break;
+    default:
+      return result;
+  }
+  result.typeText = printCompact(*type);
+  return result;
 }
 
 void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
                     const DataTypeSyntax* type,
                     const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
-                    bool isPort, bool hasDirection, PortDir direction) {
+                    bool isPort, bool hasDirection, PortDir direction,
+                    const ModuleDB& db) {
   // One initialized declarator makes the whole member a verbatim declaration:
   // lowering prints the member once, so every declarator of it is internal and
   // skipped by the declaration synthesizer.
@@ -77,6 +213,7 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
       break;
     }
   }
+  const DeclaredType declaredType = resolveDeclaredType(type, db);
   for (auto* declarator : declarators) {
     if (!declarator || declarator->name.isMissing())
       continue;
@@ -87,6 +224,14 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
     decl.hasExplicitDirection = hasDirection;
     decl.direction = direction;
     decl.type = type;
+    decl.isTyped = declaredType.isTyped;
+    decl.typeName = declaredType.typeName;
+    decl.typePackage = declaredType.typePackage;
+    decl.typeText = declaredType.typeText;
+    decl.typeKind = declaredType.typeKind;
+    decl.typeResolved = declaredType.resolved;
+    decl.typeWidthExpr = declaredType.widthExpr;
+    decl.typeWidthUnknown = declaredType.widthUnknown;
     decl.declarator = declarator;
     decl.member = &member;
     decl.hasInitializer = anyInitializer;
@@ -97,7 +242,8 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
   }
 }
 
-void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl) {
+void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
+                        const ModuleDB& db) {
   bool hasDirection = false;
   const PortDir direction = headerDirection(*decl.header, hasDirection);
   const bool isInterface = decl.header->kind == SyntaxKind::InterfacePortHeader;
@@ -130,7 +276,7 @@ void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl) {
 
   const DataTypeSyntax* type = headerDataType(*decl.header);
   addDeclarators(ir, DeclIR::Kind::Port, decl, type, decl.declarators, /* isPort */ true,
-                 hasDirection || direction != PortDir::Input, direction);
+                 hasDirection || direction != PortDir::Input, direction, db);
 }
 
 void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt) {
@@ -481,7 +627,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
     const size_t order = nextOrder++;
     switch (member.kind) {
       case SyntaxKind::PortDeclaration:
-        addPortDeclaration(ir, member.as<PortDeclarationSyntax>());
+        addPortDeclaration(ir, member.as<PortDeclarationSyntax>(), db);
         return;
       case SyntaxKind::DataDeclaration: {
         auto& decl = member.as<DataDeclarationSyntax>();
@@ -497,13 +643,15 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
           return;
         }
         addDeclarators(ir, DeclIR::Kind::Data, member, decl.type, decl.declarators,
-                       /* isPort */ false, /* hasDirection */ false, PortDir::NonPort);
+                       /* isPort */ false, /* hasDirection */ false, PortDir::NonPort,
+                       db);
         return;
       }
       case SyntaxKind::NetDeclaration: {
         auto& decl = member.as<NetDeclarationSyntax>();
         addDeclarators(ir, DeclIR::Kind::Net, member, decl.type, decl.declarators,
-                       /* isPort */ false, /* hasDirection */ false, PortDir::NonPort);
+                       /* isPort */ false, /* hasDirection */ false, PortDir::NonPort,
+                       db);
         return;
       }
       case SyntaxKind::MetaHDLNonPortDeclaration: {

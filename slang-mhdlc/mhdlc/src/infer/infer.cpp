@@ -1,8 +1,10 @@
 #include "mhdlc/infer/infer.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -185,6 +187,41 @@ bool hasUnresolvedSymbol(const WidthExpr& width, const ParamEnv& params) {
   return false;
 }
 
+/// Parses a database-resolved packed range ("32:0") into its bit width. IB
+/// typedef widths are normalized to constant bounds; anything else stays
+/// unresolved instead of being guessed.
+std::optional<WidthExpr> widthFromRangeText(std::string_view text) {
+  const size_t colon = text.find(':');
+  if (colon == std::string_view::npos)
+    return std::nullopt;
+  auto parseBound = [](std::string_view bound) -> std::optional<int64_t> {
+    while (!bound.empty() && std::isspace(static_cast<unsigned char>(bound.front())))
+      bound.remove_prefix(1);
+    while (!bound.empty() && std::isspace(static_cast<unsigned char>(bound.back())))
+      bound.remove_suffix(1);
+    if (bound.empty())
+      return std::nullopt;
+    try {
+      size_t consumed = 0;
+      const long long value = std::stoll(std::string(bound), &consumed);
+      if (consumed != bound.size())
+        return std::nullopt;
+      return static_cast<int64_t>(value);
+    }
+    catch (...) {
+      return std::nullopt;
+    }
+  };
+  const std::optional<int64_t> msb = parseBound(text.substr(0, colon));
+  const std::optional<int64_t> lsb = parseBound(text.substr(colon + 1));
+  if (!msb || !lsb)
+    return std::nullopt;
+  const int64_t difference = *msb > *lsb ? *msb - *lsb : *lsb - *msb;
+  if (difference < 0 || difference == std::numeric_limits<int64_t>::max())
+    return std::nullopt;
+  return WidthExpr::constant(difference + 1);
+}
+
 /// Initial Phase A width of one declaration.
 ///
 /// `nonport` declarations are internal signals with an inferred width: they
@@ -203,6 +240,21 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
         decl.location));
     return WidthExpr::unknown();
   }
+  // A typedef resolved through the module database carries its packed range.
+  // Inline struct/union/enum types fall through to the syntax-based width.
+  if (decl.isTyped && decl.typeResolved) {
+    if (decl.typeWidthUnknown)
+      return WidthExpr::unknown();
+    if (decl.typeWidthExpr.empty())
+      return WidthExpr::constant(1);
+    if (std::optional<WidthExpr> width =
+            widthFromRangeText(decl.typeWidthExpr)) {
+      return *width;
+    }
+    return WidthExpr::unknown();
+  }
+  if (decl.isTyped && !decl.typeName.empty())
+    return WidthExpr::unknown();
   return typeWidth(*decl.type, scope, &diagnostics);
 }
 
@@ -552,6 +604,36 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   const std::vector<ResolvedInstance> instances =
       resolveInstances(result.ir, db, result.diagnostics);
 
+  // Type awareness: typed instance ports constrain the nets they connect to,
+  // and typed declarations seed the net type table.
+  const TypeResult typeResult = inferNetTypes(result.ir.decls, instances);
+  appendDiagnostics(result.diagnostics, typeResult.diagnostics);
+
+  // A named type ModuleDB cannot resolve has no width and cannot be emitted.
+  // Inline struct/union/enum declarations are self-contained and never reach
+  // this path.
+  std::set<std::string> reportedUnknownTypes;
+  for (const auto& decl : result.ir.decls) {
+    if (!decl.isTyped || decl.typeResolved || decl.typeName.empty())
+      continue;
+    // Multi-dimensional packed types are reported as unsupported widths below;
+    // they are not missing definitions.
+    if (decl.type && isUnsupportedDeclType(*decl.type))
+      continue;
+    const slang::SourceLocation location =
+        decl.type ? decl.type->sourceRange().start() : decl.location;
+    const std::string key =
+        std::to_string(location.valid() ? location.offset() : 0) + ":" + decl.typeName;
+    if (!reportedUnknownTypes.insert(key).second)
+      continue;
+    result.diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.unknown-type",
+        "declaration '" + decl.name + "' uses unknown type '" +
+            (decl.typeText.empty() ? decl.typeName : decl.typeText) +
+            "'; no module in the database defines it",
+        location));
+  }
+
   // Retain the resolved connections for W4 lowering: instance rules and
   // parameter substitution must not be re-derived there (Task 30).
   for (const auto& resolved : instances) {
@@ -767,11 +849,15 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       result.diagnostics.push_back(Diagnostic::error(
           "mhdl::infer.unsupported-decl-width",
           "declaration '" + decl.name +
-              "' uses a type whose width M1 cannot infer (MDA/struct/named/enum); "
-              "supported from M2",
+              "' uses a multi-dimensional packed array or a keyword type whose "
+              "width cannot be inferred",
           decl.location));
       continue;
     }
+    // Typed declarations are emitted from their type text, so an unresolved
+    // numeric width is not a problem worth warning about.
+    if (decl.isTyped)
+      continue;
     const auto widthIt = widths.find(decl.name);
     if (widthIt == widths.end() || !hasUnresolvedSymbol(widthIt->second, moduleParams))
       continue;
@@ -794,6 +880,11 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     if (width.isUnknown()) {
       const DeclIR* decl = directionDecl(result.ir, name);
       if (decl && decl->type && !decl->isInterface)
+        continue;
+      // A typed net keeps an unknown numeric width: its type text is emitted
+      // instead of a 1-bit vector (Task 3), so a silent 1-bit default would be
+      // misleading.
+      if (typeResult.types.contains(name))
         continue;
       width = WidthExpr::constant(1);
     }
@@ -877,6 +968,13 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     signal.isInterface = decl && decl->isInterface;
     signal.hasInitializer = decl && decl->hasInitializer;
     signal.location = signalLocation(decl, node);
+    if (auto typeIt = typeResult.types.find(name); typeIt != typeResult.types.end()) {
+      signal.isTyped = true;
+      signal.typeName = typeIt->second.typeName;
+      signal.typePackage = typeIt->second.typePackage;
+      signal.typeText = typeIt->second.typeText;
+      signal.typeKind = typeIt->second.typeKind;
+    }
     signal.widthExplicit = explicitWidths.contains(name);
     if (decl && decl->type && !decl->isInterface)
       signal.declaredRangeText =
@@ -906,7 +1004,17 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     port.drivers = signal.drivers;
     port.sinks = signal.sinks;
     port.driverKind = signal.driverKind;
-    if (decl) {
+    if (signal.isTyped) {
+      // Lowering emits `<typeText>` for typed ports (Task 3); the numeric range
+      // is kept in widthExpr for consumers that still need a bit width.
+      port.info.isTyped = true;
+      port.info.typeName = signal.typeName;
+      port.info.typePackage = signal.typePackage;
+      port.info.typeKind = signal.typeKind;
+      port.info.typeText = signal.typeText;
+      port.info.widthUnknown = signal.width.isUnknown();
+    }
+    else if (decl) {
       if (decl->isInterface) {
         port.info.modport = decl->modport;
         port.info.typeText = decl->typeText;
@@ -918,6 +1026,18 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     result.iface.ports.push_back(port.info);
     result.ports.push_back(std::move(port));
   }
+
+  // Package dependencies of typed ports/signals, sorted and deduplicated.
+  std::set<std::string> packages;
+  for (const auto& signal : result.signals) {
+    if (signal.isTyped && !signal.typePackage.empty())
+      packages.insert(signal.typePackage);
+  }
+  for (const auto& port : result.ports) {
+    if (port.info.isTyped && !port.info.typePackage.empty())
+      packages.insert(port.info.typePackage);
+  }
+  result.packageImports.assign(packages.begin(), packages.end());
 
   appendDiagnostics(result.diagnostics, widthDiagnostics);
   sortDiagnostics(result.diagnostics);

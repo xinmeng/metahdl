@@ -49,11 +49,43 @@ struct ResolvedInstance {
   std::vector<InstanceConnection> connections;
 };
 
+/// Type state of one module-level net after unification.
+///
+/// A net is typed when an explicit typed declaration or a typed instance port
+/// constrains it. @c typeText is the source spelling lowering prints; it is
+/// the type name for named types and the normalized inline type text
+/// otherwise.
+struct TypeState {
+  bool isTyped = false;
+  std::string typeName;
+  std::string typePackage;
+  std::string typeText;
+  IbTypeKind typeKind = IbTypeKind::Unknown;
+};
+
+/// Result of typing instance connections and typed declarations.
+struct TypeResult {
+  /// Typed state for every net that a typed declaration or typed port
+  /// constrained.
+  std::map<std::string, TypeState> types;
+  std::vector<Diagnostic> diagnostics;
+};
+
 /// Resolves every instance connection rule of @a ir into concrete net names.
 /// Emits `mhdl::infer.unknown-module` warnings for modules missing from the
 /// database and `mhdl::infer.unknown-port` errors for bad explicit ports.
 std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const mhdlc::ModuleDB& db,
                                                std::vector<Diagnostic>& diagnostics);
+
+/// Unifies the types of typed instance ports and explicit declarations.
+///
+/// An undeclared net adopts the type of the typed port it connects to; a net
+/// with an explicit declaration must be declared with the same type. A typed
+/// port only accepts a simple identifier connection (no concatenation,
+/// part-select or constant). Every conflict is reported as
+/// `mhdl::infer.type-mismatch`; nothing is inferred for interface ports.
+TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
+                         const std::vector<ResolvedInstance>& instances);
 
 /// Directed source/sink graph over module-level signals.
 ///

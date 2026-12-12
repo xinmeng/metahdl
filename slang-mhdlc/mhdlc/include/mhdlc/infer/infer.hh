@@ -55,6 +55,13 @@ struct InferredSignal {
   bool hasInitializer = false;
   bool explicitDirection = false;
   bool isInterface = false;
+  /// True when the signal carries a named or inline struct/union/enum type.
+  bool isTyped = false;
+  std::string typeName;    // typedef name; empty for inline types
+  std::string typePackage; // package owning typeName
+  /// Source type text for lowering (`frame_s`, `struct packed { ... }`).
+  std::string typeText;
+  IbTypeKind typeKind = IbTypeKind::Unknown;
   /// Driver kind from the net graph (W4b2 wire/reg classification).
   DriverKind driverKind = DriverKind::None;
   slang::SourceLocation location;
@@ -114,6 +121,9 @@ struct InferredModule {
   std::vector<InferredSignal> signals;
   /// Ports only, sorted by name.
   std::vector<InferredPort> ports;
+  /// Packages that typed ports/signals depend on, sorted and deduplicated.
+  /// Lowering emits one `import <package>::*;` per entry (Task 3).
+  std::vector<std::string> packageImports;
   /// Instances in source order with their expanded connections (Task 30).
   std::vector<InferredInstance> instances;
   /// Checked FSM blocks, in source order.
