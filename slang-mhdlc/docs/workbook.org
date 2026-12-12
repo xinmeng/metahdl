@@ -1646,3 +1646,71 @@ lower-bound / exact 标记）与 `exactLength`：
 ** 提交
 
 `feat(mhdlc): accept backtick MetaHDL loop variables and foreach`
+
+* slang-mhdlc 编译器重写（M2-B 增量）：unpacked/declarator 维度
+
+真实 95P 文件 `pcie_reg_slice.mhdl` 的
+`reg [DATA_WIDTH-1:0] data_sync [STAGE:0];` 此前触发
+`mhdl::infer.m2-unsupported`，并把元素宽度解析为 Unknown。本次按
+`docs/plans/2026-12-12-slang-mhdlc-m2b-unpacked-dimensions.md` 的
+Task 1/2 保留 unpacked/declarator 维度：维度只作为存储形状原样发射，
+packed 宽度仍是元素宽度。
+
+** 实现语义
+
+- **IR**（`ir.hh`/`ir.cpp`）：`DeclIR.unpackedDimsText` 按源顺序保存
+  declarator 维度原文（含括号；多维直接拼接 `[3:0][7:0]`），只裁掉每个
+  维度的首尾空白，注释原样保留；`InferredSignal` 复制同一文本。
+- **宽度**（`infer.cpp`）：declarator 维度不再触发
+  `mhdl::infer.m2-unsupported`，也不再让 `declarationWidth` 返回
+  Unknown；packed/类型宽度按原逻辑解析（`data_sync` 元素宽
+  `DATA_WIDTH`）。类型/packed 范围的既有不支持诊断不变。
+- **内部声明**（`decl_emit.cpp`）：维度追加在信号名之后，packed range
+  仍是元素宽度：
+  `logic [DATA_WIDTH - 1:0] data_sync [STAGE:0];`。无维度的声明字节不变。
+- **数据端口**（`ib_parser.cpp`/`infer.cpp`/`decl_emit.cpp`）：端口复用
+  `PortInfo.arrayDimExpr`（无外层括号、多维 `][` 连接，与
+  interface/`widthExpr` 约定一致）；SV 端口与 `-verilog` 非 ANSI 端口
+  都在端口名后追加同一维度。`arrayDimUnknown` 对
+  unsized/dynamic/associative/queue 等无法保留的形式保持 fail-closed。
+- **`-verilog`**：unpacked declarator 维度不再按“Verilog-2001 无法表示”
+  拒绝；initializer、typed/package/interface 的既有拒绝不变。
+
+** golden 覆盖
+
+新增 `golden/mhdl/mda_slice.mhdl`（`pcie_reg_slice` 形状：
+`DATA_WIDTH=3072`、`STAGE=1`、`reg [DATA_WIDTH-1:0] data_sync [STAGE:0]`、
+两条赋值），期望快照 `golden/expected/mda_slice/mda_slice.sv` 含
+
+#+begin_src systemverilog
+   logic [DATA_WIDTH - 1:0] data_sync [STAGE:0];
+#+end_src
+
+且没有标量 `data_sync;`；用例以 `-CL`、相对 `-mb mhdl` 编译，elaborate
+0 error。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：成功，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：32/32 通过，含
+  `golden`、`dwc`、`real-mhdl`、`top-integration`。
+- golden runner：21/21（新增 `mda_slice`，其余 20 个快照不变）。
+- real-mhdl：75 文件 **26 ok / 49 error**；`--update` 前后 manifest
+  逐行一致（diff 为空），`pcie_reg_slice.mhdl` 仍 ok，生成 SV 含
+  `logic [DATA_WIDTH - 1:0] data_sync [STAGE:0];`，无标量声明。
+- top-integration：50 文件 27 ok / 23 error，manifest 未变。
+
+** 边界
+
+- 维度只保留语法形状：不折叠数组大小、不展开/展平数组，也不做整数组
+  连接的形状匹配；数组索引与整数组连接的宽度检查保持宽松。
+- 多维、符号维度和带注释的维度按原文发射；无法保留的端口维度
+  fail-closed，不猜测形状。
+- initialized/verbatim 成员仍整体原样打印，不追加维度；interface 端口
+  沿用原有 `arrayDimExpr` 路径。
+- `data_sync[0]`/`data_sync[STAGE]` 的元素选择沿用既有宽度模型，本次
+  没有新增数组形状兼容性检查。
+
+** 提交
+
+`test(mhdlc): cover unpacked MDA declarations and refresh baselines`
