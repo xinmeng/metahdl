@@ -735,13 +735,18 @@ ResolvedWidth resolveStructUnion(const StructUnionTypeSyntax& type, IbTypeKind k
         resolveDataType(*member->type, table, scope, depth + 1);
     if (memberWidth.unknown)
       return result;
-    int64_t count = member->declarators.empty()
-                        ? 1
-                        : static_cast<int64_t>(member->declarators.size());
     for (auto declarator : member->declarators) {
       if (!declarator->dimensions.empty())
         return result; // unpacked array member
     }
+    if (kind == IbTypeKind::Union) {
+      // A packed union is as wide as its widest member, not the sum.
+      total = std::max(total, memberWidth.width);
+      continue;
+    }
+    int64_t count = member->declarators.empty()
+                        ? 1
+                        : static_cast<int64_t>(member->declarators.size());
     int64_t product = 0;
     if (__builtin_mul_overflow(memberWidth.width, count, &product))
       return result;
