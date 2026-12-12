@@ -165,6 +165,11 @@ struct DeclIR {
   /// type keeps its packed dimensions in @c type instead.
   const slang::syntax::SyntaxList<slang::syntax::VariableDimensionSyntax>* packedDimensions =
       nullptr;
+  /// Unpacked/declarator dimension text in source order, bracket-inclusive and
+  /// concatenated for multiple dimensions (`[N:0]`, `[3:0][7:0]`). This is the
+  /// array/storage shape, never part of the scalar packed width. Empty when the
+  /// declarator has no unpacked dimensions.
+  std::string unpackedDimsText;
   const slang::syntax::MemberSyntax* member = nullptr;
   /// True when any declarator of the declaring member has an initializer. The
   /// whole declaration then provides its own storage: it is never a port and

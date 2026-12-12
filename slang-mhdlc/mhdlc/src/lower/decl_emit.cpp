@@ -266,6 +266,10 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
       text = signal.typeText.empty() ? "logic" : signal.typeText;
       text += ' ';
       text += signal.name;
+      if (!signal.unpackedDimsText.empty()) {
+        text += ' ';
+        text += signal.unpackedDimsText;
+      }
       text += ';';
       entries.push_back(DeclEntry{signal.name, std::move(text)});
       continue;
@@ -290,6 +294,12 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
     }
     text += ' ';
     text += signal.name;
+    // Unpacked dimensions are storage shape and stay after the name; the
+    // packed range above is the element width.
+    if (!signal.unpackedDimsText.empty()) {
+      text += ' ';
+      text += signal.unpackedDimsText;
+    }
     text += ';';
     entries.push_back(DeclEntry{signal.name, std::move(text)});
   }

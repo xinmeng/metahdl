@@ -1,8 +1,10 @@
 #include "mhdlc/infer/ir.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <utility>
 
+#include "mhdlc/lower/lower_internal.hh"
 #include "mhdlc/module_db.hh"
 
 namespace mhdlc::infer {
@@ -200,6 +202,31 @@ DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db)
   return result;
 }
 
+/// Source text of a declarator's unpacked dimensions, in source order and
+/// bracket-inclusive (`[N:0]`, `[3:0][7:0]`).
+///
+/// The trivia before the first `[` separates the name from the dimension; it is
+/// trimmed so lowering joins the run to the synthesized name with one explicit
+/// space. Comments inside the run are preserved verbatim.
+std::string unpackedDimensionText(const DeclaratorSyntax& declarator) {
+  std::string result;
+  for (const auto* dimension : declarator.dimensions) {
+    if (!dimension)
+      continue;
+    std::string text = lower::syntaxText(*dimension);
+    size_t begin = 0;
+    while (begin < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[begin])))
+      ++begin;
+    size_t end = text.size();
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(text[end - 1])))
+      --end;
+    result.append(text, begin, end - begin);
+  }
+  return result;
+}
+
 void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
                     const DataTypeSyntax* type,
                     const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
@@ -237,6 +264,7 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
     decl.declarator = declarator;
     decl.member = &member;
     decl.hasInitializer = anyInitializer;
+    decl.unpackedDimsText = unpackedDimensionText(*declarator);
     decl.location = declarator->name.location();
     const std::string name = decl.name;
     ir.decls.push_back(std::move(decl));

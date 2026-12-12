@@ -48,6 +48,11 @@ struct InferredSignal {
   /// `][` (`1:0][2:0][3:0][4:0`), matching PortInfo.widthExpr. Lowering wraps
   /// the text once in brackets.
   std::string declaredRangeText;
+  /// Unpacked/declarator dimension text in source order, bracket-inclusive and
+  /// concatenated for multiple dimensions (`[N:0]`, `[3:0][7:0]`), copied from
+  /// the matching DeclIR. This is storage shape, not packed width; lowering
+  /// emits it after the signal name. Empty when there are none.
+  std::string unpackedDimsText;
   /// True when the width comes from an explicit declaration and is fixed.
   bool widthExplicit = false;
   /// True when the matching declaration has a declarator initializer. Such a

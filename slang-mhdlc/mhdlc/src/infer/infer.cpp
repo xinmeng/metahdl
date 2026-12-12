@@ -1109,14 +1109,8 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
     return packedDimensionsWidth(*decl.packedDimensions, scope, &diagnostics);
   if (!decl.type)
     return WidthExpr::unknown();
-  if (decl.declarator && !decl.declarator->dimensions.empty()) {
-    diagnostics.push_back(Diagnostic::warning(
-        "mhdl::infer.m2-unsupported",
-        "unpacked/declarator dimensions require M2 inference; M1 keeps them "
-        "unresolved",
-        decl.location));
-    return WidthExpr::unknown();
-  }
+  // Declarator (unpacked) dimensions are storage shape, not packed width: the
+  // width resolution below proceeds on the type/packed range alone.
   // A typedef resolved through the module database carries its packed range.
   // Inline struct/union/enum types fall through to the syntax-based width.
   if (decl.isTyped && decl.typeResolved) {
@@ -2266,6 +2260,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     signal.explicitDirection = decl && decl->hasExplicitDirection;
     signal.isInterface = decl && decl->isInterface;
     signal.hasInitializer = decl && decl->hasInitializer;
+    if (decl)
+      signal.unpackedDimsText = decl->unpackedDimsText;
     signal.location = signalLocation(decl, node);
     if (auto typeIt = typeResult.types.find(name); typeIt != typeResult.types.end()) {
       signal.isTyped = true;
