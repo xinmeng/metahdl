@@ -309,6 +309,26 @@ private:
   size_t nextOrder_ = 0;
 };
 
+/// Populates the inference tables of every branch scope inference may visit.
+///
+/// An active construct (one whose subtree contains MetaHDL) and every construct
+/// nested inside it are lowered as part of the same subtree, even when a nested
+/// construct is pure SystemVerilog: its assignments can still use the outer
+/// iteration's locals and genvars. Populating once per branch (not per
+/// iteration) keeps local names out of the module IR.
+void populateActiveGenerateScopes(GenerateNodeIR& node, const ModuleDB& db,
+                                  bool enclosingActive) {
+  if (!enclosingActive && !node.containsMetaHDL)
+    return;
+  for (auto& branch : node.branches) {
+    populateGenerateScope(branch.scope, db);
+    for (auto& nested : branch.scope.nodes) {
+      if (nested)
+        populateActiveGenerateScopes(*nested, db, /* enclosingActive */ true);
+    }
+  }
+}
+
 /// The three components of a named type reference: `pkg::name` plus any packed
 /// selectors attached to the final identifier (`name [3:0]`).
 struct NamedTypeParts {
@@ -464,11 +484,16 @@ std::string unpackedDimensionText(const DeclaratorSyntax& declarator) {
   return result;
 }
 
-void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
-                    const DataTypeSyntax* type,
-                    const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
-                    bool isPort, bool hasDirection, PortDir direction,
-                    const ModuleDB& db, bool inGenerate) {
+/// Appends one `DeclIR` per declarator without registering the names anywhere.
+///
+/// Module bodies and generate scopes share this builder: the module body
+/// registers the names in its module scope afterwards, while a generate scope
+/// keeps them pending until a concrete iteration creates its local scope.
+void appendDeclarators(std::vector<DeclIR>& out, DeclIR::Kind kind,
+                       const MemberSyntax& member, const DataTypeSyntax* type,
+                       const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
+                       bool isPort, bool hasDirection, PortDir direction,
+                       const ModuleDB& db, bool inGenerate) {
   // One initialized declarator makes the whole member a verbatim declaration:
   // lowering prints the member once, so every declarator of it is internal and
   // skipped by the declaration synthesizer.
@@ -504,14 +529,24 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
     decl.inGenerate = inGenerate;
     decl.unpackedDimsText = unpackedDimensionText(*declarator);
     decl.location = declarator->name.location();
-    const std::string name = decl.name;
-    ir.decls.push_back(std::move(decl));
-    ir.moduleScope->addSignal(name, type);
+    out.push_back(std::move(decl));
   }
 }
 
-void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
-                        const ModuleDB& db, bool inGenerate) {
+void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
+                    const DataTypeSyntax* type,
+                    const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
+                    bool isPort, bool hasDirection, PortDir direction,
+                    const ModuleDB& db, bool inGenerate) {
+  const size_t begin = ir.decls.size();
+  appendDeclarators(ir.decls, kind, member, type, declarators, isPort, hasDirection,
+                    direction, db, inGenerate);
+  for (size_t index = begin; index < ir.decls.size(); ++index)
+    ir.moduleScope->addSignal(ir.decls[index].name, ir.decls[index].type);
+}
+
+void appendPortDeclarations(std::vector<DeclIR>& out, const PortDeclarationSyntax& decl,
+                            const ModuleDB& db, bool inGenerate) {
   bool hasDirection = false;
   const PortDir direction = headerDirection(*decl.header, hasDirection);
   const bool isInterface = decl.header->kind == SyntaxKind::InterfacePortHeader;
@@ -537,18 +572,30 @@ void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
       info.member = &decl;
       info.inGenerate = inGenerate;
       info.location = declarator->name.location();
-      ir.decls.push_back(std::move(info));
-      ir.moduleScope->addSignal(std::string(declarator->name.valueText()), nullptr);
+      out.push_back(std::move(info));
     }
     return;
   }
 
   const DataTypeSyntax* type = headerDataType(*decl.header);
-  addDeclarators(ir, DeclIR::Kind::Port, decl, type, decl.declarators, /* isPort */ true,
-                 hasDirection || direction != PortDir::Input, direction, db, inGenerate);
+  appendDeclarators(out, DeclIR::Kind::Port, decl, type, decl.declarators,
+                    /* isPort */ true, hasDirection || direction != PortDir::Input,
+                    direction, db, inGenerate);
 }
 
-void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt) {
+void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
+                        const ModuleDB& db, bool inGenerate) {
+  const size_t begin = ir.decls.size();
+  appendPortDeclarations(ir.decls, decl, db, inGenerate);
+  for (size_t index = begin; index < ir.decls.size(); ++index) {
+    ir.moduleScope->addSignal(ir.decls[index].name,
+                              ir.decls[index].isInterface ? nullptr
+                                                          : ir.decls[index].type);
+  }
+}
+
+void appendParameters(std::vector<ParamIR>& out,
+                      const ParameterDeclarationStatementSyntax& stmt) {
   const ParameterDeclarationBaseSyntax& parameter = *stmt.parameter;
   const bool local = parameter.keyword.kind == parsing::TokenKind::LocalParamKeyword;
   if (parameter.kind == SyntaxKind::ParameterDeclaration) {
@@ -563,8 +610,7 @@ void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt
       info.location = declarator->name.location();
       if (declarator->initializer)
         info.defaultValue = declarator->initializer->expr;
-      ir.moduleScope->addParam(info.name, info.defaultValue, info.type);
-      ir.params.push_back(std::move(info));
+      out.push_back(std::move(info));
     }
   }
   else if (parameter.kind == SyntaxKind::TypeParameterDeclaration) {
@@ -578,9 +624,17 @@ void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt
       info.name = std::string(assignment->name.valueText());
       info.local = local;
       info.location = assignment->name.location();
-      ir.moduleScope->addParam(info.name, nullptr, nullptr);
-      ir.params.push_back(std::move(info));
+      out.push_back(std::move(info));
     }
+  }
+}
+
+void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt) {
+  const size_t begin = ir.params.size();
+  appendParameters(ir.params, stmt);
+  for (size_t index = begin; index < ir.params.size(); ++index) {
+    const ParamIR& info = ir.params[index];
+    ir.moduleScope->addParam(info.name, info.defaultValue, info.type);
   }
 }
 
@@ -689,6 +743,17 @@ PortDir portDirOf(const slang::parsing::Token& token) {
     default:
       return PortDir::Input;
   }
+}
+
+std::unique_ptr<Scope> Scope::createGenerateScope(const Scope& parent) {
+  auto scope = std::make_unique<Scope>();
+  // A module-like scope with a parent: signals and parameters added to it
+  // resolve like module-level names, while anything not declared there falls
+  // through to the enclosing module scope.
+  scope->kind_ = Kind::Module;
+  scope->generate_ = true;
+  scope->parent_ = &parent;
+  return scope;
 }
 
 void Scope::addLocal(std::string_view name, const DataTypeSyntax* type) {
@@ -801,6 +866,17 @@ std::vector<std::string> Scope::signalNames() const {
   return result;
 }
 
+std::vector<std::string> Scope::paramNames() const {
+  std::vector<std::string> result;
+  result.reserve(params_.size());
+  for (const auto& [name, value] : params_) {
+    (void)value;
+    result.push_back(name);
+  }
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
 NameClass ModuleIR::resolveName(std::string_view name, const Scope& at) const {
   return at.resolve(name);
 }
@@ -905,6 +981,10 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
   // inference tables below; A2/A3 lower active constructs from it.
   GenerateTreeBuilder generateTree(db);
   generateTree.buildModuleBody(unit.members, ir.body, ir.generateNodes);
+  for (auto& node : ir.generateNodes) {
+    if (node)
+      populateActiveGenerateScopes(*node, db, /* enclosingActive */ false);
+  }
 
   // First pass: declarations, parameters and named blocks. Procedure scopes
   // are built after the module scope knows every module-level name.
@@ -1126,6 +1206,163 @@ std::unique_ptr<Scope> createSubroutineScope(const FunctionDeclarationSyntax& su
     }
   }
   return scope;
+}
+
+void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db) {
+  scope.decls.clear();
+  scope.blocks.clear();
+  scope.instances.clear();
+  scope.params.clear();
+  scope.subroutines.clear();
+  for (const auto& member : scope.members) {
+    if (!member.syntax)
+      continue;
+    switch (member.syntax->kind) {
+      case SyntaxKind::PortDeclaration:
+        appendPortDeclarations(scope.decls,
+                               member.syntax->as<PortDeclarationSyntax>(), db,
+                               /* inGenerate */ true);
+        break;
+      case SyntaxKind::MetaHDLForcePortDeclaration:
+        appendPortDeclarations(
+            scope.decls,
+            *member.syntax->as<MetaHDLForcePortDeclarationSyntax>().declaration, db,
+            /* inGenerate */ true);
+        break;
+      case SyntaxKind::DataDeclaration: {
+        auto& decl = member.syntax->as<DataDeclarationSyntax>();
+        if (isInstanceDeclaration(decl, db)) {
+          InstanceIR instance;
+          instance.moduleName = std::string(
+              decl.type->as<NamedTypeSyntax>().name->as<IdentifierNameSyntax>()
+                  .identifier.valueText());
+          instance.instanceName = std::string(decl.declarators[0]->name.valueText());
+          instance.declaration = &decl;
+          instance.location = decl.declarators[0]->name.location();
+          scope.instances.push_back(std::move(instance));
+          break;
+        }
+        appendDeclarators(scope.decls, DeclIR::Kind::Data, *member.syntax, decl.type,
+                          decl.declarators, /* isPort */ false,
+                          /* hasDirection */ false, PortDir::NonPort, db,
+                          /* inGenerate */ true);
+        break;
+      }
+      case SyntaxKind::NetDeclaration: {
+        auto& decl = member.syntax->as<NetDeclarationSyntax>();
+        appendDeclarators(scope.decls, DeclIR::Kind::Net, *member.syntax, decl.type,
+                          decl.declarators, /* isPort */ false,
+                          /* hasDirection */ false, PortDir::NonPort, db,
+                          /* inGenerate */ true);
+        break;
+      }
+      case SyntaxKind::MetaHDLNonPortDeclaration: {
+        auto& decl = member.syntax->as<MetaHDLNonPortDeclarationSyntax>();
+        if (decl.name.isMissing())
+          break;
+        DeclIR info;
+        info.kind = DeclIR::Kind::NonPort;
+        info.name = std::string(decl.name.valueText());
+        info.hasExplicitDirection = true;
+        info.direction = PortDir::NonPort;
+        info.inGenerate = true;
+        if (!decl.dimensions.empty())
+          info.packedDimensions = &decl.dimensions;
+        info.member = member.syntax;
+        info.location = decl.name.location();
+        scope.decls.push_back(std::move(info));
+        break;
+      }
+      case SyntaxKind::MetaHDLInstance: {
+        auto& inst = member.syntax->as<MetaHDLInstanceSyntax>();
+        InstanceIR info;
+        info.moduleName = std::string(inst.moduleName.valueText());
+        if (inst.instanceName)
+          info.instanceName = std::string(inst.instanceName.valueText());
+        info.syntax = &inst;
+        info.parameters = inst.parameters;
+        info.location = inst.moduleName.location();
+        scope.instances.push_back(std::move(info));
+        break;
+      }
+      case SyntaxKind::ParameterDeclarationStatement:
+        appendParameters(scope.params,
+                         member.syntax->as<ParameterDeclarationStatementSyntax>());
+        break;
+      case SyntaxKind::ContinuousAssign: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::ContinuousAssign;
+        block.syntax = member.syntax;
+        block.order = member.index;
+        scope.blocks.push_back(std::move(block));
+        break;
+      }
+      case SyntaxKind::AlwaysBlock:
+      case SyntaxKind::AlwaysCombBlock:
+      case SyntaxKind::AlwaysFFBlock:
+      case SyntaxKind::AlwaysLatchBlock:
+      case SyntaxKind::InitialBlock:
+      case SyntaxKind::FinalBlock: {
+        BlockIR block;
+        block.kind = member.syntax->kind == SyntaxKind::InitialBlock
+                         ? BlockIR::Kind::Initial
+                         : (member.syntax->kind == SyntaxKind::FinalBlock
+                                ? BlockIR::Kind::Final
+                                : BlockIR::Kind::Always);
+        block.syntax = member.syntax;
+        block.order = member.index;
+        scope.blocks.push_back(std::move(block));
+        break;
+      }
+      case SyntaxKind::MetaHDLFFStatement: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::FF;
+        block.syntax = member.syntax;
+        block.order = member.index;
+        scope.blocks.push_back(std::move(block));
+        break;
+      }
+      case SyntaxKind::MetaHDLFSMStatement:
+      case SyntaxKind::MetaHDLFSMNCStatement: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::FSM;
+        block.syntax = member.syntax;
+        block.order = member.index;
+        scope.blocks.push_back(std::move(block));
+        break;
+      }
+      case SyntaxKind::MetaHDLControlStatement:
+      case SyntaxKind::MetaHDLMessageStatement:
+      case SyntaxKind::MetaHDLExitStatement:
+      case SyntaxKind::MetaHDLParseStatement:
+      case SyntaxKind::MetaHDLRawCode: {
+        BlockIR block;
+        block.kind = BlockIR::Kind::RawCode;
+        block.syntax = member.syntax;
+        block.order = member.index;
+        scope.blocks.push_back(std::move(block));
+        break;
+      }
+      case SyntaxKind::FunctionDeclaration:
+      case SyntaxKind::TaskDeclaration: {
+        auto& fn = member.syntax->as<FunctionDeclarationSyntax>();
+        SubroutineIR info;
+        info.kind = fn.kind == SyntaxKind::TaskDeclaration
+                        ? SubroutineIR::Kind::Task
+                        : SubroutineIR::Kind::Function;
+        info.name = std::string(fn.prototype->name->getFirstToken().valueText());
+        info.returnType = fn.prototype->returnType;
+        info.syntax = &fn;
+        // The iteration owner creates the body scope with the iteration scope
+        // as parent; no scope can be built before it exists.
+        scope.subroutines.push_back(std::move(info));
+        break;
+      }
+      default:
+        // Verbatim members and nested constructs are handled by the tree walk.
+        break;
+    }
+  }
 }
 
 namespace {

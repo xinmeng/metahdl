@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,10 @@ struct FsmInfo {
   /// One-hot state encoding width: exactly the number of states.
   WidthExpr stateWidth;
   slang::SourceLocation location;
+  /// Generate loop iteration this FSM belongs to (M2 A2); null/`-1` for a
+  /// module-level FSM.
+  const GenerateNodeIR* generateNode = nullptr;
+  int64_t generateIteration = -1;
 };
 
 /// Checks every `fsm` / `fsm_nc` block of @a ir (spec 5.6).

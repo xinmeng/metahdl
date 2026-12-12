@@ -76,6 +76,72 @@ struct WidthExpr {
   bool operator==(const WidthExpr& other) const = default;
 };
 
+struct ResolvedInstance;
+class ParamEnv;
+
+/// Joins two width candidates into the least upper bound of the inference
+/// lattice. Unknown is the bottom element; two distinct constants join to the
+/// larger one; symbolic values dominate concrete ones, and two distinct
+/// symbolic values join to a canonical `max`. Joining an already joined width
+/// is a structural no-op, so a fixed point terminates.
+WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate);
+
+/// One width constraint contributed by an assignment or an instance port.
+///
+/// Constraints are snapshotted while the lexical scope is alive: block scopes
+/// created by the walker are temporaries, so only the resolved target names,
+/// the expression pointers and a reference to the owning scope are kept. The
+/// scope matters for generate iterations, whose local declarations shadow
+/// module names and whose genvar is a bound parameter.
+struct WidthConstraint {
+  std::vector<std::string> targets;
+  const slang::syntax::ExpressionSyntax* rhs = nullptr;
+  /// LHS expression; kept so an MDA select chain can contribute its effective
+  /// selected width instead of the whole declared array width.
+  const slang::syntax::ExpressionSyntax* lhs = nullptr;
+  /// Width of the selected LHS slice when @c lhs is a multi-dimensional packed
+  /// select chain. Unset for plain identifiers and single-dimension selects,
+  /// which keep the historical whole-declaration comparison.
+  std::optional<WidthExpr> lhsWidth;
+  /// Remaining packed shape of the selected LHS slice when @c lhs is an
+  /// explicit multi-dimensional packed select chain (e.g. `var[1][2]` of
+  /// `[1:0][2:0][3:0][4:0]` leaves `{4, 5}`). Used as the required shape of an
+  /// undeclared RHS select base.
+  std::optional<std::vector<WidthExpr>> lhsSelectedShape;
+  /// Set for constraints whose width is already known (instance ports).
+  std::optional<WidthExpr> fixed;
+  /// Selected width of an explicit connection slice, e.g. `.o1(net[10:0])`.
+  /// Unlike @c fixed it never constrains a declared or select-shape base net to
+  /// the selected width: it is width evidence for an otherwise unconstrained
+  /// (undeclared) net only.
+  std::optional<WidthExpr> sliceWidth;
+  /// Description used in conflict diagnostics; empty means an assignment.
+  std::string source;
+  /// Lexical scope the right-hand side and the target names belong to. Null
+  /// means the module scope.
+  const Scope* scope = nullptr;
+  slang::SourceLocation location;
+};
+
+/// Initial Phase A width of one declaration.
+///
+/// `nonport` declarations are internal signals with an inferred width: they
+/// start unresolved (the legacy 1-bit default) and widen with their drivers.
+/// A ranged `nonport [2:0] name;` declares its packed width explicitly.
+WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
+                           std::vector<Diagnostic>& diagnostics);
+
+/// Builds the width constraints contributed by instance connections:
+/// a plain net takes the instantiated port's width (with parameter overrides
+/// substituted); an explicit slice contributes the selected width as evidence
+/// for an undeclared base net only, never as a fixed base-net width (manual
+/// modd example). Right-hand sides of explicit slices are evaluated in
+/// @a scope.
+std::vector<WidthConstraint> instanceWidthConstraints(
+    const std::vector<ResolvedInstance>& instances,
+    const std::vector<ParamEnv>& instanceEnvs, const Scope& scope,
+    std::vector<Diagnostic>& diagnostics);
+
 /// Evaluates @a expr as a symbolic integer value.
 ///
 /// Parameters bound through Scope::WidthLookup are substituted; unbound

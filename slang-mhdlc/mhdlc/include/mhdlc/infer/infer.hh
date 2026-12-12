@@ -1,13 +1,18 @@
 #pragma once
 
+#include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "mhdlc/infer/diagnostics.hh"
 #include "mhdlc/infer/fsm_check.hh"
+#include "mhdlc/infer/generate.hh"
 #include "mhdlc/infer/ir.hh"
 #include "mhdlc/infer/net_graph.hh"
+#include "mhdlc/infer/params.hh"
 #include "mhdlc/infer/width.hh"
 #include "mhdlc/module_db.hh"
 #include "slang/syntax/AllSyntax.h"
@@ -64,6 +69,13 @@ struct InferredSignal {
   /// construct. The construct is printed verbatim, so the signal is never a
   /// port and is not emitted in the module declaration section.
   bool inGenerate = false;
+  /// Set for a signal declared in a generate loop iteration (M2 A2).
+  /// @c generateNode is the loop construct, @c generateIteration its zero-based
+  /// index and @c generateSubst the name substitution that distinguishes it in
+  /// output. Null/`-1` for pass-through and module-level signals.
+  const GenerateNodeIR* generateNode = nullptr;
+  int64_t generateIteration = -1;
+  GenerateSubst generateSubst;
   bool explicitDirection = false;
   bool isInterface = false;
   /// True when the signal carries a named or inline struct/union/enum type.
@@ -109,6 +121,11 @@ struct InferredInstance {
   const slang::syntax::DataDeclarationSyntax* declaration = nullptr;
   const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
   slang::SourceLocation location;
+  /// Generate loop iteration this instance belongs to (M2 A2); null/`-1` for a
+  /// module-level instance.
+  const GenerateNodeIR* generateNode = nullptr;
+  int64_t generateIteration = -1;
+  GenerateSubst generateSubst;
 };
 
 /// One interface instance declared as `if_type #(...) name();` in a .mhdl
@@ -128,6 +145,82 @@ struct InferredInterfaceInstance {
   /// declaration without a MetaHDL instance node.
   const slang::syntax::MetaHDLInstanceSyntax* syntax = nullptr;
 };
+
+/// Inference result of one constant generate-loop iteration (M2 A2).
+///
+/// Entries are emitted for every active iteration in source order: an outer
+/// loop iteration first, then its nested iterations. Local names stay exactly
+/// as written; @c subst maps them to their output identity. Nothing here is
+/// emitted yet (A3 owns lowering).
+struct InferredGenerate {
+  /// Loop construct and branch scope this iteration belongs to.
+  const GenerateNodeIR* node = nullptr;
+  const GenerateScopeIR* scope = nullptr;
+  /// Planned mode of @c node and total number of iterations it expands to.
+  GeneratePlan::Mode mode = GeneratePlan::Mode::ConstLoop;
+  size_t branch = 0;
+  size_t iterationCount = 0;
+  /// Zero-based iteration index and its genvar value.
+  size_t iteration = 0;
+  int64_t value = 0;
+  /// Substitution chain of every enclosing loop, innermost last.
+  GenerateSubst subst;
+  /// Local declarations after local width inference, sorted by source name.
+  std::vector<InferredSignal> signals;
+  /// MetaHDL instances declared locally, in source order.
+  std::vector<InferredInstance> instances;
+  /// Checked local FSM blocks, in source order.
+  std::vector<FsmInfo> fsms;
+};
+
+/// Ownership of one generate iteration's inference environment.
+///
+/// The module width fixed point evaluates right-hand sides of generated
+/// assignments in the iteration scope, so the scope, its width lookup and the
+/// tables the lookup points at must outlive the iteration itself. inferModule
+/// owns these until the fixed point finishes and then clears the lookups.
+struct GenerateIterationScope {
+  std::unique_ptr<Scope> scope;
+  std::unique_ptr<Scope::WidthLookup> lookup;
+  /// Inferred width of every local declaration (source name).
+  std::map<std::string, WidthExpr> widths;
+  /// Names whose width comes from an explicit declaration; assignments must
+  /// match instead of widening them.
+  std::set<std::string> explicitWidths;
+  /// Constant values visible as parameters in this iteration (genvar and local
+  /// parameters).
+  std::map<std::string, WidthExpr> paramValues;
+};
+
+/// Everything the generate inference needs from the module pipeline.
+struct GenerateInferenceContext {
+  const ModuleIR& module;
+  const ParamEnv& params;
+  const ModuleDB& db;
+  NetGraph& graph;
+  std::vector<WidthConstraint>& constraints;
+  const AssignmentCallback* onAssignment = nullptr;
+  const SelectChainCallback* onSelectChain = nullptr;
+  std::vector<std::unique_ptr<GenerateIterationScope>>& scopes;
+  /// Every local name introduced by any generate iteration, in source spelling.
+  /// Outer-net merging skips these: they belong to a block scope, not to the
+  /// module, even when a sibling/outer iteration's graph mentions them.
+  std::set<std::string>& generatedNames;
+  /// Driver sites of generated procedural blocks; merged into the module's
+  /// wire/reg classification.
+  std::vector<const void*>& proceduralSites;
+  std::vector<Diagnostic>& diagnostics;
+};
+
+/// Infers the active constant `for` generate loops of @a ir.
+///
+/// Implemented in generate.cpp (see the M2-D plan, task A2). Pure-SV
+/// constructs are skipped, so the historical pass-through output/net graph is
+/// unchanged. Outer-net edges and width constraints are merged into
+/// @c context.graph / @c context.constraints; local names never reach the
+/// module IR.
+std::vector<InferredGenerate> inferGenerateLoops(
+    const ModuleIR& ir, GenerateInferenceContext& context);
 
 /// Statistics about the slang type oracle (Phase B) round trips.
 struct InferenceStats {
@@ -161,6 +254,10 @@ struct InferredModule {
   std::vector<InferredInterfaceInstance> interfaceInstances;
   /// Checked FSM blocks, in source order.
   std::vector<FsmInfo> fsms;
+  /// Constant generate-loop iterations, in source order (M2 A2). Nothing is
+  /// emitted from these results yet: `collectGenerateDiagnostics` still fails
+  /// active constructs closed until lowering lands in A3.
+  std::vector<InferredGenerate> generates;
   /// Structured diagnostics, sorted by source location. Inference never throws
   /// for user errors; callers decide how to report them.
   std::vector<Diagnostic> diagnostics;

@@ -52,8 +52,21 @@ public:
   Scope() = default;
   explicit Scope(const Scope* parent) : kind_(Kind::Procedure), parent_(parent) {}
 
+  /// Creates a module-like scope nested in @a parent.
+  ///
+  /// Generate iterations need locals that resolve as signals (so the net graph,
+  /// width constraints and implicit-net machinery treat them normally) while
+  /// the enclosing module names stay visible. Such a scope is never a module
+  /// boundary: @c moduleScope() still returns the real module scope, and the
+  /// locals are never registered in the module IR.
+  static std::unique_ptr<Scope> createGenerateScope(const Scope& parent);
+
   Kind kind() const { return kind_; }
   bool isModuleScope() const { return kind_ == Kind::Module; }
+  /// True for a module-like scope created for a generate iteration. Its
+  /// lifetime covers the module width fixed point (unlike a procedure block
+  /// scope), so callbacks may retain a pointer to it.
+  bool isGenerateScope() const { return generate_; }
   const Scope* parent() const { return parent_; }
 
   /// Adds a procedure-local name (declaration or loop iteration variable).
@@ -93,6 +106,9 @@ public:
   /// Returns the local names declared directly in this scope (sorted).
   std::vector<std::string> localNames() const;
 
+  /// Returns the parameters declared directly in this scope (sorted).
+  std::vector<std::string> paramNames() const;
+
   /// Returns all module-level signal names (sorted).
   std::vector<std::string> signalNames() const;
 
@@ -105,6 +121,7 @@ public:
 
 private:
   Kind kind_ = Kind::Module;
+  bool generate_ = false;
   const Scope* parent_ = nullptr;
   std::unordered_set<std::string> locals_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> localTypes_;
@@ -413,6 +430,16 @@ PortDir portDirOf(const slang::parsing::Token& token);
 /// cache) to recognise `moda u;` declarations as instances, per the W3 ruling.
 ModuleIR buildModuleIR(const slang::syntax::MetaHDLModuleSyntax& unit,
                        std::string_view moduleName, const mhdlc::ModuleDB& db);
+
+/// Fills the inference tables of one generate scope from its CST members.
+///
+/// Declarations (including `nonport` and `force port`), parameters, blocks
+/// (assign/always/initial/final/ff/fsm) and instances are recorded in source
+/// order. Local names are deliberately not registered in any `Scope`: the
+/// per-iteration scopes are created during inference, so two iterations of the
+/// same loop can share the same source names without touching the module IR.
+/// Subroutine entries keep a null scope; the iteration owner creates it.
+void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db);
 
 /// Collects fail-closed diagnostics for MetaHDL constructs nested inside a
 /// generate region (I2).

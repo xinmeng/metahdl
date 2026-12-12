@@ -1,0 +1,1098 @@
+#include "mhdlc/infer/generate.hh"
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "mhdlc/infer/fsm_check.hh"
+#include "mhdlc/infer/infer.hh"
+#include "mhdlc/infer/ir.hh"
+#include "mhdlc/infer/net_graph.hh"
+#include "mhdlc/infer/params.hh"
+#include "mhdlc/infer/width.hh"
+#include "slang/syntax/AllSyntax.h"
+
+namespace mhdlc::infer {
+namespace {
+
+using namespace slang::syntax;
+
+/// Documented cap on the number of iterations of one constant generate loop.
+///
+/// It is deliberately far below slang's elaboration `maxGenerateSteps`
+/// (131072): every iteration builds a local scope and runs the width machinery,
+/// so a runaway loop would be more expensive to infer than to elaborate. A loop
+/// that exceeds the cap is reported and not expanded.
+constexpr size_t kMaxGenerateIterations = 4096;
+
+std::string locationText(slang::SourceLocation location) {
+  if (!location.valid())
+    return {};
+  return std::to_string(location.offset());
+}
+
+std::vector<std::string> locationList(
+    const std::vector<slang::SourceLocation>& locations) {
+  std::vector<std::string> result;
+  result.reserve(locations.size());
+  for (const auto& location : locations) {
+    const std::string text = locationText(location);
+    if (!text.empty())
+      result.push_back(text);
+  }
+  std::sort(result.begin(), result.end());
+  result.erase(std::unique(result.begin(), result.end()), result.end());
+  return result;
+}
+
+void appendDiagnostics(std::vector<Diagnostic>& destination,
+                       const std::vector<Diagnostic>& source) {
+  for (const auto& diagnostic : source) {
+    if (std::find(destination.begin(), destination.end(), diagnostic) ==
+        destination.end())
+      destination.push_back(diagnostic);
+  }
+}
+
+bool isConstantName(std::string_view name, std::string_view genvar) {
+  if (genvar.empty())
+    return false;
+  if (name == genvar)
+    return true;
+  for (size_t found = name.find(genvar); found != std::string_view::npos;
+       found = name.find(genvar, found + 1)) {
+    const size_t end = found + genvar.size();
+    if (found > 0 && name[found - 1] == '_' &&
+        (end == name.size() || name[end] == '_'))
+      return true;
+  }
+  return false;
+}
+
+/// Applies one genvar substitution to @a name (standalone token or `_<genvar>`
+/// segment). Other occurrences are left untouched.
+std::string substituteName(std::string_view name, std::string_view genvar,
+                           int64_t value) {
+  if (genvar.empty())
+    return std::string(name);
+  if (name == genvar)
+    return std::to_string(value);
+  const std::string digits = std::to_string(value);
+  std::string result;
+  result.reserve(name.size() + digits.size());
+  size_t pos = 0;
+  while (pos < name.size()) {
+    const size_t found = name.find(genvar, pos);
+    if (found == std::string_view::npos) {
+      result.append(name.substr(pos));
+      break;
+    }
+    const size_t end = found + genvar.size();
+    const bool segment = found > 0 && name[found - 1] == '_' &&
+                         (end == name.size() || name[end] == '_');
+    if (segment) {
+      result.append(name.substr(pos, found - pos));
+      result += digits;
+      pos = end;
+      continue;
+    }
+    // Not a substitutable segment: keep one more character and continue after
+    // it so overlapping occurrences are still examined.
+    result.append(name.substr(pos, found + 1 - pos));
+    pos = found + 1;
+  }
+  return result;
+}
+
+/// Parameter environment used by planGenerate: folds module/local parameter
+/// defaults to constants while still resolving names bound by the enclosing
+/// iteration lookups (genvars, package constants).
+class PlanLookup final : public Scope::WidthLookup {
+public:
+  explicit PlanLookup(const Scope& scope) : scope_(scope) {}
+
+  const WidthExpr* findSignalWidth(std::string_view) const override { return nullptr; }
+
+  const WidthExpr* findParamValue(std::string_view name) const override {
+    const std::string key(name);
+    if (auto it = cache_.find(key); it != cache_.end())
+      return it->second.isUnknown() ? nullptr : &it->second;
+    if (!resolving_.insert(key).second)
+      return nullptr;
+    struct ResolveGuard {
+      std::set<std::string>& set;
+      std::string key;
+      ~ResolveGuard() { set.erase(key); }
+    } guard{resolving_, key};
+
+    const Scope* owner = &scope_;
+    while (owner && !owner->hasParam(name))
+      owner = owner->parent();
+    if (owner) {
+      if (const ExpressionSyntax* defaultValue = owner->paramDefault(name)) {
+        Scope evaluator(&scope_);
+        evaluator.setWidthLookup(this);
+        const WidthExpr folded = evalConstant(*defaultValue, evaluator);
+        if (folded.isConstant()) {
+          auto it = cache_.emplace(key, folded).first;
+          return &it->second;
+        }
+      }
+    }
+    // Fall back to whatever the enclosing iteration/module lookup already
+    // knows: bound genvars, local parameters and package constants.
+    if (const Scope::WidthLookup* lookup = scope_.widthLookup()) {
+      if (const WidthExpr* bound = lookup->findParamValue(name))
+        return bound;
+    }
+    cache_.emplace(key, WidthExpr::unknown());
+    return nullptr;
+  }
+
+private:
+  const Scope& scope_;
+  mutable std::map<std::string, WidthExpr> cache_;
+  mutable std::set<std::string> resolving_;
+};
+
+/// Width lookup of one generate iteration: local declarations shadow module
+/// names, genvars and local parameters resolve to their iteration values, and
+/// everything else falls through to the module lookup.
+class GenerateWidthLookup final : public Scope::WidthLookup {
+public:
+  GenerateWidthLookup(const std::map<std::string, WidthExpr>& widths,
+                      const std::map<std::string, WidthExpr>& params,
+                      const Scope::WidthLookup* parent) :
+      widths_(widths), params_(params), parent_(parent) {}
+
+  const WidthExpr* findSignalWidth(std::string_view name) const override {
+    auto it = widths_.find(std::string(name));
+    if (it != widths_.end())
+      return &it->second;
+    return parent_ ? parent_->findSignalWidth(name) : nullptr;
+  }
+
+  const WidthExpr* findParamValue(std::string_view name) const override {
+    auto it = params_.find(std::string(name));
+    if (it != params_.end())
+      return &it->second;
+    return parent_ ? parent_->findParamValue(name) : nullptr;
+  }
+
+  const std::vector<WidthExpr>* findSignalShape(std::string_view name) const override {
+    return parent_ ? parent_->findSignalShape(name) : nullptr;
+  }
+
+private:
+  const std::map<std::string, WidthExpr>& widths_;
+  const std::map<std::string, WidthExpr>& params_;
+  const Scope::WidthLookup* parent_ = nullptr;
+};
+
+bool proceduralBlockKind(BlockIR::Kind kind) {
+  switch (kind) {
+    case BlockIR::Kind::Always:
+    case BlockIR::Kind::Initial:
+    case BlockIR::Kind::Final:
+    case BlockIR::Kind::FF:
+    case BlockIR::Kind::FSM:
+      return true;
+    default:
+      return false;
+  }
+}
+
+DriverKind classifyDrivers(const NetGraph::Node* node,
+                           const std::set<const void*>& proceduralSites) {
+  if (!node || node->driverSites.empty())
+    return DriverKind::None;
+  bool procedural = false;
+  bool continuous = false;
+  for (const void* site : node->driverSites) {
+    if (proceduralSites.contains(site))
+      procedural = true;
+    else
+      continuous = true;
+  }
+  if (procedural && continuous)
+    return DriverKind::Mixed;
+  return procedural ? DriverKind::Procedural : DriverKind::Continuous;
+}
+
+/// True for declarations whose packed width is spelled in the source.
+bool hasExplicitWidth(const DeclIR& decl) {
+  if (decl.isInterface || !decl.type)
+    return decl.packedDimensions && !decl.packedDimensions->empty();
+  return true;
+}
+
+/// A local-generated name (a synthesized `nonport` or a MetaHDL instance) must
+/// be parameterized by the loops enclosing it; A2 never invents an implicit
+/// subscript.
+void checkGeneratedName(std::string_view name, std::string_view genvar,
+                        slang::SourceLocation location, const GenerateSubst& subst,
+                        std::vector<Diagnostic>& diagnostics) {
+  if (name.empty() || subst.owns(name))
+    return;
+  diagnostics.push_back(Diagnostic::error(
+      "mhdl::infer.generate-name-not-parameterized",
+      "generated name '" + std::string(name) + "' has no '" +
+          std::string(genvar) +
+          "' segment in its constant generate loop; rename it (for example '" +
+          std::string(name) + "_" + std::string(genvar) +
+          "') or move it out of the loop",
+      location));
+}
+
+void reportUnresolvedBound(const GenerateNodeIR& node, const ExpressionSyntax* expr,
+                           std::string_view what,
+                           std::vector<Diagnostic>& diagnostics) {
+  const slang::SourceLocation location =
+      expr ? expr->getFirstToken().location()
+           : (node.syntax ? node.syntax->getFirstToken().location()
+                          : slang::SourceLocation());
+  diagnostics.push_back(Diagnostic::error(
+      "mhdl::infer.generate-bounds-unresolved",
+      "generate loop genvar '" + node.genvarName + "' has a " +
+          std::string(what) +
+          " that is not a constant integer expression; the loop cannot be "
+          "inferred",
+      location));
+}
+
+/// Solves the local width table of one iteration over the constraints it
+/// contributed. Local names are unmangled, so only constraints of this
+/// iteration take part; outer targets are skipped because they are not in the
+/// local width table.
+void solveLocalWidths(GenerateIterationScope& state,
+                      const std::vector<WidthConstraint>& constraints, size_t begin,
+                      size_t end, std::vector<Diagnostic>& diagnostics) {
+  std::set<std::string> reportedConflicts;
+  std::vector<Diagnostic> roundDiagnostics;
+  for (int round = 0; round < 16; ++round) {
+    bool changed = false;
+    roundDiagnostics.clear();
+    for (size_t index = begin; index < end; ++index) {
+      const WidthConstraint& constraint = constraints[index];
+      const WidthExpr rhs = [&]() {
+        if (constraint.fixed)
+          return *constraint.fixed;
+        if (constraint.sliceWidth)
+          return *constraint.sliceWidth;
+        if (!constraint.rhs)
+          return WidthExpr::unknown();
+        const Scope& scope =
+            constraint.scope ? *constraint.scope : *state.scope;
+        return inferWidth(*constraint.rhs, scope, roundDiagnostics);
+      }();
+      if (rhs.isUnknown())
+        continue;
+      for (const auto& name : constraint.targets) {
+        auto it = state.widths.find(name);
+        if (it == state.widths.end())
+          continue;
+        if (state.explicitWidths.contains(name)) {
+          if (constraint.sliceWidth)
+            continue;
+          WidthExpr limit = it->second;
+          if (constraint.lhsWidth)
+            limit = *constraint.lhsWidth;
+          if (limit.isConstant() && rhs.isConstant() && rhs.value > limit.value &&
+              reportedConflicts.insert(name).second) {
+            const std::string source =
+                constraint.source.empty() ? "an assignment" : constraint.source;
+            const std::string message =
+                "explicit width of '" + name + "' is " +
+                std::to_string(limit.value) + " bit(s) but " + source + " needs " +
+                std::to_string(rhs.value) + " bit(s)";
+            diagnostics.push_back(
+                constraint.fixed
+                    ? Diagnostic::error("mhdl::infer.width-conflict", message,
+                                        constraint.location)
+                    : Diagnostic::warning("mhdl::infer.width-conflict", message,
+                                          constraint.location));
+          }
+          continue;
+        }
+        WidthExpr joined = joinWidth(it->second, rhs);
+        if (!(joined == it->second)) {
+          it->second = std::move(joined);
+          changed = true;
+        }
+      }
+    }
+    if (!changed)
+      break;
+  }
+  appendDiagnostics(diagnostics, roundDiagnostics);
+}
+
+/// Declared packed range text of a local declaration, in the iteration scope so
+/// a genvar bound in the range (`nonport [k:0] w_k`) folds.
+std::string localRangeText(const DeclIR& decl, const Scope& scope) {
+  if (decl.type && !decl.isInterface)
+    return declaredRangeText(*decl.type, scope);
+  if (decl.packedDimensions && !decl.packedDimensions->empty())
+    return declaredRangeText(*decl.packedDimensions, scope);
+  return {};
+}
+
+InferredSignal makeLocalSignal(const DeclIR& decl, GenerateIterationScope& state,
+                               const Scope& scope, const TypeResult& types,
+                               const NetGraph& graph,
+                               const std::set<const void*>& proceduralSites,
+                               const GenerateNodeIR& node, size_t iteration,
+                               const GenerateSubst& subst) {
+  InferredSignal signal;
+  signal.name = decl.name;
+  signal.direction = PortDir::NonPort;
+  signal.inGenerate = true;
+  signal.generateNode = &node;
+  signal.generateIteration = static_cast<int64_t>(iteration);
+  signal.generateSubst = subst;
+  signal.explicitDirection = decl.hasExplicitDirection;
+  signal.isInterface = decl.isInterface;
+  signal.hasInitializer = decl.hasInitializer;
+  signal.unpackedDimsText = decl.unpackedDimsText;
+  signal.location = decl.location;
+  signal.declaredRangeText = localRangeText(decl, scope);
+  signal.widthExplicit = state.explicitWidths.contains(decl.name);
+  if (auto typeIt = types.types.find(decl.name); typeIt != types.types.end()) {
+    signal.isTyped = true;
+    signal.typeName = typeIt->second.typeName;
+    signal.typePackage = typeIt->second.typePackage;
+    signal.typeText = typeIt->second.typeText;
+    signal.typeKind = typeIt->second.typeKind;
+  }
+  if (auto widthIt = state.widths.find(decl.name); widthIt != state.widths.end())
+    signal.width = widthIt->second;
+  if (const NetGraph::Node* graphNode = graph.find(decl.name)) {
+    signal.drivers = locationList(graphNode->drivers);
+    signal.sinks = locationList(graphNode->sinks);
+    signal.driverKind = classifyDrivers(graphNode, proceduralSites);
+  }
+  return signal;
+}
+
+InferredInstance makeLocalInstance(const ResolvedInstance& resolved,
+                                   const GenerateNodeIR& node, size_t iteration,
+                                   const GenerateSubst& subst) {
+  InferredInstance instance;
+  instance.moduleName = resolved.instance->moduleName;
+  instance.instanceName = resolved.instance->instanceName;
+  instance.moduleFound = resolved.interface != nullptr;
+  instance.connections = resolved.connections;
+  instance.syntax = resolved.instance->syntax;
+  instance.declaration = resolved.instance->declaration;
+  instance.parameters = resolved.instance->parameters;
+  instance.location = resolved.instance->location;
+  instance.generateNode = &node;
+  instance.generateIteration = static_cast<int64_t>(iteration);
+  instance.generateSubst = subst;
+  return instance;
+}
+
+void walkConstruct(const GenerateNodeIR& node, const GenerateSubst& parentSubst,
+                   const Scope& parentScope, const ParamEnv& parentParams,
+                   GenerateInferenceContext& context,
+                   std::vector<InferredGenerate>& out, bool forced);
+
+/// Builds and infers one iteration of a constant loop.
+void inferIteration(const ModuleIR& module, const GenerateNodeIR& node,
+                    const GenerateScopeIR& branch, const GeneratePlan& plan,
+                    size_t iteration, int64_t value, const GenerateSubst& parentSubst,
+                    const Scope& parentScope, const ParamEnv& parentParams,
+                    GenerateInferenceContext& context,
+                    std::vector<InferredGenerate>& out) {
+  auto holder = std::make_unique<GenerateIterationScope>();
+  GenerateIterationScope* state = holder.get();
+  // The iteration environment survives the call: generated constraints keep a
+  // pointer to the scope and evaluate their RHS in it during the module width
+  // fixed point.
+  context.scopes.push_back(std::move(holder));
+
+  state->scope = Scope::createGenerateScope(parentScope);
+  state->scope->addParam(node.genvarName, nullptr, nullptr);
+  state->paramValues[node.genvarName] = WidthExpr::constant(value);
+  state->lookup = std::make_unique<GenerateWidthLookup>(
+      state->widths, state->paramValues, parentScope.widthLookup());
+  state->scope->setWidthLookup(state->lookup.get());
+
+  ParamEnv localParams = parentParams;
+  localParams.bind(node.genvarName, WidthExpr::constant(value));
+
+  // Local parameters are constants visible in this iteration only.
+  for (const ParamIR& param : branch.params) {
+    state->scope->addParam(param.name, param.defaultValue, param.type);
+    WidthExpr paramValue = WidthExpr::unknown();
+    if (param.defaultValue)
+      paramValue = evalConstant(*param.defaultValue, *state->scope);
+    state->paramValues[param.name] = paramValue;
+    localParams.bind(param.name, paramValue);
+  }
+
+  // Local declarations are signals of this iteration, never module ports.
+  for (const DeclIR& decl : branch.decls) {
+    if (decl.name.empty())
+      continue;
+    state->scope->addSignal(decl.name, decl.type);
+    const WidthExpr width =
+        declarationWidth(decl, *state->scope, context.diagnostics);
+    state->widths.emplace(decl.name, width);
+    context.generatedNames.insert(decl.name);
+    if (hasExplicitWidth(decl))
+      state->explicitWidths.insert(decl.name);
+  }
+
+  const GenerateSubst subst(&parentSubst, node.genvarName, value);
+  for (const DeclIR& decl : branch.decls) {
+    if (decl.kind == DeclIR::Kind::NonPort)
+      checkGeneratedName(decl.name, node.genvarName, decl.location, subst,
+                         context.diagnostics);
+  }
+  for (const InstanceIR& instance : branch.instances) {
+    checkGeneratedName(instance.instanceName, node.genvarName, instance.location,
+                       subst, context.diagnostics);
+  }
+  for (const BlockIR& block : branch.blocks) {
+    if (block.kind != BlockIR::Kind::FSM || !block.syntax)
+      continue;
+    const auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
+    checkGeneratedName(fsm.name.valueText(), node.genvarName, fsm.name.location(),
+                       subst, context.diagnostics);
+  }
+
+  // The local ModuleIR owns the iteration scope only while the walk runs; it
+  // is handed back to the iteration environment at the end so late constraint
+  // evaluation still sees a live scope.
+  ModuleIR local;
+  local.name = module.name;
+  local.moduleScope = std::move(state->scope);
+  struct ScopeRestore {
+    GenerateIterationScope& state;
+    ModuleIR& local;
+    ~ScopeRestore() {
+      if (!state.scope)
+        state.scope = std::move(local.moduleScope);
+    }
+  } restore{*state, local};
+  Scope& localScope = *local.moduleScope;
+
+  local.decls = branch.decls;
+  local.params = branch.params;
+  // Module-level EVAR controls (clock/reset/relaxedfsm) apply to generated
+  // blocks as well; generated block orders come after every module control.
+  local.controls = module.controls;
+  size_t orderBase = 1;
+  for (const ControlIR& control : module.controls)
+    orderBase = std::max(orderBase, control.order + 1);
+
+  local.instances = branch.instances;
+  for (const BlockIR& source : branch.blocks) {
+    BlockIR block;
+    block.kind = source.kind;
+    block.syntax = source.syntax;
+    block.order = orderBase + source.order;
+    if (block.syntax &&
+        (block.kind == BlockIR::Kind::Always || block.kind == BlockIR::Kind::Initial ||
+         block.kind == BlockIR::Kind::Final)) {
+      auto& procedural = block.syntax->as<ProceduralBlockSyntax>();
+      block.scope = createStatementScope(*procedural.statement, localScope);
+      if (!block.scope)
+        block.scope = std::make_unique<Scope>(&localScope);
+    }
+    local.blocks.push_back(std::move(block));
+  }
+  for (const SubroutineIR& source : branch.subroutines) {
+    if (!source.syntax)
+      continue;
+    SubroutineIR subroutine;
+    subroutine.kind = source.kind;
+    subroutine.name = source.name;
+    subroutine.returnType = source.returnType;
+    subroutine.syntax = source.syntax;
+    subroutine.scope = createSubroutineScope(*source.syntax, localScope);
+    if (subroutine.kind == SubroutineIR::Kind::Function &&
+        !subroutine.name.empty()) {
+      subroutine.scope->addLocal(subroutine.name, subroutine.returnType);
+    }
+    localScope.addSubroutine(subroutine.name, subroutine.returnType);
+    local.subroutines.push_back(std::move(subroutine));
+  }
+
+  const size_t constraintBegin = context.constraints.size();
+
+  const std::vector<ResolvedInstance> resolved =
+      resolveInstances(local, context.db, context.diagnostics);
+  std::vector<ParamEnv> instanceEnvs;
+  instanceEnvs.reserve(resolved.size());
+  for (const ResolvedInstance& instance : resolved) {
+    if (instance.interface && instance.instance) {
+      instanceEnvs.push_back(buildInstanceEnv(*instance.interface, *instance.instance,
+                                              localParams, context.diagnostics));
+    }
+    else {
+      instanceEnvs.emplace_back();
+    }
+  }
+  {
+    std::vector<WidthConstraint> instanceConstraints = instanceWidthConstraints(
+        resolved, instanceEnvs, localScope, context.diagnostics);
+    for (auto& constraint : instanceConstraints)
+      context.constraints.push_back(std::move(constraint));
+  }
+
+  const TypeResult types = inferNetTypes(local.decls, resolved);
+  appendDiagnostics(context.diagnostics, types.diagnostics);
+
+  NetGraph localGraph;
+  collectNetGraph(local, resolved, localGraph, context.onAssignment,
+                  context.onSelectChain);
+  const size_t constraintEnd = context.constraints.size();
+
+  // Local names are per iteration and must not leak into the module graph;
+  // outer names (module signals or implicit module nets) keep their edges.
+  for (const auto& [name, graphNode] : localGraph.nodes()) {
+    if (context.generatedNames.contains(name))
+      continue;
+    for (size_t index = 0; index < graphNode.drivers.size(); ++index) {
+      const void* site =
+          index < graphNode.driverSites.size() ? graphNode.driverSites[index]
+                                               : nullptr;
+      context.graph.addDriver(name, graphNode.drivers[index], site);
+    }
+    for (const auto& sink : graphNode.sinks)
+      context.graph.addSink(name, sink);
+  }
+
+  std::set<const void*> localProceduralSites;
+  for (const BlockIR& block : local.blocks) {
+    if (block.syntax && proceduralBlockKind(block.kind)) {
+      localProceduralSites.insert(block.syntax);
+      context.proceduralSites.push_back(block.syntax);
+    }
+  }
+  for (const SubroutineIR& subroutine : local.subroutines) {
+    if (subroutine.syntax) {
+      localProceduralSites.insert(subroutine.syntax);
+      context.proceduralSites.push_back(subroutine.syntax);
+    }
+  }
+
+  solveLocalWidths(*state, context.constraints, constraintBegin, constraintEnd,
+                   context.diagnostics);
+  // A local net with no width evidence keeps the legacy 1-bit default, exactly
+  // like a module-level untyped nonport. Explicit declarations keep their
+  // (possibly unresolved) declared width.
+  for (auto& [name, width] : state->widths) {
+    if (width.isUnknown() && !state->explicitWidths.contains(name))
+      width = WidthExpr::constant(1);
+  }
+
+  InferredGenerate entry;
+  entry.node = &node;
+  entry.scope = &branch;
+  entry.mode = plan.mode;
+  entry.branch = plan.branch;
+  entry.iterationCount = plan.values.size();
+  entry.iteration = iteration;
+  entry.value = value;
+  entry.subst = subst;
+  for (const DeclIR& decl : branch.decls) {
+    if (decl.name.empty())
+      continue;
+    entry.signals.push_back(makeLocalSignal(decl, *state, localScope, types,
+                                            localGraph, localProceduralSites, node,
+                                            iteration, subst));
+  }
+  std::sort(entry.signals.begin(), entry.signals.end(),
+            [](const InferredSignal& lhs, const InferredSignal& rhs) {
+              return lhs.name < rhs.name;
+            });
+  for (const ResolvedInstance& instance : resolved) {
+    if (!instance.instance)
+      continue;
+    // Interface instances are not module instances and stay unsupported inside
+    // an active generate until A3.
+    if (context.db.findInterface(instance.instance->moduleName) != nullptr)
+      continue;
+    entry.instances.push_back(
+        makeLocalInstance(instance, node, iteration, subst));
+  }
+  std::vector<Diagnostic> fsmDiagnostics;
+  entry.fsms = checkFsms(local, fsmDiagnostics);
+  appendDiagnostics(context.diagnostics, fsmDiagnostics);
+  for (auto& fsm : entry.fsms) {
+    fsm.generateNode = &node;
+    fsm.generateIteration = static_cast<int64_t>(iteration);
+  }
+  out.push_back(std::move(entry));
+
+  // Nested constructs belong to the same iteration environment: their names
+  // compose with this genvar and their bounds may use it.
+  for (const GenerateMemberIR& member : branch.members) {
+    if (member.node)
+      walkConstruct(*member.node, subst, localScope, localParams, context, out,
+                    /* forced */ true);
+  }
+}
+
+void walkConstruct(const GenerateNodeIR& node, const GenerateSubst& parentSubst,
+                   const Scope& parentScope, const ParamEnv& parentParams,
+                   GenerateInferenceContext& context,
+                   std::vector<InferredGenerate>& out, bool forced) {
+  // Pure SystemVerilog constructs at module level stay pass-through: no scope,
+  // no local inference and no output change.
+  if (!forced && !node.containsMetaHDL)
+    return;
+
+  switch (node.kind) {
+    case GenerateKind::Region:
+      for (const GenerateBranchIR& branch : node.branches) {
+        for (const GenerateMemberIR& member : branch.scope.members) {
+          if (member.node)
+            walkConstruct(*member.node, parentSubst, parentScope, parentParams,
+                          context, out, /* forced */ true);
+        }
+      }
+      return;
+    case GenerateKind::Loop: {
+      const GeneratePlan plan =
+          planGenerate(node, parentScope, context.diagnostics);
+      if (plan.mode != GeneratePlan::Mode::ConstLoop || plan.values.empty())
+        return;
+      if (node.branches.empty())
+        return;
+      const GenerateScopeIR& branch = node.branches.front().scope;
+      for (size_t iteration = 0; iteration < plan.values.size(); ++iteration) {
+        inferIteration(context.module, node, branch, plan, iteration,
+                       plan.values[iteration], parentSubst, parentScope,
+                       parentParams, context, out);
+      }
+      return;
+    }
+    case GenerateKind::If:
+    case GenerateKind::Case:
+      // Constant if/case expansion is task B; A2 infers constant loops only.
+      return;
+  }
+}
+
+const ExpressionSyntax& stripParens(const ExpressionSyntax& expr) {
+  const ExpressionSyntax* current = &expr;
+  while (current->kind == SyntaxKind::ParenthesizedExpression)
+    current = current->as<ParenthesizedExpressionSyntax>().expression;
+  return *current;
+}
+
+bool isGenvarIdentifier(const ExpressionSyntax& expr, std::string_view genvar) {
+  const ExpressionSyntax& stripped = stripParens(expr);
+  return stripped.kind == SyntaxKind::IdentifierName &&
+         stripped.as<IdentifierNameSyntax>().identifier.valueText() == genvar;
+}
+
+enum class CompareOp { Lt, Le, Gt, Ge, Ne, Eq };
+
+std::optional<CompareOp> compareOp(SyntaxKind kind) {
+  switch (kind) {
+    case SyntaxKind::LessThanExpression:
+      return CompareOp::Lt;
+    case SyntaxKind::LessThanEqualExpression:
+      return CompareOp::Le;
+    case SyntaxKind::GreaterThanExpression:
+      return CompareOp::Gt;
+    case SyntaxKind::GreaterThanEqualExpression:
+      return CompareOp::Ge;
+    case SyntaxKind::EqualityExpression:
+      return CompareOp::Eq;
+    case SyntaxKind::InequalityExpression:
+      return CompareOp::Ne;
+    default:
+      return std::nullopt;
+  }
+}
+
+CompareOp flip(CompareOp op) {
+  switch (op) {
+    case CompareOp::Lt:
+      return CompareOp::Gt;
+    case CompareOp::Le:
+      return CompareOp::Ge;
+    case CompareOp::Gt:
+      return CompareOp::Lt;
+    case CompareOp::Ge:
+      return CompareOp::Le;
+    case CompareOp::Ne:
+    case CompareOp::Eq:
+      return op;
+  }
+  return op;
+}
+
+bool compare(__int128 value, CompareOp op, __int128 bound) {
+  switch (op) {
+    case CompareOp::Lt:
+      return value < bound;
+    case CompareOp::Le:
+      return value <= bound;
+    case CompareOp::Gt:
+      return value > bound;
+    case CompareOp::Ge:
+      return value >= bound;
+    case CompareOp::Ne:
+      return value != bound;
+    case CompareOp::Eq:
+      return value == bound;
+  }
+  return false;
+}
+
+/// Parsed loop condition of a constant generate loop. The genvar is always the
+/// left operand; a `bound op genvar` form is normalized by flipping the
+/// operator.
+struct LoopCondition {
+  enum class Kind { Compare, AlwaysTrue, AlwaysFalse };
+  Kind kind = Kind::AlwaysFalse;
+  CompareOp op = CompareOp::Lt;
+  int64_t bound = 0;
+
+  bool matches(__int128 value) const {
+    switch (kind) {
+      case Kind::Compare:
+        return compare(value, op, bound);
+      case Kind::AlwaysTrue:
+        return true;
+      case Kind::AlwaysFalse:
+        return false;
+    }
+    return false;
+  }
+};
+
+enum class DeltaStatus { Ok, Symbolic, Unresolved };
+
+} // namespace
+
+GenerateSubst::GenerateSubst(const GenerateSubst* parent, std::string genvar,
+                             std::optional<int64_t> value) {
+  auto link = std::make_shared<Link>();
+  if (parent && parent->link_)
+    link->parent = parent->link_;
+  link->genvar = std::move(genvar);
+  link->value = value;
+  link_ = std::move(link);
+}
+
+std::string GenerateSubst::mapIdentifier(std::string_view name) const {
+  std::string result(name);
+  for (const Link* link = link_.get(); link; link = link->parent.get()) {
+    if (!link->value)
+      continue;
+    result = substituteName(result, link->genvar, *link->value);
+  }
+  return result;
+}
+
+std::string GenerateSubst::mapNetName(std::string_view name) const {
+  // Net identity uses exactly the token rules of identifiers; A3 applies the
+  // same mapping while printing the synthesized members.
+  return mapIdentifier(name);
+}
+
+bool GenerateSubst::owns(std::string_view name) const {
+  for (const Link* link = link_.get(); link; link = link->parent.get()) {
+    if (isConstantName(name, link->genvar))
+      return true;
+  }
+  return false;
+}
+
+std::string GenerateSubst::genvar() const {
+  return link_ ? link_->genvar : std::string();
+}
+
+std::optional<int64_t> GenerateSubst::value() const {
+  return link_ ? link_->value : std::nullopt;
+}
+
+GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
+                          std::vector<Diagnostic>& diagnostics) {
+  GeneratePlan plan;
+  if (node.kind == GenerateKind::If) {
+    plan.mode = GeneratePlan::Mode::SymIf;
+    return plan;
+  }
+  if (node.kind == GenerateKind::Case) {
+    plan.mode = GeneratePlan::Mode::SymCase;
+    return plan;
+  }
+  if (node.kind != GenerateKind::Loop) {
+    // Regions are not planned; they only group unconditional members.
+    plan.mode = GeneratePlan::Mode::SymIf;
+    return plan;
+  }
+
+  plan.mode = GeneratePlan::Mode::ConstLoop;
+  if (!node.initExpr || !node.stopExpr || !node.stepExpr) {
+    const ExpressionSyntax* missing = !node.initExpr   ? node.initExpr
+                                      : !node.stopExpr ? node.stopExpr
+                                                       : node.stepExpr;
+    reportUnresolvedBound(node, missing, "loop header", diagnostics);
+    plan.mode = GeneratePlan::Mode::SymLoop;
+    return plan;
+  }
+
+  PlanLookup lookup(scope);
+  Scope evaluator(&scope);
+  evaluator.setWidthLookup(&lookup);
+  auto evaluate = [&](const ExpressionSyntax& expr) {
+    return evalConstant(expr, evaluator);
+  };
+
+  auto fail = [&](const ExpressionSyntax* expr, std::string_view what) {
+    reportUnresolvedBound(node, expr, what, diagnostics);
+    plan.mode = GeneratePlan::Mode::SymLoop;
+    plan.values.clear();
+  };
+  auto symbolic = [&]() {
+    // Parameter-dependent (symbolic) loops are detected but expanded in task C.
+    plan.mode = GeneratePlan::Mode::SymLoop;
+    plan.values.clear();
+  };
+
+  // Start value.
+  const WidthExpr init = evaluate(*node.initExpr);
+  if (!init.isConstant()) {
+    if (init.isUnknown())
+      fail(node.initExpr, "start value");
+    else
+      symbolic();
+    return plan;
+  }
+
+  // Loop condition. slang stores the whole middle clause (`k < N`) as the stop
+  // expression, not just the bound.
+  LoopCondition condition;
+  const ExpressionSyntax& conditionExpr = stripParens(*node.stopExpr);
+  if (BinaryExpressionSyntax::isKind(conditionExpr.kind)) {
+    auto& binary = conditionExpr.as<BinaryExpressionSyntax>();
+    const std::optional<CompareOp> op = compareOp(conditionExpr.kind);
+    if (op) {
+      const bool leftGenvar = isGenvarIdentifier(*binary.left, node.genvarName);
+      const bool rightGenvar = isGenvarIdentifier(*binary.right, node.genvarName);
+      if (leftGenvar || rightGenvar) {
+        const ExpressionSyntax& boundExpr =
+            leftGenvar ? *binary.right : *binary.left;
+        const WidthExpr bound = evaluate(boundExpr);
+        if (bound.isConstant()) {
+          condition.kind = LoopCondition::Kind::Compare;
+          condition.op = leftGenvar ? *op : flip(*op);
+          condition.bound = bound.value;
+        }
+        else if (bound.isUnknown()) {
+          fail(&boundExpr, "bound");
+          return plan;
+        }
+        else {
+          symbolic();
+          return plan;
+        }
+      }
+      else {
+        // No genvar on either side: fold the comparison itself.
+        const WidthExpr left = evaluate(*binary.left);
+        const WidthExpr right = evaluate(*binary.right);
+        if (left.isConstant() && right.isConstant()) {
+          condition.kind = compare(left.value, *op, right.value)
+                               ? LoopCondition::Kind::AlwaysTrue
+                               : LoopCondition::Kind::AlwaysFalse;
+        }
+        else if (left.isUnknown() || right.isUnknown()) {
+          fail(&conditionExpr, "stop condition");
+          return plan;
+        }
+        else {
+          symbolic();
+          return plan;
+        }
+      }
+    }
+    else {
+      const WidthExpr value = evaluate(conditionExpr);
+      if (value.isConstant()) {
+        condition.kind = value.value != 0 ? LoopCondition::Kind::AlwaysTrue
+                                          : LoopCondition::Kind::AlwaysFalse;
+      }
+      else if (value.isUnknown()) {
+        fail(&conditionExpr, "stop condition");
+        return plan;
+      }
+      else {
+        symbolic();
+        return plan;
+      }
+    }
+  }
+  else {
+    const WidthExpr value = evaluate(conditionExpr);
+    if (value.isConstant()) {
+      condition.kind = value.value != 0 ? LoopCondition::Kind::AlwaysTrue
+                                        : LoopCondition::Kind::AlwaysFalse;
+    }
+    else if (value.isUnknown()) {
+      fail(&conditionExpr, "stop condition");
+      return plan;
+    }
+    else {
+      symbolic();
+      return plan;
+    }
+  }
+
+  // Step expression: `k++`, `k--`, `k += c`, `k -= c`, `k = k + c`, `k = k - c`.
+  int64_t stride = 0;
+  auto parseDelta = [&](const ExpressionSyntax& raw) -> DeltaStatus {
+    const ExpressionSyntax& expr = stripParens(raw);
+    if (expr.kind == SyntaxKind::AddExpression ||
+        expr.kind == SyntaxKind::SubtractExpression) {
+      auto& binary = expr.as<BinaryExpressionSyntax>();
+      const bool leftGenvar = isGenvarIdentifier(*binary.left, node.genvarName);
+      const bool rightGenvar = isGenvarIdentifier(*binary.right, node.genvarName);
+      const ExpressionSyntax* amountExpr = nullptr;
+      int sign = 0;
+      if (leftGenvar) {
+        amountExpr = binary.right;
+        sign = expr.kind == SyntaxKind::AddExpression ? 1 : -1;
+      }
+      else if (rightGenvar) {
+        if (expr.kind != SyntaxKind::AddExpression)
+          return DeltaStatus::Unresolved;
+        amountExpr = binary.left;
+        sign = 1;
+      }
+      if (amountExpr) {
+        const WidthExpr amount = evaluate(*amountExpr);
+        if (amount.isConstant()) {
+          stride = sign * amount.value;
+          return DeltaStatus::Ok;
+        }
+        return amount.isUnknown() ? DeltaStatus::Unresolved
+                                  : DeltaStatus::Symbolic;
+      }
+    }
+    // A constant or unrelated expression does not step the genvar.
+    return DeltaStatus::Unresolved;
+  };
+
+  DeltaStatus stepStatus = DeltaStatus::Unresolved;
+  const ExpressionSyntax& stepExpr = stripParens(*node.stepExpr);
+  switch (stepExpr.kind) {
+    case SyntaxKind::PostincrementExpression:
+    case SyntaxKind::PostdecrementExpression: {
+      auto& postfix = stepExpr.as<PostfixUnaryExpressionSyntax>();
+      if (!isGenvarIdentifier(*postfix.operand, node.genvarName)) {
+        stepStatus = DeltaStatus::Unresolved;
+        break;
+      }
+      stride = stepExpr.kind == SyntaxKind::PostincrementExpression ? 1 : -1;
+      stepStatus = DeltaStatus::Ok;
+      break;
+    }
+    case SyntaxKind::UnaryPreincrementExpression:
+    case SyntaxKind::UnaryPredecrementExpression: {
+      auto& prefix = stepExpr.as<PrefixUnaryExpressionSyntax>();
+      if (!isGenvarIdentifier(*prefix.operand, node.genvarName)) {
+        stepStatus = DeltaStatus::Unresolved;
+        break;
+      }
+      stride =
+          stepExpr.kind == SyntaxKind::UnaryPreincrementExpression ? 1 : -1;
+      stepStatus = DeltaStatus::Ok;
+      break;
+    }
+    case SyntaxKind::AddAssignmentExpression:
+    case SyntaxKind::SubtractAssignmentExpression: {
+      auto& binary = stepExpr.as<BinaryExpressionSyntax>();
+      if (!isGenvarIdentifier(*binary.left, node.genvarName)) {
+        stepStatus = DeltaStatus::Unresolved;
+        break;
+      }
+      const WidthExpr amount = evaluate(*binary.right);
+      if (amount.isConstant()) {
+        stride = stepExpr.kind == SyntaxKind::AddAssignmentExpression
+                     ? amount.value
+                     : -amount.value;
+        stepStatus = DeltaStatus::Ok;
+      }
+      else {
+        stepStatus =
+            amount.isUnknown() ? DeltaStatus::Unresolved : DeltaStatus::Symbolic;
+      }
+      break;
+    }
+    case SyntaxKind::AssignmentExpression: {
+      auto& binary = stepExpr.as<BinaryExpressionSyntax>();
+      if (!isGenvarIdentifier(*binary.left, node.genvarName)) {
+        stepStatus = DeltaStatus::Unresolved;
+        break;
+      }
+      stepStatus = parseDelta(*binary.right);
+      break;
+    }
+    default:
+      stepStatus = DeltaStatus::Unresolved;
+      break;
+  }
+  if (stepStatus == DeltaStatus::Symbolic) {
+    symbolic();
+    return plan;
+  }
+  if (stepStatus != DeltaStatus::Ok) {
+    fail(node.stepExpr, "step");
+    return plan;
+  }
+  if (stride == 0) {
+    fail(node.stepExpr, "zero step");
+    return plan;
+  }
+
+  __int128 value = init.value;
+  const __int128 stepValue = stride;
+  while (condition.matches(value)) {
+    if (plan.values.size() >= kMaxGenerateIterations) {
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.generate-too-many-iterations",
+          "generate loop genvar '" + node.genvarName + "' expands to more than " +
+              std::to_string(kMaxGenerateIterations) +
+              " iterations; raise every bound or split the loop",
+          node.syntax ? node.syntax->getFirstToken().location()
+                      : slang::SourceLocation()));
+      plan.values.clear();
+      plan.mode = GeneratePlan::Mode::SymLoop;
+      return plan;
+    }
+    plan.values.push_back(static_cast<int64_t>(value));
+    value += stepValue;
+  }
+  return plan;
+}
+
+std::vector<InferredGenerate> inferGenerateLoops(
+    const ModuleIR& ir, GenerateInferenceContext& context) {
+  std::vector<InferredGenerate> result;
+  for (const GenerateMemberIR& member : ir.body) {
+    if (member.node)
+      walkConstruct(*member.node, GenerateSubst(), *ir.moduleScope, context.params,
+                    context, result, /* forced */ false);
+  }
+  return result;
+}
+
+} // namespace mhdlc::infer

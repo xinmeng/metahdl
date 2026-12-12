@@ -131,35 +131,21 @@ private:
   const std::map<std::string, std::vector<WidthExpr>>& shapes_;
 };
 
-/// Width constraints are snapshotted while the lexical scope is alive:
-/// block scopes created by the walker are temporaries, so only the resolved
-/// target names and the RHS syntax pointer are kept.
-struct WidthConstraint {
-  std::vector<std::string> targets;
-  const ExpressionSyntax* rhs = nullptr;
-  /// LHS expression; kept so an MDA select chain can contribute its effective
-  /// selected width instead of the whole declared array width.
-  const ExpressionSyntax* lhs = nullptr;
-  /// Width of the selected LHS slice when @c lhs is a multi-dimensional packed
-  /// select chain. Unset for plain identifiers and single-dimension selects,
-  /// which keep the historical whole-declaration comparison.
-  std::optional<WidthExpr> lhsWidth;
-  /// Remaining packed shape of the selected LHS slice when @c lhs is an
-  /// explicit multi-dimensional packed select chain (e.g. `var[1][2]` of
-  /// `[1:0][2:0][3:0][4:0]` leaves `{4, 5}`). Used as the required shape of an
-  /// undeclared RHS select base.
-  std::optional<std::vector<WidthExpr>> lhsSelectedShape;
-  /// Set for constraints whose width is already known (instance ports).
-  std::optional<WidthExpr> fixed;
-  /// Selected width of an explicit connection slice, e.g. `.o1(net[10:0])`.
-  /// Unlike @c fixed it never constrains a declared or select-shape base net to
-  /// the selected width: it is width evidence for an otherwise unconstrained
-  /// (undeclared) net only.
-  std::optional<WidthExpr> sliceWidth;
-  /// Description used in conflict diagnostics; empty means an assignment.
-  std::string source;
-  slang::SourceLocation location;
-};
+/// Nearest scope that outlives the width fixed point.
+///
+/// Assignment callbacks run while a block scope created by the net-graph walker
+/// is alive, but only the module scope and generate iteration scopes survive
+/// until the fixed point. Constraints therefore retain that stable ancestor;
+/// procedure block locals keep the historical module-scope RHS evaluation.
+const Scope* stableScopeOf(const Scope& scope) {
+  for (const Scope* current = &scope; current; current = current->parent()) {
+    if (current->isGenerateScope())
+      return current;
+    if (current->isModuleScope() && !current->parent())
+      return current;
+  }
+  return &scope;
+}
 
 void collectLValueNames(const ExpressionSyntax& expr, const Scope& scope,
                         std::vector<std::string>& names) {
@@ -208,6 +194,8 @@ void collectLValueNames(const ExpressionSyntax& expr, const Scope& scope,
   }
 }
 
+} // namespace
+
 WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate) {
   if (current.isUnknown())
     return candidate;
@@ -227,6 +215,8 @@ WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate) {
   // the fixed point terminates instead of nesting max() trees.
   return WidthExpr::max(current, candidate);
 }
+
+namespace {
 
 //===----------------------------------------------------------------------===//
 // Multi-dimensional packed (MDA) shape inference
@@ -1063,11 +1053,14 @@ bool isMultiDimensionalSelect(const ExpressionSyntax& expr, const Scope& scope) 
 /// uses the selected slice (e.g. 5 bits of a 120-bit array) instead of the
 /// whole declaration width.
 void resolveConstraintLhsWidths(std::vector<WidthConstraint>& constraints,
-                                const Scope& scope,
+                                const Scope& moduleScope,
                                 std::vector<Diagnostic>& diagnostics) {
   for (auto& constraint : constraints) {
     if (!constraint.lhs || constraint.fixed)
       continue;
+    // A generated assignment lives in its iteration scope: local declarations
+    // shadow module names and the genvar is bound there.
+    const Scope& scope = constraint.scope ? *constraint.scope : moduleScope;
     if (!isMultiDimensionalSelect(*constraint.lhs, scope))
       continue;
     WidthExpr width = WidthExpr::unknown();
@@ -1143,6 +1136,8 @@ std::optional<WidthExpr> widthFromRangeText(std::string_view text) {
   return WidthExpr::constant(difference + 1);
 }
 
+} // namespace
+
 /// Initial Phase A width of one declaration.
 ///
 /// `nonport` declarations are internal signals with an inferred width: they
@@ -1175,6 +1170,8 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
     return WidthExpr::unknown();
   return typeWidth(*decl.type, scope, &diagnostics);
 }
+
+namespace {
 
 bool containsMetaHDL(const SyntaxNode& node) {
   switch (node.kind) {
@@ -1657,14 +1654,12 @@ std::vector<TentativeDecl> tentativeDeclarations(
   return result;
 }
 
-/// Builds the width constraints contributed by instance connections:
-/// a plain net takes the instantiated port's width (with parameter overrides
-/// substituted); an explicit slice contributes the selected width as evidence
-/// for an undeclared base net only, never as a fixed base-net width (manual
-/// modd example).
+} // namespace
+
 std::vector<WidthConstraint> instanceWidthConstraints(
-    const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
-    const std::vector<ParamEnv>& instanceEnvs, std::vector<Diagnostic>& diagnostics) {
+    const std::vector<ResolvedInstance>& instances,
+    const std::vector<ParamEnv>& instanceEnvs, const Scope& scope,
+    std::vector<Diagnostic>& diagnostics) {
   std::vector<WidthConstraint> result;
   // One warning per (module, port), not per connection: the same unknown port
   // width typically appears on every instance and every net it touches.
@@ -1683,7 +1678,7 @@ std::vector<WidthConstraint> instanceWidthConstraints(
       if (connection.explicitSlice) {
         if (!connection.expr)
           continue;
-        width = inferWidth(*connection.expr, *ir.moduleScope);
+        width = inferWidth(*connection.expr, scope);
       }
       else if (connection.plainNet) {
         const mhdlc::PortInfo* port = nullptr;
@@ -1729,14 +1724,13 @@ std::vector<WidthConstraint> instanceWidthConstraints(
       else
         constraint.fixed = std::move(width);
       constraint.source = "instance port '" + connection.portName + "'";
+      constraint.scope = &scope;
       constraint.location = connection.location;
       result.push_back(std::move(constraint));
     }
   }
   return result;
 }
-
-} // namespace
 
 const InferredSignal* InferredModule::findSignal(std::string_view name) const {
   for (const auto& signal : signals) {
@@ -1925,7 +1919,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   result.ir.moduleScope->setWidthLookup(&lookup);
 
   std::vector<WidthConstraint> constraints = instanceWidthConstraints(
-      result.ir, instances, instanceEnvs, result.diagnostics);
+      instances, instanceEnvs, *result.ir.moduleScope, result.diagnostics);
   const size_t instanceConstraintCount = constraints.size();
 
   // Packed shapes of undeclared select bases, merged incrementally as each
@@ -1939,6 +1933,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         WidthConstraint constraint;
         constraint.rhs = &rhs;
         constraint.lhs = &lhs;
+        constraint.scope = stableScopeOf(scope);
         collectLValueNames(lhs, scope, constraint.targets);
         // The lvalue's remaining packed shape is the required shape of the
         // selected RHS value (and the check for an explicit RHS declaration).
@@ -1959,6 +1954,25 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   collectNetGraph(result.ir, instances, graph, &recordConstraint,
                   &recordSelectChain);
   appendDiagnostics(result.diagnostics, widthDiagnostics);
+
+  // M2 A2: infer the active constant generate loops in their own scopes. Outer
+  // net edges and outer-target width constraints merge into the module graph
+  // and constraint list; local names stay in per-iteration tables. Must run
+  // before implicit module nets are materialized so a net first seen inside a
+  // generate iteration gets a module width entry. The iteration scopes stay
+  // alive until the width fixed point below finishes, because generated
+  // constraints evaluate their right-hand sides in those scopes.
+  std::vector<std::unique_ptr<GenerateIterationScope>> generateScopes;
+  std::set<std::string> generateLocalNames;
+  std::vector<const void*> generateProceduralSites;
+  GenerateInferenceContext generateContext{
+      result.ir,          moduleParams,
+      db,                 graph,
+      constraints,        &recordConstraint,
+      &recordSelectChain, generateScopes,
+      generateLocalNames, generateProceduralSites,
+      result.diagnostics};
+  result.generates = inferGenerateLoops(result.ir, generateContext);
 
   for (const auto& [name, node] : graph.nodes()) {
     (void)node;
@@ -2003,13 +2017,30 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       bool changed = false;
       constraintDiagnostics.clear();
       for (const auto& constraint : constraints) {
+        // A generated iteration's local targets never enter the module width
+        // table; skip those constraints instead of re-evaluating their RHS once
+        // per round (the local fixed point already solved them).
+        if (constraint.scope && constraint.scope->isGenerateScope()) {
+          bool relevant = false;
+          for (const auto& name : constraint.targets) {
+            if (widths.contains(name)) {
+              relevant = true;
+              break;
+            }
+          }
+          if (!relevant)
+            continue;
+        }
         const WidthExpr rhs = [&]() {
           if (constraint.fixed)
             return *constraint.fixed;
           if (constraint.sliceWidth)
             return *constraint.sliceWidth;
-          return inferWidth(*constraint.rhs, *result.ir.moduleScope,
-                            constraintDiagnostics);
+          // Generated iterations evaluate their right-hand sides in their own
+          // scope; module-level constraints keep the module scope.
+          const Scope& scope =
+              constraint.scope ? *constraint.scope : *result.ir.moduleScope;
+          return inferWidth(*constraint.rhs, scope, constraintDiagnostics);
         }();
         if (rhs.isUnknown())
           continue;
@@ -2143,6 +2174,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     for (const auto& name : constraint.targets) {
       if (explicitWidths.contains(name))
         continue;
+      // Generated local nets are per iteration and never enter the module
+      // width table; two iterations must not be compared with each other.
+      if (!widths.contains(name))
+        continue;
       auto [it, inserted] = firstInstanceWidth.emplace(name, &constraint);
       if (inserted)
         continue;
@@ -2159,6 +2194,12 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   }
 
   result.ir.moduleScope->setWidthLookup(nullptr);
+  // The fixed point is done: generated constraints are never evaluated again,
+  // so detach the iteration lookups before their owning tables go away.
+  for (auto& scope : generateScopes) {
+    if (scope && scope->scope)
+      scope->scope->setWidthLookup(nullptr);
+  }
 
   // Fail closed on declarations whose type M1 cannot resolve. A silent 1-bit
   // fallback would emit a wrong or unparseable net (an unsupported packed
@@ -2291,6 +2332,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     if (subroutine.syntax)
       proceduralSites.insert(subroutine.syntax);
   }
+  // Generated ff/fsm/always blocks drive outer nets procedurally too.
+  proceduralSites.insert(generateProceduralSites.begin(),
+                         generateProceduralSites.end());
   auto classifyDrivers = [&](const NetGraph::Node* node) {
     if (!node || node->driverSites.empty())
       return DriverKind::None;
