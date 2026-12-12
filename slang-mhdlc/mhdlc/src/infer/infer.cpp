@@ -291,6 +291,18 @@ std::optional<WidthExpr> computeSelectorDimensionBound(
   }
 }
 
+/// True for the part-select selector kinds: `[l:r]`, `[s +: w]`, `[s -: w]`.
+bool isPartSelect(const SelectorSyntax& selector) {
+  switch (selector.kind) {
+    case SyntaxKind::SimpleRangeSelect:
+    case SyntaxKind::AscendingRangeSelect:
+    case SyntaxKind::DescendingRangeSelect:
+      return true;
+    default:
+      return false;
+  }
+}
+
 /// Width one packed dimension needs to contain one select's index range.
 ///
 /// A bit select at index @c i needs `i + 1` elements; a part-select
@@ -908,12 +920,14 @@ void recordContextualShapeEvidence(const LhsSelection& lhsSelection,
 /// Collects the packed-dimension bounds implied by one select chain.
 ///
 /// Undeclared bases with at least two selects merge one lower-bound fact per
-/// selected dimension; a standalone single select keeps its legacy
+/// selected dimension. A standalone bit-select keeps its legacy
 /// self-determined width, because it does not establish a packed shape on its
-/// own (an assignment gives single selects a required shape through
-/// recordContextualShapeEvidence). The callback receives the lexical scope from
-/// the net-graph walker, so a local variable that shadows a module name is
-/// never mistaken for an implicit net.
+/// own (an assignment gives single bit-selects a required shape through
+/// recordContextualShapeEvidence). A standalone part-select does establish a
+/// lower bound: `net[31:24]` proves the base has at least 32 bits, exactly like
+/// the same select inside a longer chain. The callback receives the lexical
+/// scope from the net-graph walker, so a local variable that shadows a module
+/// name is never mistaken for an implicit net.
 void collectSelectChainEvidence(const ExpressionSyntax& expr, const Scope& scope,
                                 std::map<std::string, InferredShapeState>& bases,
                                 std::vector<Diagnostic>& diagnostics) {
@@ -929,11 +943,12 @@ void collectSelectChainEvidence(const ExpressionSyntax& expr, const Scope& scope
       checkDeclaredSelectBounds(*baseName, selects, scope, diagnostics);
     return;
   }
-  // A single select keeps its legacy self-determined width unless an
-  // assignment gives it a remaining shape to match
-  // (recordContextualShapeEvidence): a standalone `net[i]` must not freeze an
-  // implicit net that an instance port or another use sizes.
-  if (selects.size() < 2)
+  const bool singleSelect = selects.size() == 1;
+  // A single select only contributes when it is a part-select. A standalone
+  // `net[i]` must not freeze an implicit net that an instance port or another
+  // use sizes; a range selector has a usable lower bound.
+  if (singleSelect &&
+      (!selects.front()->selector || !isPartSelect(*selects.front()->selector)))
     return;
 
   ShapeRequirement required;
@@ -941,8 +956,11 @@ void collectSelectChainEvidence(const ExpressionSyntax& expr, const Scope& scope
   slang::SourceLocation unresolvedLocation;
   if (!requirementFromSelects(selects, scope, required, unresolvedDimension,
                               unresolvedLocation)) {
-    // A multi-select chain has always required normalizable bounds; keep the
-    // diagnostic at the first offending select.
+    // An unresolvable standalone part-select adds no evidence and no new
+    // diagnostic; a multi-select chain has always required normalizable
+    // bounds, so keep the diagnostic at the first offending select.
+    if (singleSelect)
+      return;
     InferredShapeState& state = bases[*baseName];
     if (!state.failed) {
       reportUnresolvedShape(*baseName, unresolvedDimension, unresolvedLocation,
@@ -1947,7 +1965,14 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     WidthExpr total = WidthExpr::constant(1);
     for (const auto& dimension : shape)
       total = WidthExpr::mul(std::move(total), dimension);
+    // A single lower-bound dimension is only a minimum: a plain use may be
+    // wider, so it must not become an authoritative exact shape. Lowering
+    // spells the canonical range from the final width instead.
+    const bool lowerBoundOnly = !state.exactLength && shape.size() == 1 &&
+                                !state.dims.front().exact;
     widths[name] = std::move(total);
+    if (lowerBoundOnly)
+      continue;
     inferredShapes.emplace(name, std::move(shape));
     inferredShapeTexts.emplace(name, std::move(shapeRangeText));
   }
