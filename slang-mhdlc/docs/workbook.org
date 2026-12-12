@@ -1566,3 +1566,77 @@ lower-bound / exact 标记）与 `exactLength`：
 ** 提交
 
 `fix(mhdlc): validate and extend MDA shapes incrementally`
+
+* slang-mhdlc 编译器重写（M2-B 增量）：backtick 变量与 legacy `foreach
+
+真实 95P 语料用 legacy mpp 的写法把循环/`let 变量写成 `` `x ``，并使用
+`` `foreach VAR (value1, value2, ...) ... `endfor ``。此前 `for`/`let`
+只接受普通 Identifier，34 个 `for` 行和 3 个 `let` 行停在
+`MetaHDLInvalidExpression`/`MetaHDLExpectedExpression`；本次补齐这两种
+写法及 `foreach`。
+
+** 实现语义
+
+- 新增 `metaHDLVariableName(const Token&)`：普通 `Identifier` 返回
+  `rawText()`；`SyntaxKind::MacroUsage` 且 `valueText()` 以 `` ` `` 开头时
+  返回去掉前导反引号的名字。`for` 的初始化变量/步进变量、`let` 的赋值
+  目标、`foreach` 的循环变量都经它归一化，变量表里存不带反引号的名字。
+- 条件、初始化表达式和步进表达式仍交给 `evalMetaHDLTokens` /
+  `lookupMetaHDLValue`，普通标识符路径不变。
+- `foreach` 头解析为“变量 + 括号内逗号分隔值列表”，值按顶层逗号切分，
+  同时跟踪 `()`、`[]`、`{}` 嵌套；值不要求是数值表达式，`byte`、
+  `word`、`dword` 和数字都按原 token 序列保存。缺 `)`、空值、缺变量都
+  报 `MetaHDLInvalidExpression`，缺 `endfor` 报
+  `MetaHDLMissingEndDirective`。
+- 收集 `foreach` 体时把 `` `for `` 与 `` `foreach `` 都计入共享的
+  `` `endfor `` 深度；外层 `for` 收集器也做同样处理，因此 `for` 内嵌
+  `foreach`、`foreach` 内嵌 `for`/`foreach` 都不会把内层终止符误认为
+  外层终止符。`foreach` 自己的 `` `endfor `` 只进 trivia，不参与重放。
+- 每个值展开一份体：把与变量同名的普通标识符 token 和 `` `VAR ``
+  token 替换为值 token；替换 token 带 expansion location，使
+  `A_`T` 之类相邻拼接按原有 lag/paste 逻辑工作。非变量 token 原样保留。
+- `foreach` 体内的 legacy `` `` `` 显式拼接在替换阶段合并：先删掉
+  `MacroPaste`，再对左右 token 调用 `Lexer::concatenateTokens`。
+  因此 mpp 形状 `module TYPE``_unit;` 会得到 `byte_unit`、`word_unit`、
+  `dword_unit`，且不产生 `MacroOpsOutsideDefinition`。
+
+** 边界
+
+- `foreach` 头与 `for`/`while` 一样只读一行；跨行值列表报缺 `)`。
+- 变量替换是 token 级文本替换：替换作用于整个体内所有同名标识符，
+  包括嵌套构造；`foreach` 不建立局部作用域，循环结束不回滚变量
+  （legacy mpp 的文本替换语义）。
+- 体内 `` `` `` 只在 `foreach` 替换阶段合并；`foreach` 外的显式拼接
+  仍按原有宏运算符诊断处理。
+- 循环/`switch` 体仍是词法收集：禁用的 `ifdef` 分支里的
+  `` `endfor `` 仍按结构计数，属既有记录限制。
+- 值 token 拼接失败时退回逐个发射右侧 token，不额外报错；头语法错误
+  之外的容错行为保持宽松。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：成功，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：全部通过
+  （本机当前测试树 29 个测试）。
+- 单元测试：`mhdlc_tests` 全部通过；`[mhdl-pp]` 从基线的
+  102 assertions / 41 test cases 增至 126 assertions / 51 test cases，
+  新增 backtick `for`/`let`、`foreach` mpp 拼接形状、嵌套 `for`/`foreach`
+  与畸形 `foreach` 诊断用例。
+- golden runner：20/20 通过，输出不变。
+- DWC：942 端口、942 展开连接、完整 elaborate 与定义解析不变。
+- real-mhdl：75 文件 20 ok / 55 error，ok 数与基线一致；原 4 个
+  `MetaHDLInvalidExpression` 行推进到后续阻塞点
+  （`pcie_mini_top.mhdl` → `UnknownDirective`，`pcie_subsys_top*.mhdl`
+  3 个 → `mhdl::driver.missing-module`），manifest 已更新。
+- top_integration 95P 新基线：50 文件 **21 ok / 29 error**（旧基线
+  5 ok / 45 error），原 5 个 ok 全部保持 ok，无 ok 回退。错误主码：
+  14 `mhdl::driver.missing-module`、8 `ExpectedIdentifier`、
+  3 `ExpectedToken`、2 `mhdl::infer.unknown-port`、
+  2 `UnknownDirective`；34 个 `MetaHDLInvalidExpression` 和 3 个
+  `MetaHDLExpectedExpression` 全部清零。剩余阻塞均为缺模块、方言
+  parser 的 `ExpectedIdentifier`/`ExpectedToken`、端口推断和未定义
+  DFT 宏，与预处理 backtick/`foreach` 无关。
+
+** 提交
+
+`feat(mhdlc): accept backtick MetaHDL loop variables and foreach`

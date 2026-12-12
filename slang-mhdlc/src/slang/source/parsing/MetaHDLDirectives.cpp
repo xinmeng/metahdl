@@ -505,6 +505,23 @@ bool isMetaHDLIfKeyword(Token token) {
            token.directiveKind() == SyntaxKind::MacroUsage && token.valueText() == "`if";
 }
 
+/// Returns the MetaHDL variable name spelled by a token. Plain identifiers and
+/// legacy backtick variables (MacroUsage tokens) are both accepted; the result
+/// never includes the leading backtick.
+std::optional<std::string_view> metaHDLVariableName(const Token& token) {
+    if (token.kind == TokenKind::Identifier)
+        return token.rawText();
+
+    if (token.kind == TokenKind::Directive &&
+        token.directiveKind() == SyntaxKind::MacroUsage) {
+        std::string_view text = token.valueText();
+        if (text.size() > 1 && text.front() == '`')
+            return text.substr(1);
+    }
+
+    return std::nullopt;
+}
+
 /// Extracts the contents of a parenthesized directive header from a single line.
 bool extractParenthesized(std::span<const Token> line, SmallVector<Token>& inner,
                           std::string& err) {
@@ -978,8 +995,8 @@ bool Preprocessor::isMetaHDLIfDirective(Token token) const {
 
 bool Preprocessor::isMetaHDLDirectiveName(std::string_view name) const {
     return name == "let" || name == "if" || name == "for" || name == "endfor" ||
-           name == "while" || name == "endwhile" || name == "switch" || name == "case" ||
-           name == "default" || name == "breaksw" || name == "endswitch";
+           name == "foreach" || name == "while" || name == "endwhile" || name == "switch" ||
+           name == "case" || name == "default" || name == "breaksw" || name == "endswitch";
 }
 
 std::optional<std::string> Preprocessor::lookupMetaHDLValue(std::string_view name) {
@@ -1093,6 +1110,9 @@ bool Preprocessor::handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& 
 
     if (name == "for")
         return handleMetaHDLFor(token, trivia);
+
+    if (name == "foreach")
+        return handleMetaHDLForeach(token, trivia);
 
     if (name == "while")
         return handleMetaHDLWhile(token, trivia);
@@ -1352,7 +1372,15 @@ bool Preprocessor::collectMetaHDLLoopBody(SmallVector<Token>& tokens, std::strin
         if (next.kind == TokenKind::Directive && next.directiveKind() == SyntaxKind::MacroUsage &&
             isMetaHDLAtLineStart(next)) {
             std::string_view text = next.valueText();
-            if (text == openDirective) {
+
+            // `for and `foreach share the `endfor terminator, so a collector
+            // for either kind has to count both openers; otherwise an inner
+            // terminator would be mistaken for the collector's own.
+            bool opensBlock = text == openDirective;
+            if (endKeyword == "endfor" && (text == "`for" || text == "`foreach"))
+                opensBlock = true;
+
+            if (opensBlock) {
                 depth++;
             }
             else if (text == closeDirective) {
@@ -1459,9 +1487,9 @@ bool Preprocessor::handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia
     std::string variableName;
     SmallVector<Token> initExpression;
     bool initOk = false;
-    if (headerOk && init.size() >= 2 && init[0].kind == TokenKind::Identifier &&
-        init[1].kind == TokenKind::Equals) {
-        variableName = std::string(init[0].rawText());
+    auto initVariable = init.size() >= 2 ? metaHDLVariableName(init[0]) : std::nullopt;
+    if (headerOk && initVariable && init[1].kind == TokenKind::Equals) {
+        variableName = std::string(*initVariable);
         initExpression.append_range(std::span<const Token>(init).subspan(2));
         initOk = true;
     }
@@ -1477,7 +1505,8 @@ bool Preprocessor::handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia
     StepKind stepKind = StepKind::None;
     SmallVector<Token> stepExpression;
     if (headerOk) {
-        if (step.size() >= 2 && step[0].kind == TokenKind::Identifier) {
+        auto stepVariable = step.size() >= 2 ? metaHDLVariableName(step[0]) : std::nullopt;
+        if (stepVariable) {
             switch (step[1].kind) {
                 case TokenKind::DoublePlus:
                     stepKind = StepKind::Increment;
@@ -1546,6 +1575,185 @@ bool Preprocessor::handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia
     frame.iterations = 1;
     frame.lexerDepth = lexerStack.size();
     state.frames.push_back(std::move(frame));
+    return true;
+}
+
+bool Preprocessor::handleMetaHDLForeach(Token token, SmallVectorBase<Trivia>& trivia) {
+    SmallVector<Token> line;
+    readMetaHDLLine(line);
+
+    SmallVector<Token> headerTrivia;
+    headerTrivia.push_back(token);
+    headerTrivia.append_range(line);
+    addMetaHDLTrivia(trivia, headerTrivia.copy(alloc));
+
+    std::string err;
+    std::string variableName;
+    SmallVector<SmallVector<Token>> values;
+    bool headerOk = true;
+
+    size_t index = 0;
+    auto variable = index < line.size() ? metaHDLVariableName(line[index]) : std::nullopt;
+    if (!variable) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range())
+            << std::string_view("expected a variable name in the foreach header");
+        headerOk = false;
+    }
+    else {
+        variableName = std::string(*variable);
+        index++;
+    }
+
+    if (headerOk && (index >= line.size() || line[index].kind != TokenKind::OpenParenthesis)) {
+        addDiag(diag::MetaHDLInvalidExpression, token.range())
+            << std::string_view("expected '(' after the foreach variable");
+        headerOk = false;
+    }
+
+    if (headerOk) {
+        SmallVector<Token> inner;
+        if (!extractParenthesized(std::span<const Token>(line).subspan(index), inner, err)) {
+            addDiag(diag::MetaHDLInvalidExpression, token.range()) << err;
+            headerOk = false;
+        }
+        else {
+            // Split the value list at top-level commas. Blanks inside value
+            // expressions are not separators, so bracket nesting is tracked
+            // for all three delimiter pairs.
+            Token separator = line[index];
+            int depth = 0;
+            values.emplace_back();
+            for (Token valueToken : inner) {
+                if (valueToken.kind == TokenKind::Comma && depth == 0) {
+                    if (values.back().empty()) {
+                        addDiag(diag::MetaHDLInvalidExpression, valueToken.range())
+                            << std::string_view("empty value in the foreach value list");
+                        headerOk = false;
+                    }
+                    separator = valueToken;
+                    values.emplace_back();
+                    continue;
+                }
+
+                switch (valueToken.kind) {
+                    case TokenKind::OpenParenthesis:
+                    case TokenKind::OpenBracket:
+                    case TokenKind::OpenBrace:
+                        depth++;
+                        break;
+                    case TokenKind::CloseParenthesis:
+                    case TokenKind::CloseBracket:
+                    case TokenKind::CloseBrace:
+                        depth--;
+                        break;
+                    default:
+                        break;
+                }
+                values.back().push_back(valueToken);
+            }
+
+            if (values.back().empty()) {
+                addDiag(diag::MetaHDLInvalidExpression, separator.range())
+                    << std::string_view("empty value in the foreach value list");
+                headerOk = false;
+            }
+        }
+    }
+
+    // Consume the body even when the header is malformed so the matching
+    // `endfor does not escape to the outer stream.
+    SmallVector<Token> body;
+    if (!collectMetaHDLLoopBody(body, "foreach", "endfor", token))
+        return true;
+
+    // The terminator belongs to the foreach; keep it as trivia instead of
+    // replaying it as an unbalanced directive.
+    if (!body.empty() && body.back().kind == TokenKind::Directive &&
+        body.back().valueText() == "`endfor") {
+        SmallVector<Token> endTokens;
+        endTokens.push_back(body.back());
+        addMetaHDLTrivia(trivia, endTokens.copy(alloc));
+        body.pop_back();
+    }
+
+    if (!headerOk)
+        return true;
+
+    auto appendPasted = [&](SmallVector<Token>& result, Token right) {
+        if (result.empty()) {
+            result.push_back(right);
+            return;
+        }
+
+        SmallVector<Token> pasted;
+        if (Lexer::concatenateTokens(alloc, sourceManager, lexerOptions, result.back(), right,
+                                     pasted) &&
+            !pasted.empty()) {
+            result.pop_back();
+            result.append_range(pasted);
+        }
+        else {
+            result.push_back(right);
+        }
+    };
+
+    auto appendSubstituted = [&](std::span<const Token> value, SmallVector<Token>& result) {
+        bool pasteNext = false;
+        for (Token bodyToken : body) {
+            bool isVariable = false;
+            if (bodyToken.kind == TokenKind::Identifier) {
+                isVariable = bodyToken.rawText() == variableName;
+            }
+            else if (bodyToken.kind == TokenKind::Directive &&
+                     bodyToken.directiveKind() == SyntaxKind::MacroUsage) {
+                auto name = metaHDLVariableName(bodyToken);
+                isVariable = name && *name == variableName;
+            }
+
+            if (isVariable) {
+                bool first = true;
+                for (Token valueToken : value) {
+                    SourceLocation expansionLoc = sourceManager.createExpansionLoc(
+                        valueToken.location(), bodyToken.range(), variableName);
+                    Token replacement =
+                        valueToken.clone(alloc,
+                                         first ? bodyToken.trivia() : TriviaView(),
+                                         valueToken.rawText(), expansionLoc);
+                    if (pasteNext) {
+                        appendPasted(result, replacement);
+                        pasteNext = false;
+                    }
+                    else {
+                        result.push_back(replacement);
+                    }
+                    first = false;
+                }
+                continue;
+            }
+
+            // Legacy mpp spells explicit concatenation as ``; merge it here so
+            // the replayed body never reaches the macro-operator diagnostic.
+            if (bodyToken.kind == TokenKind::MacroPaste) {
+                if (!result.empty())
+                    pasteNext = true;
+                continue;
+            }
+
+            if (pasteNext) {
+                appendPasted(result, bodyToken);
+                pasteNext = false;
+                continue;
+            }
+
+            result.push_back(bodyToken);
+        }
+    };
+
+    SmallVector<Token> expandedBody;
+    for (const auto& value : values)
+        appendSubstituted(value, expandedBody);
+
+    pushMetaHDLBlockFrame(std::move(expandedBody), token);
     return true;
 }
 
@@ -1839,8 +2047,8 @@ bool Preprocessor::handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia
     allTokens.append_range(line);
     addMetaHDLTrivia(trivia, allTokens.copy(alloc));
 
-    if (line.size() < 3 || line[0].kind != TokenKind::Identifier ||
-        line[1].kind != TokenKind::Equals) {
+    auto variableName = line.size() >= 3 ? metaHDLVariableName(line[0]) : std::nullopt;
+    if (line.size() < 3 || !variableName || line[1].kind != TokenKind::Equals) {
         addDiag(diag::MetaHDLExpectedExpression, token.range()) << std::string_view("let");
         return true;
     }
@@ -1865,7 +2073,7 @@ bool Preprocessor::handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia
     variable.value = std::strtod(text.c_str(), nullptr);
     variable.definitionLoc = line[2].location();
 
-    state.variables[std::string(line[0].rawText())] = std::move(variable);
+    state.variables[std::string(*variableName)] = std::move(variable);
     return true;
 }
 

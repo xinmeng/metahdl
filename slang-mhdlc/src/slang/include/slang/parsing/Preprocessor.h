@@ -216,6 +216,7 @@ private:
     bool handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia);
+    bool handleMetaHDLForeach(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLWhile(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& trivia);
     MetaHDLCondTerm collectMetaHDLCondBranch(SmallVector<Token>& tokens, Token& terminator,
