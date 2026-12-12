@@ -22,8 +22,29 @@ ModuleInterface parseIbInterface(
     const std::vector<std::string>& includePaths = {},
     const std::vector<std::string>& defines = {});
 
-/// Extracts the interfaces of every module in a SystemVerilog / Verilog file.
+/// Everything the IB parser extracts from one SystemVerilog / Verilog file.
+struct IbFileContents {
+  /// Every module declaration in the file, with the file's interface
+  /// definitions copied into ModuleInterface::interfaces as before.
+  std::vector<ModuleInterface> modules;
+  /// Standalone interface declarations. The file stem names the interface for
+  /// source resolution, so a file containing only `interface foo ...` still
+  /// reports `foo` even though it yields no module.
+  std::vector<IbInterfaceInfo> interfaces;
+};
+
+/// Extracts the interfaces of every module and every standalone interface
+/// declaration in a SystemVerilog / Verilog file.
 /// Module body parse errors are ignored as described for parseIbInterface.
+/// Throws std::runtime_error if the file cannot be read or a header, package,
+/// typedef, or interface declaration does not parse.
+IbFileContents parseIbFile(const std::string& path,
+                           const std::vector<std::string>& includePaths = {},
+                           const std::vector<std::string>& defines = {});
+
+/// Extracts the interfaces of every module in a SystemVerilog / Verilog file.
+/// Compatibility wrapper around parseIbFile that drops standalone interface
+/// definitions; ModuleInterface::interfaces still holds them per module.
 /// Throws std::runtime_error if the file cannot be read or a header, package,
 /// typedef, or interface declaration does not parse.
 std::vector<ModuleInterface> parseIbInterfaces(

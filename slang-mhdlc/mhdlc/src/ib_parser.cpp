@@ -1436,9 +1436,9 @@ ModuleInterface buildInterface(const SourceManager& sourceManager,
 
 } // namespace
 
-std::vector<ModuleInterface> parseIbInterfaces(
-    const std::string& path, const std::vector<std::string>& includePaths,
-    const std::vector<std::string>& defines) {
+IbFileContents parseIbFile(const std::string& path,
+                           const std::vector<std::string>& includePaths,
+                           const std::vector<std::string>& defines) {
   SourceManager sourceManager;
   Bag options;
   parsing::PreprocessorOptions preprocessorOptions;
@@ -1504,10 +1504,18 @@ std::vector<ModuleInterface> parseIbInterfaces(
   const std::vector<IbInterfaceInfo> interfaceDefs =
       collectInterfaceInfos(sourceManager, interfaceDecls, path);
 
-  std::vector<ModuleInterface> result;
+  IbFileContents result;
+  result.interfaces = interfaceDefs;
   for (const auto* module : modules)
-    result.push_back(buildInterface(sourceManager, *module, path, table, interfaceDefs));
+    result.modules.push_back(
+        buildInterface(sourceManager, *module, path, table, interfaceDefs));
   return result;
+}
+
+std::vector<ModuleInterface> parseIbInterfaces(
+    const std::string& path, const std::vector<std::string>& includePaths,
+    const std::vector<std::string>& defines) {
+  return parseIbFile(path, includePaths, defines).modules;
 }
 
 ModuleInterface parseIbInterface(const std::string& path, std::string_view moduleName,

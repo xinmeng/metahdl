@@ -99,11 +99,20 @@ public:
   /// Returns the interface for @a name, parsing its source file on first use.
   /// Returns nullptr when no source file can be located, or when the located
   /// file is MetaHDL (only SystemVerilog IP files are loaded in M0).
+  /// An interface-only source (the located file has no module, only an
+  /// interface of that name) registers its interface definitions and returns
+  /// nullptr, so callers can classify the name as an interface instance.
   /// Throws UsageError for ambiguous module files and std::runtime_error for
-  /// parse errors.
+  /// parse errors or a located file that declares neither.
   const ModuleInterface* find(std::string_view name);
 
   void add(ModuleInterface iface);
+
+  /// Merges standalone interface definitions (from a source with no module)
+  /// into the global interface table. Identical duplicates dedupe; conflicting
+  /// definitions make findInterface return nullptr, matching the metadata
+  /// merged from module interfaces. No module entry is created.
+  void addInterfaces(const std::vector<IbInterfaceInfo>& interfaces);
 
   /// Looks up typedef / interface metadata merged from every module whose
   /// interface was parsed or added so far.
@@ -117,6 +126,7 @@ public:
 
 private:
   void mergeMetadata(const ModuleInterface& iface);
+  void mergeInterface(const IbInterfaceInfo& ifaceDef);
 
   class InputResolver& resolver_;
   std::vector<std::string> includePaths_;

@@ -185,6 +185,9 @@ private:
   std::unordered_map<std::string, std::vector<std::string>> explicitSources_;
   std::unordered_map<std::string, ModuleCacheEntry> cache_;
   std::unordered_set<std::string> knownModules_;
+  /// Interface names declared by loaded SystemVerilog sources. Kept apart from
+  /// knownModules_ so an interface definition never satisfies a module lookup.
+  std::unordered_set<std::string> knownInterfaces_;
   std::unordered_set<std::string> loadedSystemVerilog_;
   std::unordered_set<std::string> copiedSources_;
   bool hadError_ = false;
@@ -549,9 +552,9 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
                                      const slang::SourceManager* sourceManager) {
   const std::string canonical = canonicalPath(path);
   if (!loadedSystemVerilog_.contains(canonical)) {
-    std::vector<ModuleInterface> interfaces;
+    IbFileContents contents;
     try {
-      interfaces = parseIbInterfaces(path, preprocessorPaths_, opt_.defines);
+      contents = parseIbFile(path, preprocessorPaths_, opt_.defines);
     }
     catch (const std::exception& e) {
       // This is a source error, not a driver usage error: anchor it at the
@@ -565,15 +568,21 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
       return false;
     }
     loadedSystemVerilog_.insert(canonical);
-    for (auto& interface : interfaces) {
+    for (auto& interface : contents.modules) {
       knownModules_.insert(interface.name);
       moduleDb_.add(interface);
     }
-    logInterfaces(opt_, interfaces);
+    // An interface-only source has no module entry to carry its definitions;
+    // merge them directly so interface ports and instances can resolve.
+    moduleDb_.addInterfaces(contents.interfaces);
+    for (const auto& interface : contents.interfaces)
+      knownInterfaces_.insert(interface.name);
+    logInterfaces(opt_, contents.modules);
     copySource(path);
   }
 
-  if (!expectedName.empty() && !knownModules_.contains(std::string(expectedName))) {
+  if (!expectedName.empty() && !knownModules_.contains(std::string(expectedName)) &&
+      !knownInterfaces_.contains(std::string(expectedName))) {
     reportError("mhdl::driver.missing-module",
                 "module '" + std::string(expectedName) + "' is not defined in '" + path + "'",
                 location, sourceManager);
@@ -601,6 +610,8 @@ bool Compiler::ensureDependency(const DependencyRef& dependency, size_t childDep
 
   if (isMetaHDLPath(*source))
     return compileMetaHDL(*source, childDepth + 1, stack);
+  // A same-stem interface-only source has no module but is accepted here: the
+  // loaded file's interface definitions satisfy the expected name.
   return loadSystemVerilogFile(*source, dependency.moduleName, dependency.location,
                                &sourceManager);
 }

@@ -96,13 +96,29 @@ const ModuleInterface* ModuleDB::find(std::string_view name) {
     return nullptr;
   }
 
-  ModuleInterface iface = parseIbInterface(*path, key, includePaths_, defines_);
+  IbFileContents contents = parseIbFile(*path, includePaths_, defines_);
   ++parseCount_;
-  const std::string parsedName = iface.name;
-  mergeMetadata(iface);
-  auto [it, inserted] = cache_.emplace(parsedName, std::move(iface));
-  (void)inserted;
-  return &it->second;
+  for (auto& iface : contents.modules) {
+    if (iface.name != key)
+      continue;
+    const std::string parsedName = iface.name;
+    mergeMetadata(iface);
+    auto [it, inserted] = cache_.emplace(parsedName, std::move(iface));
+    (void)inserted;
+    return &it->second;
+  }
+
+  // The located file is interface-only. Register its definitions so an
+  // interface instance resolves, and remember that no module exists under this
+  // name (the source index is by file stem, not declaration name).
+  for (const auto& ifaceDef : contents.interfaces) {
+    if (ifaceDef.name != key)
+      continue;
+    addInterfaces(contents.interfaces);
+    notFound_.insert(key);
+    return nullptr;
+  }
+  throw std::runtime_error("module '" + key + "' not found in '" + *path + "'");
 }
 
 void ModuleDB::mergeMetadata(const ModuleInterface& iface) {
@@ -117,11 +133,14 @@ void ModuleDB::mergeMetadata(const ModuleInterface& iface) {
         ambiguousQualifiedTypes_.insert(key);
     }
   }
-  for (const auto& ifaceDef : iface.interfaces) {
-    auto [it, inserted] = interfaces_.try_emplace(ifaceDef.name, ifaceDef);
-    if (!inserted && !sameInterface(it->second, ifaceDef))
-      ambiguousInterfaces_.insert(ifaceDef.name);
-  }
+  for (const auto& ifaceDef : iface.interfaces)
+    mergeInterface(ifaceDef);
+}
+
+void ModuleDB::mergeInterface(const IbInterfaceInfo& ifaceDef) {
+  auto [it, inserted] = interfaces_.try_emplace(ifaceDef.name, ifaceDef);
+  if (!inserted && !sameInterface(it->second, ifaceDef))
+    ambiguousInterfaces_.insert(ifaceDef.name);
 }
 
 void ModuleDB::add(ModuleInterface iface) {
@@ -129,6 +148,11 @@ void ModuleDB::add(ModuleInterface iface) {
   mergeMetadata(iface);
   cache_[name] = std::move(iface);
   notFound_.erase(name);
+}
+
+void ModuleDB::addInterfaces(const std::vector<IbInterfaceInfo>& interfaces) {
+  for (const auto& ifaceDef : interfaces)
+    mergeInterface(ifaceDef);
 }
 
 const IbTypeInfo* ModuleDB::findType(std::string_view name) const {
