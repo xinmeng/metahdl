@@ -100,6 +100,19 @@ struct InferredInstance {
   slang::SourceLocation location;
 };
 
+/// One interface instance declared as `if_type #(...) name();` in a .mhdl
+/// module body (M2 Task 4). Lowering emits it before the first module
+/// instance; interface ports never connect through the net graph.
+struct InferredInterfaceInstance {
+  std::string interfaceName;
+  std::string instanceName;
+  const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
+  slang::SourceLocation location;
+  /// Declaration CST. Lowering uses it for leading comment trivia; null for a
+  /// declaration without a MetaHDL instance node.
+  const slang::syntax::MetaHDLInstanceSyntax* syntax = nullptr;
+};
+
 /// Statistics about the slang type oracle (Phase B) round trips.
 struct InferenceStats {
   /// Total number of Phase A fixed-point rounds run (all invocations).
@@ -125,7 +138,11 @@ struct InferredModule {
   /// Lowering emits one `import <package>::*;` per entry (Task 3).
   std::vector<std::string> packageImports;
   /// Instances in source order with their expanded connections (Task 30).
+  /// Interface instances are stored separately in @c interfaceInstances and
+  /// never appear here.
   std::vector<InferredInstance> instances;
+  /// Interface instances declared in the source, in source order (Task 4).
+  std::vector<InferredInterfaceInstance> interfaceInstances;
   /// Checked FSM blocks, in source order.
   std::vector<FsmInfo> fsms;
   /// Structured diagnostics, sorted by source location. Inference never throws

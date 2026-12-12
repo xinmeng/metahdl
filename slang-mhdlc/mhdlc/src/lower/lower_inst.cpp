@@ -96,12 +96,13 @@ std::string connectionExpression(const infer::InstanceConnection& connection) {
 /// Prints the parameter override list in CST order. Named overrides print as
 /// `.P(expr)`; MetaHDL's `P = expr` spelling is a named override and is
 /// normalized to the same form. Ordered overrides keep their positional form.
-std::string parameterOverrides(const infer::InferredInstance& instance) {
-  if (!instance.parameters)
+std::string parameterOverrides(
+    const slang::syntax::ParameterValueAssignmentSyntax* parameters) {
+  if (!parameters)
     return {};
 
   std::vector<std::string> parts;
-  for (const auto* assignment : instance.parameters->parameters) {
+  for (const auto* assignment : parameters->parameters) {
     if (!assignment)
       continue;
     if (assignment->kind == SyntaxKind::NamedParamAssignment) {
@@ -146,6 +147,31 @@ std::string parameterOverrides(const infer::InferredInstance& instance) {
 
 } // namespace
 
+bool isInterfaceInstanceMember(const infer::InferredModule& inferred,
+                               const slang::syntax::MemberSyntax& member) {
+  for (const auto& instance : inferred.interfaceInstances) {
+    if (instance.syntax == &member)
+      return true;
+  }
+  return false;
+}
+
+void appendInterfaceInstance(std::string& out,
+                             const infer::InferredInterfaceInstance& instance,
+                             const EmitContext&) {
+  std::string text(instance.interfaceName);
+  const std::string parameters = parameterOverrides(instance.parameters);
+  if (!parameters.empty()) {
+    text += " #(";
+    text += parameters;
+    text += ')';
+  }
+  text += ' ';
+  text += instance.instanceName;
+  text += "();";
+  appendLine(out, kModuleIndent, text);
+}
+
 void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
                          std::string_view instanceName, const EmitContext& ctx) {
   if (!instance.moduleFound) {
@@ -156,11 +182,12 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
                                 instance.location});
   }
 
-  // M1 interface limitation: only explicit `.port(if_instance)` connections
-  // are supported. There is no same-name auto-matching for interface ports and
-  // no modport validation (M2); W3 leaves an unconnected interface port without
-  // a resolved interface instance, so it prints as `.port()`. Verilog-2001 has
-  // no interfaces at all, so those connections are a fatal diagnostic instead.
+  // Interface connections are validated during inference (M2 Task 4): a
+  // resolved connection carries the interface instance name, so it prints as a
+  // plain `.port(instance)`. An arrayed interface port keeps the M1 unconnected
+  // behavior until Task 5 and prints as `.port()`. Verilog-2001 has no
+  // interfaces at all, so any interface connection is a fatal diagnostic there
+  // (validation rejects it before emission).
   //
   // Legacy mhdlc prints connections in the alphabetical order of its port map,
   // independent of the module's declaration order.
@@ -183,7 +210,7 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
                    });
 
   std::string header(instance.moduleName);
-  const std::string parameters = parameterOverrides(instance);
+  const std::string parameters = parameterOverrides(instance.parameters);
   if (!parameters.empty()) {
     header += " #(";
     header += parameters;

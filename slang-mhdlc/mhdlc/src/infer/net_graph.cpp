@@ -230,11 +230,15 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
     resolved.instance = &instance;
     resolved.interface = lookupModule(db, instance.moduleName);
     if (!resolved.interface) {
-      diagnostics.push_back(Diagnostic::warning(
-          "mhdl::infer.unknown-module",
-          "module '" + instance.moduleName + "' is not in the module database; "
-          "instance connections are not inferred",
-          instance.location));
+      // An interface instance resolves to no module; inference classifies it
+      // separately (M2 Task 4) instead of reporting an unknown module.
+      if (db.findInterface(instance.moduleName) == nullptr) {
+        diagnostics.push_back(Diagnostic::warning(
+            "mhdl::infer.unknown-module",
+            "module '" + instance.moduleName + "' is not in the module database; "
+            "instance connections are not inferred",
+            instance.location));
+      }
       result.push_back(std::move(resolved));
       continue;
     }

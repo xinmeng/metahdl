@@ -414,6 +414,127 @@ bool isInstanceDataDeclaration(const ModuleIR& ir, const DataDeclarationSyntax& 
   return false;
 }
 
+const mhdlc::PortInfo* findInstancePort(const mhdlc::ModuleInterface& interface,
+                                        std::string_view name) {
+  for (const auto& port : interface.ports) {
+    if (port.name == name)
+      return &port;
+  }
+  return nullptr;
+}
+
+/// The declared interface name of an interface port. @c typeName is set by the
+/// IB parser; @c typeText is the fallback for older metadata.
+std::string interfacePortType(const mhdlc::PortInfo& port) {
+  return port.typeName.empty() ? port.typeText : port.typeName;
+}
+
+bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
+                         std::string_view modport) {
+  for (const auto& candidate : interface.modports) {
+    if (candidate.name == modport)
+      return true;
+  }
+  return false;
+}
+
+/// Returns the identifier text of a simple `name` connection expression.
+/// MetaHDL interface ports accept no concatenation, select or literal.
+std::optional<std::string> simpleIdentifier(const ExpressionSyntax& expr) {
+  if (expr.kind != SyntaxKind::IdentifierName)
+    return std::nullopt;
+  return std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
+}
+
+/// Resolves the interface connections of one module instance and tags the
+/// validated ones with @c isInterface / the instance name.
+///
+/// Arrayed interface ports keep the M1 unconnected behavior until Task 5 adds
+/// array sizing and connections: they are not validated, consume no declared
+/// interface instance and emit no diagnostic.
+void resolveInterfaceConnections(
+    const mhdlc::ModuleInterface& moduleInterface,
+    std::vector<InstanceConnection>& connections,
+    const std::map<std::string, std::string>& interfaceInstanceTypes,
+    const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics) {
+  for (auto& connection : connections) {
+    if (connection.direction != mhdlc::PortDir::Interface)
+      continue;
+    const mhdlc::PortInfo* port =
+        findInstancePort(moduleInterface, connection.portName);
+    if (!port)
+      continue;
+    // Staged: Task 5 replaces this branch with array sizing and connections.
+    if (!port->arrayDimExpr.empty())
+      continue;
+
+    const std::string portType = interfacePortType(*port);
+    std::string instanceName;
+    if (connection.expr) {
+      const std::optional<std::string> identifier = simpleIdentifier(*connection.expr);
+      if (!identifier) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.unresolved-interface",
+            "interface port '" + connection.portName + "' of module '" +
+                moduleInterface.name +
+                "' requires a simple interface instance name, got '" +
+                printCompact(*connection.expr) + "'",
+            connection.location));
+        continue;
+      }
+      instanceName = *identifier;
+    }
+    else {
+      // Default connection: the port name names the interface instance.
+      instanceName = connection.portName;
+    }
+
+    const auto instance = interfaceInstanceTypes.find(instanceName);
+    if (instance == interfaceInstanceTypes.end()) {
+      const std::string declaredType = portType.empty() ? "interface" : portType;
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.unresolved-interface",
+          "interface port '" + connection.portName + "' of module '" +
+              moduleInterface.name +
+              "' is not connected to a declared interface instance; declare `" +
+              declaredType + " " + instanceName + "();` in this .mhdl file",
+          connection.location));
+      continue;
+    }
+
+    if (instance->second != portType) {
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.interface-type-mismatch",
+          "interface instance '" + instanceName + "' has type '" + instance->second +
+              "' but port '" + connection.portName + "' of module '" +
+              moduleInterface.name + "' requires type '" + portType + "'",
+          connection.location));
+      continue;
+    }
+
+    if (!port->modport.empty()) {
+      const mhdlc::IbInterfaceInfo* definition = db.findInterface(portType);
+      if (!definition || !interfaceHasModport(*definition, port->modport)) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.modport-mismatch",
+            "port '" + connection.portName + "' of module '" + moduleInterface.name +
+                "' requires modport '" + port->modport + "' which interface '" +
+                portType + "' does not define",
+            connection.location));
+        continue;
+      }
+    }
+
+    connection.isInterface = true;
+    connection.netName = instanceName;
+    connection.expr = nullptr;
+    connection.constantText.clear();
+    connection.plainNet = false;
+    connection.explicitSlice = false;
+    connection.unconnected = false;
+  }
+}
+
 /// Assembles a SystemVerilog module body for the oracle. MetaHDL-only
 /// constructs (ff/fsm/control/raw code/instances) are skipped; packages are
 /// hoisted out of the module and ports/nonports become internal declarations.
@@ -634,10 +755,43 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         location));
   }
 
-  // Retain the resolved connections for W4 lowering: instance rules and
-  // parameter substitution must not be re-derived there (Task 30).
+  // M2 Task 4: classify interface instances. An entry names an interface
+  // instance when ModuleDB knows no module of that name but does know an
+  // interface definition. Interface instances are stored separately and never
+  // expanded or emitted as module instances.
+  std::set<const InstanceIR*> interfaceInstanceIRs;
+  std::map<std::string, std::string> interfaceInstanceTypes;
   for (const auto& resolved : instances) {
-    if (!resolved.instance)
+    const InstanceIR* instance = resolved.instance;
+    if (!instance || resolved.interface)
+      continue;
+    if (db.findInterface(instance->moduleName) == nullptr)
+      continue;
+    interfaceInstanceIRs.insert(instance);
+    auto [it, inserted] = interfaceInstanceTypes.emplace(instance->instanceName,
+                                                         instance->moduleName);
+    if (!inserted) {
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.unresolved-interface",
+          "duplicate interface instance '" + instance->instanceName + "'",
+          instance->location));
+      continue;
+    }
+    InferredInterfaceInstance interfaceInstance;
+    interfaceInstance.interfaceName = instance->moduleName;
+    interfaceInstance.instanceName = instance->instanceName;
+    interfaceInstance.parameters = instance->parameters;
+    interfaceInstance.location = instance->location;
+    interfaceInstance.syntax = instance->syntax;
+    result.interfaceInstances.push_back(std::move(interfaceInstance));
+  }
+
+  // Retain the resolved connections for W4 lowering: instance rules and
+  // parameter substitution must not be re-derived there (Task 30). Interface
+  // instances are excluded here; lowering prints them from
+  // @c interfaceInstances instead.
+  for (const auto& resolved : instances) {
+    if (!resolved.instance || interfaceInstanceIRs.contains(resolved.instance))
       continue;
     InferredInstance instance;
     instance.moduleName = resolved.instance->moduleName;
@@ -648,6 +802,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     instance.declaration = resolved.instance->declaration;
     instance.parameters = resolved.instance->parameters;
     instance.location = resolved.instance->location;
+    if (resolved.interface) {
+      resolveInterfaceConnections(*resolved.interface, instance.connections,
+                                  interfaceInstanceTypes, db, result.diagnostics);
+    }
     result.instances.push_back(std::move(instance));
   }
 

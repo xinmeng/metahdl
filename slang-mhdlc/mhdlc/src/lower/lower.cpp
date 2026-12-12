@@ -275,7 +275,11 @@ std::vector<const infer::InferredPort*> orderedPorts(const infer::InferredModule
   std::vector<const infer::InferredPort*> ports;
   ports.reserve(inferred.ports.size());
   for (const auto& port : inferred.ports) {
-    if (port.info.dir == mhdlc::PortDir::NonPort)
+    // Interface ports have no net in the generated module; they are declared
+    // as interface instances (Task 4) and never enter the synthesized port
+    // list.
+    if (port.info.dir == mhdlc::PortDir::NonPort ||
+        port.info.dir == mhdlc::PortDir::Interface)
       continue;
     ports.push_back(&port);
   }
@@ -560,6 +564,42 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   // too. Consecutive verbatim members stay contiguous in the source, so one
   // anchor is enough until a synthesized chunk intervenes again.
   bool needLineDirective = true;
+
+  // Interface instances are declarations (M2 Task 4): print the whole group in
+  // source order before the first module instance. The trigger is the first
+  // interface-instance member or the first module instance, whichever comes
+  // first, so the declaration order stays stable.
+  bool emittedInterfaceInstances = false;
+  auto emitInterfaceInstances = [&]() {
+    if (emittedInterfaceInstances || inferred.interfaceInstances.empty())
+      return;
+    emittedInterfaceInstances = true;
+
+    const infer::InferredInterfaceInstance& first = inferred.interfaceInstances.front();
+    std::string leading;
+    if (first.syntax)
+      leading = leadingTriviaText(first.syntax->getFirstToken());
+    if (firstChunk)
+      leading = std::string(stripLeadingNewlines(leading));
+
+    std::string body;
+    for (size_t i = 0; i < inferred.interfaceInstances.size(); ++i) {
+      const infer::InferredInterfaceInstance& instance =
+          inferred.interfaceInstances[i];
+      // The first declaration's leading comments come from the synthesized
+      // chunk's leading trivia; the others keep their own comment trivia.
+      if (i != 0 && instance.syntax)
+        appendLeadingComments(body, kModuleIndent,
+                              instance.syntax->getFirstToken(),
+                              /* skipFirstLine */ false);
+      appendLineDirective(body, ctx, instance.location);
+      appendInterfaceInstance(body, instance, ctx);
+    }
+    appendSynthesizedChunk(out, leading, std::move(body), firstChunk);
+    firstChunk = false;
+    needLineDirective = true;
+  };
+
   for (const auto* member : unit.members) {
     const size_t memberOrder = fallbackOrder++;
     if (!member)
@@ -570,6 +610,13 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       // (e.g. `assign a = b; // note` followed by a declaration or `metahdl`).
       if (!firstChunk)
         appendTrailingComment(out, sameLineTrailingComment(member->getFirstToken()));
+      continue;
+    }
+
+    // Interface instances are emitted as one synthesized declaration group
+    // before the first module instance; their source position is consumed.
+    if (isInterfaceInstanceMember(inferred, *member)) {
+      emitInterfaceInstances();
       continue;
     }
 
@@ -591,6 +638,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
          isInstanceDeclaration(inferred.ir,
                                member->as<slang::syntax::DataDeclarationSyntax>()));
     if (instanceMember) {
+      emitInterfaceInstances();
       const std::optional<size_t> index = findInferredInstance(inferred, *member);
       if (!index) {
         throw LowerError(Diagnostic{
@@ -692,6 +740,9 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     }
     firstChunk = false;
   }
+
+  // Unused interface instances (no module instance follows) are still emitted.
+  emitInterfaceInstances();
 
   if (!out.empty() && out.back() != '\n')
     out += '\n';

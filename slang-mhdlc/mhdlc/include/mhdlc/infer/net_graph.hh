@@ -38,6 +38,10 @@ struct InstanceConnection {
   /// `.o1(x2_o1[10:0])`. Such nets keep their declared width instead of the
   /// parameterized port width (manual modd example).
   bool explicitSlice = false;
+  /// True when the connection is a validated interface instance (M2 Task 4).
+  /// @c netName then holds the interface instance name and the connection is
+  /// never a net-graph participant.
+  bool isInterface = false;
   bool unconnected = false;
   slang::SourceLocation location;
 };

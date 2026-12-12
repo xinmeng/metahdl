@@ -556,7 +556,10 @@ bool Compiler::ensureDependency(const DependencyRef& dependency, size_t childDep
                                 const slang::SourceManager& sourceManager) {
   auto source = findModuleSource(dependency.moduleName, dependency.location, &sourceManager);
   if (!source) {
-    if (knownModules_.contains(dependency.moduleName))
+    // An interface instance has no module source; a known interface
+    // definition is a satisfied dependency (M2 Task 4).
+    if (knownModules_.contains(dependency.moduleName) ||
+        moduleDb_.findInterface(dependency.moduleName) != nullptr)
       return true;
     reportError("mhdl::driver.missing-module",
                 "cannot find MetaHDL or SystemVerilog source for module '" +
@@ -657,21 +660,50 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   collectDependencies(*unit, dependencies);
 
   bool dependencyFailed = false;
+  // Interface instances parse exactly like module instances but have no module
+  // source: their definition comes from the compilation unit of a module that
+  // uses them, which may be a later dependency. Defer names with no module
+  // source until every source-backed module is loaded, then resolve them as
+  // interface definitions (M2 Task 4).
+  std::vector<DependencyRef> deferredDependencies;
+  auto hierarchyDepthExceeded = [&](const DependencyRef& dependency) {
+    if (depth + 1 <= static_cast<size_t>(variables.hierarchyDepth))
+      return false;
+    reportError("mhdl::driver.hierarchy-depth",
+                "module hierarchy depth limitation (" +
+                    std::to_string(variables.hierarchyDepth) +
+                    " levels) exceeded at instance of module '" + dependency.moduleName +
+                    "' (possible instantiation loop)",
+                dependency.location, &parsed->sourceManager());
+    dependencyFailed = true;
+    return true;
+  };
   for (const auto& dependency : dependencies) {
-    if (depth + 1 > static_cast<size_t>(variables.hierarchyDepth)) {
-      reportError("mhdl::driver.hierarchy-depth",
-                  "module hierarchy depth limitation (" +
-                      std::to_string(variables.hierarchyDepth) +
-                      " levels) exceeded at instance of module '" + dependency.moduleName +
-                      "' (possible instantiation loop)",
-                  dependency.location, &parsed->sourceManager());
-      dependencyFailed = true;
+    if (!hasModuleSource(dependency.moduleName) &&
+        !knownModules_.contains(dependency.moduleName) &&
+        moduleDb_.findInterface(dependency.moduleName) == nullptr) {
+      deferredDependencies.push_back(dependency);
       continue;
     }
+    if (hierarchyDepthExceeded(dependency))
+      continue;
     if (!ensureDependency(dependency, depth, stack, parsed->sourceManager())) {
       dependencyFailed = true;
       if (exitRequested_)
         break;
+    }
+  }
+  if (!exitRequested_) {
+    for (const auto& dependency : deferredDependencies) {
+      if (moduleDb_.findInterface(dependency.moduleName) != nullptr)
+        continue;
+      if (hierarchyDepthExceeded(dependency))
+        continue;
+      reportError("mhdl::driver.missing-module",
+                  "cannot find MetaHDL or SystemVerilog source for module '" +
+                      dependency.moduleName + "'",
+                  dependency.location, &parsed->sourceManager());
+      dependencyFailed = true;
     }
   }
 

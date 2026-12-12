@@ -453,8 +453,32 @@ void validateVerilogBodies(const infer::InferredModule& inferred) {
   }
 }
 
+/// Verilog-2001 has no interfaces at all. Reject every interface instance and
+/// every interface port connection (scalar or arrayed) before the shared
+/// emitter can print them (M2 Task 4).
+void validateVerilogInterfaces(const infer::InferredModule& inferred) {
+  for (const auto& instance : inferred.interfaceInstances) {
+    unsupported("interface instance '" + instance.instanceName + "' of '" +
+                    instance.interfaceName +
+                    "' is not supported in Verilog-2001; use SystemVerilog",
+                instance.location);
+  }
+  for (const auto& instance : inferred.instances) {
+    for (const auto& connection : instance.connections) {
+      if (connection.direction != mhdlc::PortDir::Interface &&
+          !connection.isInterface)
+        continue;
+      unsupported("interface connection '" + instance.moduleName + "." +
+                      connection.portName +
+                      "' cannot be represented in Verilog-2001",
+                  connection.location);
+    }
+  }
+}
+
 void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
                             const infer::InferredModule& inferred) {
+  validateVerilogInterfaces(inferred);
   validateVerilogTypedConstructs(inferred, unit);
   validateVerilogDeclarations(inferred);
   validateVerilogParameters(unit);

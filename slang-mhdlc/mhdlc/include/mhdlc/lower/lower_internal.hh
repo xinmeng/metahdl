@@ -123,6 +123,18 @@ bool isSynthesizedMember(const slang::syntax::MemberSyntax& member,
 bool isInstanceMember(const infer::InferredModule& inferred,
                       const slang::syntax::MemberSyntax& member);
 
+/// True when @a member declares an interface instance (M2 Task 4). Such
+/// members are emitted from @c InferredModule::interfaceInstances before the
+/// first module instance, never at their source position.
+bool isInterfaceInstanceMember(const infer::InferredModule& inferred,
+                               const slang::syntax::MemberSyntax& member);
+
+/// Appends one interface instance declaration (`if_type #(...) name();`) at
+/// the module body indentation (M2 Task 4).
+void appendInterfaceInstance(std::string& out,
+                             const infer::InferredInterfaceInstance& instance,
+                             const EmitContext& ctx);
+
 /// Raw text of a token's leading trivia (comments, whitespace and newlines).
 std::string leadingTriviaText(const slang::parsing::Token& token);
 
