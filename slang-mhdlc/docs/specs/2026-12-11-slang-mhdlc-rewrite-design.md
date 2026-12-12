@@ -398,7 +398,10 @@ M2 类型化连接与参数规则（2026-12-12 补充）：
   typedef 解析；类型带参数时宽度保持符号化，不得按实例值折叠丢失参数。
 - **interface 端口**：连接必须是同一 interface 类型的实例，并校验 modport；
   `.mhdl` 支持 interface 实例声明。类型不匹配、modport 不匹配或未连接时报错
-  （M2 窄规则，不做猜测性互连）。
+  （M2 窄规则，不做猜测性互连）。interface 数组实例的维度只来自模块端口的
+  unpacked 维度（`.mhdl` 无显式数组语法）：代入实例参数覆盖后必须折叠为
+  常量 range，否则报 `mhdl::infer.interface-array-unresolved`；同一实例的
+  标量/数组混用或不同维冲突同样报错。
 - **参数传递**：模块例化与 interface 实例的参数覆盖都要输出到生成的 SV；
   影响 struct/interface 定义宽度的参数随实例传递并保持参数化。
 - **package 依赖**：struct/参数/类型定义位于 package 时，生成的 SV 必须
@@ -407,6 +410,17 @@ M2 类型化连接与参数规则（2026-12-12 补充）：
 - **验收**：DWC `dllp_struct`（33 bit，`pex16_cx_pl_pkg`）与 Ordrb interface
   用例在无需手工向量、无需名称透传的情况下完成类型化推断并 elaborate；
   类型/modport/参数不一致的负例必须报错并带源位置。
+
+M2 实现边界（2026-12-12 实测补充，M2-A 不做）：
+
+- 类型名只从已解析 IP 模块/package 的 IB 元数据解析；`.mhdl` 文件内
+  `typedef` 声明不进入类型表，以其声明网报 `mhdl::infer.unknown-type`。
+- 只有 interface 声明、没有模块的文件（或文件名 stem 与 interface 名不一致）
+  无法按名解析，报 `mhdl::driver.missing-module`；DWC 的 interface 定义经
+  引用模块的 include 链进入类型表。
+- typed 内部网按 variable 输出（`frame_s bus;`）；把它接到实例 `inout` 端口
+  会在 elaboration 报 `InOutVarPortConn`。显式 typed `inout` 顶部端口输出为
+  `inout wire <type>`，可正常 elaborate。M2-A 不做 net/variable 区分。
 
 ### M3 整合与发布
 

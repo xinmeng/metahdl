@@ -1236,3 +1236,156 @@ python3 scripts/vendor.py check slang
   生成物不会扩散到仓库其它位置。
 - vendored 方言改动：`src/slang/source/parsing/MetaHDLDirectives.cpp`、
   `Parser_metahdl.cpp`；快照见 `vendor/patches/slang/local.patch`。
+
+* slang-mhdlc 编译器重写（M2）：类型化连接与 interface
+
+M2-A 在 M1 的推断/降级框架上补齐“现代 SV”端口类型：package 内
+struct/union/enum 端口的类型化互连、package import、interface 实例声明与
+modport 校验、interface 数组与参数覆盖。设计与计划：
+`docs/specs/2026-12-11-slang-mhdlc-rewrite-design.md`（§6.4、§11 M2）、
+`docs/plans/2026-12-12-slang-mhdlc-m2-typed-connections.md`。
+
+** M2 完成项
+
+| 工作流 | 内容 | commit |
+|---|---|---|
+| T1 | IB typedef/struct/union/enum 宽度与 interface 定义（参数、modport）；同定义去重、冲突标歧义；packed union 宽度取最宽成员 | 90932bd, ca92ae6, a78af81 |
+| T2 | 类型化 IR/网与 package 依赖：实例模块预加载、package 限定 typedef 查找、typed net 状态、`type-mismatch` | b9fa7c8, c22287d |
+| T3 | 类型化声明/端口输出、合成 `import pkg::*;`（去重）、`-verilog` 拒绝类型 | c819cdb, 42cd230 |
+| T4 | interface 实例声明、同名自动连接、显式 `.port(inst)`、类型/modport 校验、Verilog 拒绝 | e1b6b4f |
+| T5 | interface 数组：从模块端口维数推导、参数替换折叠、冲突/标量混用诊断、参数覆盖输出 | 7385cc1 |
+| T6 | golden `interface_ports`、DWC interface 负例、README/工作簿/规格记录 | 本提交 |
+
+** M2 实现语义
+
+*** IB 元数据（`mhdlc/src/ib_parser.cpp`、`module_db.cpp`）
+
+- header/non-ANSI/package 作用域内的 typedef 收集为 `IbTypeInfo`：
+  name/package/kind/widthExpr/widthUnknown；packed struct 按成员求和、
+  packed union 取最宽成员、enum 取 base 宽度；成员为嵌套命名的宽度
+  保持未解析而不是猜。
+- `interface` 声明收集为 `IbInterfaceInfo`：参数（名与默认值）与 modport
+  列表。模块端口 `InterfacePortHeader` 落为 `PortDir::Interface`，
+  `typeName`/`typeText` 记 interface 名、`modport` 记 modport、
+  `arrayDimExpr`/`arrayDimUnknown` 记 unpacked 维度的原文与是否已归约为
+  单一简单 range。
+- `ModuleDB::mergeMetadata` 把每个已解析模块 CU 的类型/接口定义并入全局
+  表：语义相同的重复定义（同一 struct 被上百个 DWC 模块 include）去重；
+  同名不同定义标歧义并让查找失败。类型查找支持 unqualified 与
+  `package::name`（`findType(name, package)`）。
+
+*** 推断（`mhdlc/src/infer/`）
+
+- typed 端口连接的网继承端口的 typeName/typePackage/typeText/typeKind；
+  显式声明 typed 网时按“同类型”比较，绝不按同宽 `logic` 兼容。类型
+  不一致、连接常量/拼接/部分选择、显式 `logic` 声明连接 typed 端口都报
+  error `mhdl::infer.type-mismatch`（net_graph.cpp）。
+- 引用了 package 类型的 typed 端口/网把 package 收入
+  `InferredModule::packageImports`（排序去重），作为合成 import 的唯一来源。
+- interface 端口：连接必须是本模块体声明的 interface 实例，且类型与
+  modport 都必须匹配 IB 里同类型的定义；默认连接按端口同名、显式连接只
+  接受简单标识符。未声明实例报 `mhdl::infer.unresolved-interface`，
+  类型不同报 `mhdl::infer.interface-type-mismatch`，modport 不存在报
+  `mhdl::infer.modport-mismatch`；重复接口实例名也报
+  `unresolved-interface`。interface 端口不进入顶部端口表，也不生成 logic 网。
+- interface 数组：`.mhdl` 没有显式数组语法，实例维度只来自模块端口的
+  unpacked 维度。推断在代入实例参数覆盖后把该维度折叠为常量
+  （`interfaceArrayRange`，params.cpp）；多维度/不支持形态、折叠失败、
+  同一实例同时被标量/数组端口使用或不同数组维冲突都报 error
+  `mhdl::infer.interface-array-unresolved`。数组维度只影响接口实例声明与
+  连接，不改变端口名。
+- 方向/宽度/路径：interface 端口已被过滤，不参与网图方向与宽度传播；
+  参数覆盖（模块与 interface 实例）只输出源码 CST 中的覆盖项，并用于
+  interface 数组折叠与端口宽度约束。
+
+*** 降级与输出（`mhdlc/src/lower/`）
+
+- typed 端口/内部网只打印类型文本，绝不追加 `[widthExpr]`（否则会声明
+  第二个 packed 维）；`--force-width-output` 对 typed 声明不生效。
+  typed `inout` 端口打印为 `inout wire <type> <name>;`（SV 要求 inout 是
+  net），其余 typed 端口用 `input|output <type> <name>;`。
+- 合成声明区在首次使用前输出 `import <pkg>::*;`，每 package 一条，按名
+  排序；源码已有同 package 通配 import 时跳过合成，避免重复。
+- interface 实例在首个模块例化前统一输出（`<if> [#(params)] inst()[range]();`），
+  数组 range 来自 T5 推导；模块例化按端口名字母序打印 `.port(inst)`，
+  显式连接与同名自动连接无差别。interface 端口不进入顶部端口表。
+- `-verilog`：typed 端口/网、interface 端口/连接、package/import 都报
+  error `mhdl::verilog-unsupported`（带源位置），不做有损降级；interface
+  实例同样拒绝。
+
+** M2 决策
+
+- **同类型互连**：typed 端口只接受同名同 package 的类型（inline 类型比较
+  归一文本），同宽 `logic` 向量是错误而不是兼容。
+- **interface 窄规则**：只支持“已声明实例 + 同 interface 类型 + modport
+  校验”，不从使用方式反推类型；默认同名、显式简单标识符两种连接形式。
+- **数组只认模块端口**：`constants-only`——维度必须能代入实例参数后折叠
+  为常量；包级 localparam 等保持符号化的维度直接报错，不留未展开文本。
+- **package import**：自动、去重、首次使用前；不改变源码已有 import。
+- **顶部端口**：interface 端口既不是顶部端口也不是内部 logic 网；生成 top
+  可以为空端口表。
+
+** M2 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8` → `ninja: no work to do`（M2 期间完整
+  重建未产生新告警）。
+- `ctest --test-dir mhdlc/build --output-on-failure` →
+  `100% tests passed out of 26`（本机约 9.3 s，其中 `dwc` 约 6.8 s）。
+- `./mhdlc/build/tests/slang-mhdlc/mhdlc_tests` →
+  `All tests passed (2410 assertions in 286 test cases)`。
+- golden runner → `golden: 18 case(s) passed`（约 1.1 s）：在 M1 的 17 个
+  用例上新增 `interface_ports`（本地 `ip/if_ip.sv`：`interface bus_if` +
+  `slave_mp` modport + `module if_ip (bus_if.slave_mp bus);`）。输入
+  `bus_if bus(); if_ip u ( .bus(bus) );`，期望 SV 为空端口表、interface
+  实例在模块例化之前、`.bus(bus)`，无推断 logic 网/顶部端口。所有用例仍
+  带 `-CL`、在 golden 目录内以相对 `-mb mhdl` 编译，逐字节比对 + 缺失/
+  多余产物检查 + 绝对路径检查 + 与 IP 依赖一起 parse/elaborate；
+  新增用例同时通过完整 elaboration。
+- DWC runner（`dwc: ok`，手工约 7.3 s，ctest `dwc` 约 6.8 s）：
+  - 接口快照不变：942 端口、1 参数（input=249/output=693/inout=0/
+    interface=0）；生成 `top_pcie.sv` 2897 行 / 102064 字节、942 个展开
+    连接、5 条 `line`、55 条 `unknown-port-width`（均来自未连接网的
+    推断，并非 typed 端口）；`top_pcie_rules.sv` 2843 行 / 111868 字节、
+    942 个规则展开连接、55 条同类 warning。
+  - 控制器 top 完整 elaborate：0 error、4800/4799 diagnostics、每 top
+    约 1.0 s、峰值约 743 MiB；定义/实例解析守卫与两个负向自检通过。
+  - `infer_struct_ports`/`infer_struct_in_out`：生成
+    `import pex16_cx_pl_pkg::*;`、`input dllp_type_e dllp_type;`、
+    `output dllp_struct xplh_pm_dllp_ack;` 等类型化声明；0 error、
+    0 warning；每 top 约 0.06–0.07 s。两个 top 均对 673 文件库完整
+    elaborate 0 error（95/116 diagnostics，约 0.5–0.6 s，峰值约 191 MiB），
+    证明合成 import 与 package 类型在库编译单元内合法。
+  - `infer_if_ports`/`infer_if_explicit`：23 行、空端口表；三个 interface
+    实例（`b_tlpi[7:0]()`）在模块例化前，`.b_clk(b_clk)`、`.b_tlpi(b_tlpi)`、
+    `.b_tlpo(b_tlpo)` 全部连接；对 673 文件库完整 elaborate 0 error
+    （125 diagnostics，约 0.5 s，峰值约 192 MiB）。
+  - 负例：`infer_struct_vectors` → 2 × `mhdl::infer.type-mismatch`；
+    `neg_if_missing` → 3 × `mhdl::infer.unresolved-interface`；
+    `neg_if_type` → `mhdl::infer.interface-type-mismatch`。三者均 exit 1、
+    无输出文件。
+  - 所有生成 SV 不含 `DWC_SRC`/测试目录/输出目录绝对路径，`-CL` 指令使用
+    相对 `mhdl/<file>`。
+- Python 包（design-analysis 模式）与 M1 行为未改动；generate/局部作用域/
+  `metahdl parse`/IB 体跳读仍属 M2-B（计划 Self-Review Notes），不在本次
+  验收内。
+
+** M2 已知边界
+
+- **interface 数组维度只支持常量**（`infer.cpp` / `params.cpp`）：维度
+  必须是模块端口上的单一 unpacked range，且代入实例参数覆盖后两端都能
+  常量折叠；折叠失败报 `mhdl::infer.interface-array-unresolved`。多维度、
+  `.mhdl` 内自定义数组语法都不支持（语法本身不存在）。
+- **局部 `.mhdl` typedef 未解析**：类型只从已加载 IP 模块/package 的
+  ModuleDB 表里查；在 `.mhdl` 内 `typedef` 再声明该类型的网会报
+  `mhdl::infer.unknown-type`。M2-A 只做 IP 类型，不做文件内类型定义。
+- **独立 interface-only 源未解析**：interface 定义只能经由“已解析模块 CU”
+  进入 ModuleDB；只有 `interface` 声明、没有模块的文件（或文件名 stem
+  与 interface 名不一致）无法按名解析，报
+  `mhdl::driver.missing-module`。DWC 场景都通过引用模块的 include 链
+  引入 interface 定义，因此不受影响。
+- **typed 内部网是 variable，不是 net**：内部 typed 网打印为
+  `frame_s bus;`（variable）。把它连接到实例 `inout` 端口会在
+  elaboration 报 `InOutVarPortConn`；显式 typed `inout` 顶部端口打印为
+  `inout wire <type>`，可正常 elaborate。M2-A 不做 net/variable 区分。
+- **参数化 struct 宽度保持符号化**：类型宽度不按实例值折叠，typed 声明
+  不输出 range；需要位宽选择时仍应使用显式向量声明（会按同类型规则报错）。
