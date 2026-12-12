@@ -14,7 +14,7 @@
 \usepackage{capt-of}
 \usepackage{hyperref}
 \author{xinmeng@hotmail.com}
-\date{2023-11-27}
+\date{\today}
 \title{MetaHDL Manual}
 \hypersetup{
  pdfauthor={xinmeng@hotmail.com},
@@ -30,7 +30,7 @@
 
 
 \chapter{Introduction}
-\label{sec:org00340b3}
+\label{sec:orgfdc109b}
 MetaHDL (shorted as "mhdl" in this document) is an HDL aims at
 synthesizable digital VLSI designs (commonly known as RTL designs).
 mhdl selectively inherits SystemVerilog
@@ -41,7 +41,7 @@ using mhdl.  A compiler named \texttt{mhdlc} is implemented to translate mhdl
 to SystemVerilog or Verilog
 
 \section{Features}
-\label{sec:orgc968f7e}
+\label{sec:org5df629b}
 \begin{enumerate}
 \item Comprehensive Preprocessor
 
@@ -67,45 +67,45 @@ to SystemVerilog or Verilog
 \end{enumerate}
 
 \section{Document Organization}
-\label{sec:org71a7d4f}
+\label{sec:orga077685}
 In the reset of this manual, mhdl syntax and usage will be documented in
 detail, following is the organization of this document:
 
 \begin{itemize}
-\item \hyperref[sec:org0a37dbd]{Basic Concepts} gives many basic and important concepts behind
+\item \hyperref[sec:org7bcade3]{Basic Concepts} gives many basic and important concepts behind
 mhdl.  All readers are expected to read this chapter carefully,
 otherwise, later chapters are difficult to understand.
 
-\item \hyperref[sec:org7a8e6f7]{Syntax} gives major syntax explanations and sample codes. After
+\item \hyperref[sec:org9f9c6af]{Syntax} gives major syntax explanations and sample codes. After
 reading this chapter, readers can develop complex chips with
 powerful capabilities provided by mhdl.
 
-\item \hyperref[sec:orga49f1d8]{Preprocessor} describes preprocessor in mhdlc and support
+\item \hyperref[sec:org7b704bb]{Preprocessor} describes preprocessor in mhdlc and support
 directives. Designers can achieve script-like code configurations by
 using this build-in preprocessor, instead of writing dozens of
 one-time scripts.
 
-\item \hyperref[sec:org17bead1]{User Control} lists various user control
+\item \hyperref[sec:org0c81e61]{User Control} lists various user control
 variables that alter compiler execution.
 
-\item \hyperref[sec:orgcd94bb9]{Command Line Options} documents all command line options accepted by
+\item \hyperref[sec:org18c4e3a]{Command Line Options} documents all command line options accepted by
 mhdlc.
 
-\item \hyperref[sec:orgd4e6ee2]{For VPerl Designers} provides additional information for those who
+\item \hyperref[sec:orgff582ec]{For VPerl Designers} provides additional information for those who
 originally use vperl for daily coding.
 Differences with vperl are summarized there.
 
-\item \hyperref[sec:orgbcbe461]{formal syntax} is the complete formal syntax of mhdl.
+\item \hyperref[sec:orge58c1a5]{formal syntax} is the complete formal syntax of mhdl.
 \end{itemize}
 
 \section{download and bug report}
-\label{sec:org525a051}
+\label{sec:orgc1f1495}
 \texttt{mhdlc} is publically available at \url{https://github.com/xinmeng/metahdl}.
 if you find any bug of mhdlc, ambiguous contents or typo in this
 document, please file issue at github. 
 
 \chapter{Basic Concepts}
-\label{sec:org0a37dbd}
+\label{sec:org7bcade3}
 RTL designs are not like other programming, there are few local
 variables.  In addition to physical resources occupation semantics,
 RTL variables also represent nets or connections.  Physical elements
@@ -155,321 +155,396 @@ Ports and variable declarations are dynamically updated according to
 logic configuration.
 
 \chapter{Syntax}
-\label{sec:org7a8e6f7}
+\label{sec:org9f9c6af}
 mhdl selectively inherits synthesizable syntax of SystemVerilog,
 eliminates unnecessary variants, extends module instantiation syntax,
 add new syntax for flip-flop and FSM.  Verilog or SystemVerilog
 designers will find it quite intuitive to use mhdl syntax.  In the rest
 of this chapter, major syntax are presented with examples, refer to
-\hyperref[sec:orgbcbe461]{Formal Syntax} for complete syntax.
+\hyperref[sec:orge58c1a5]{Formal Syntax} for complete syntax.
+
+
+\section{Compilation Unit}
+\label{sec:orgf6722b0}
+A \texttt{.mhdl} file contains one module body.  There is no \texttt{module} header
+and no \texttt{endmodule}: the module name is the file base name, and it can
+be overridden by the \texttt{modname} control variable (see
+\hyperref[sec:org0c81e61]{User Control}).  Ports,
+nets and registers are inferred from the code blocks, so most files
+need no declarations at all.
+
+The body is a sequence of members in any order: declarations,
+continuous assignments, combinational and sequential code blocks,
+module instantiations, generate constructs, raw code and compiler
+commands.  The preprocessor runs first and produces the source text
+that the body parser sees; `include pulls another file into the token
+stream, `define and the MetaHDL directives expand in place (see
+\hyperref[sec:org7b704bb]{Preprocessor}), and
+\texttt{metahdl parse "..."} splices additional source text into the body.
+
+\begin{lstlisting}[language=verilog,label= ,caption={A complete mhdl module},captionpos=b,firstnumber=1,numbers=left]
+// file stage.mhdl: module "stage" is implicit
+parameter WIDTH = 8;
+
+input                clk;
+input                rst_n;
+input  [WIDTH-1:0]   din;
+input                valid;
+output [WIDTH-1:0]   dout;
+output               ready;
+
+assign ready = valid;
+
+ff clk, rst_n;
+  dout, din, '0;
+endff
+\end{lstlisting}
+
+\section{Declarations}
+\label{sec:org3891acd}
+Declarations are optional and constrain inference.  A declared signal
+keeps the declared direction, type and width; a signal that is never
+declared gets its direction from how it is used (read, written or
+both) and its width from the expressions connected to it.
+Automatic declarations make most RTL code shorter, while explicit
+declarations document intent and are required for port validation.
+
+\subsection{Port declarations}
+\label{sec:org40cf096}
+Ports are declared with \texttt{input}, \texttt{output} or \texttt{inout}, followed by an
+optional data type and optional packed dimensions.  One declaration
+may name several signals separated by commas.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Port declarations},captionpos=b,firstnumber=1,numbers=left]
+input                clk, rst_n;
+input  [7:0]         din;
+input  [1:0][7:0]    lanes;          // multidimensional packed
+output logic [15:0]  dout;
+inout  wire          pad;
+\end{lstlisting}
+
+\subsection{Internal signals}
+\label{sec:org4442a93}
+\texttt{nonport} declares an internal signal that must never become a port,
+with optional packed dimensions.  Without \texttt{nonport} a signal with both
+a driver and a sink would already be internal; the declaration fixes
+the width and documents that the signal is not part of the interface.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Internal signals},captionpos=b,firstnumber=1,numbers=left]
+nonport              idle;           // one bit
+nonport [3:0]        state;          // four bits
+nonport [1:0][15:0]  lanes;          // multidimensional packed
+
+assign idle = (state == 4'd0);
+\end{lstlisting}
+
+\subsection{Forced port declarations}
+\label{sec:orgcd50953}
+Inference decides a port direction from usage: a signal that is only
+read inside the module is an input, a signal that is only written is
+an output.  When the intended direction differs, \texttt{force} fixes it
+before an ordinary port declaration.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Forced port direction},captionpos=b,firstnumber=1,numbers=left]
+nonport [7:0] status;
+
+force output [7:0] status_out;
+assign status_out = status;
+\end{lstlisting}
+
+\subsection{Data types and arrays}
+\label{sec:orgb65aef6}
+mhdl accepts the synthesizable SystemVerilog type system: the
+four-state \texttt{logic} and \texttt{reg}, the two-state \texttt{bit}, integer types, net
+types such as \texttt{wire}, user types from \texttt{typedef}, packages and
+interfaces.  Packed dimensions follow the type; unpacked dimensions
+follow the signal name.  Both may be multidimensional, and every
+element can be selected or sliced in an expression.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Types and arrays},captionpos=b,firstnumber=1,numbers=left]
+typedef logic [7:0] byte_t;
+
+byte_t              quad;            // user type
+byte_t              taps [0:7];      // unpacked array of byte_t
+logic  [1:0][7:0]   lanes;           // packed, two dimensions
+
+assign quad     = lanes[0];
+assign taps[2]  = {lanes[1], lanes[0]};
+\end{lstlisting}
+
+\subsection{Parameters}
+\label{sec:org17563f9}
+\texttt{parameter} and \texttt{localparam} declare compile-time constants.  Their
+values participate in port, net and instance width expressions; a
+parameterized module keeps the expressions symbolic and a wrapper
+traces the widths through the instance connections.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Parameters},captionpos=b,firstnumber=1,numbers=left]
+parameter  WIDTH  = 16;
+parameter  DEPTH  = 1024;
+localparam ADDR_W = 10;
+
+input  [ADDR_W-1:0] addr;
+output [WIDTH-1:0]  data;
+\end{lstlisting}
 
 \section{Combinational Logic}
-\label{sec:org5bdcb1d}
-There are two and \textbf{only two} types of code block in mhdl for coding
-combinational logic, as shown in \autoref{code:comb}:
+\label{sec:orge1310be}
+There are two and \textbf{only two} code blocks in mhdl for combinational
+logic:
 
 \begin{enumerate}
-\item \texttt{assign} statement
-\item \texttt{always\_comb} statement
+\item the \texttt{assign} statement
+\item the \texttt{always\_comb} statement
 \end{enumerate}
 
-\begin{lstlisting}[language=verilog,label= ,caption={Combinational logic example},captionpos=b,firstnumber=1,numbers=left,label={code:comb},frame=single]
-// OK, accepted
+Both use SystemVerilog expressions and statements.  A signal assigned
+in a combinational block is inferred as an output if it has no other
+sink, or as an internal signal if it feeds other logic.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Combinational logic},captionpos=b,firstnumber=1,numbers=left]
 always_comb
-  if ( enabled )
-    o1 = i1 | i2 | i3;
-  else
+  if (!enabled)
     o1 = 1'b0;
-
-// OK, accepted
-assign o2 = cond ? i1 : i2;
-
-// Illegal, wrong!!
-// conventional Verilog is NOT supported
-always @( i1 or i2 or i3 )
-  if ( enabled )
-    o1 = i1 | i2 | i3;
+  else if (sel == 2'd0)
+    o1 = i1;
+  else if (sel == 2'd1)
+    o1 = i2;
   else
-    o1 = 1'b0;
+    o1 = i3;
 
-
-// Illegal, wrong!!
-// Verilog 2000 is NOT supported, either
-always @(*)
-  if ( enabled )
-    o1 = i1 | i2 | i3;
-  else
-    o1 = 1'b0;  
+assign o2 = enabled ? i1 : i2;
 \end{lstlisting}
 
 \section{Sequential Logic}
-\label{sec:org1aa85b8}
-There are two types of code block in mhdl for coding sequential logic:
+\label{sec:orge158d43}
+There are two code blocks for sequential logic:
 
 \begin{enumerate}
-\item \texttt{always\_ff @()} statement, which is same in SystemVerilog
-\item \texttt{ff-endff} block, which is introduced by mhdl
+\item \texttt{always\_ff @(...)}, the SystemVerilog form
+\item \texttt{ff-endff}, introduced by mhdl
 \end{enumerate}
 
-The troditional SystemVerilog syntax is good except its redundancy: FF
-variable appears twice (even more) in different clause of \texttt{if-else}
-branches.  For a multi-bit vector variable, such redundancy is prone
-to typo and width mismatch.
+The \texttt{ff-endff} block removes the repetition of the register name
+between the reset branch and the data branch.  The header optionally
+names the clock and the reset; when they are omitted, the EVARs
+\texttt{clock} and \texttt{reset} are used (defaults \texttt{clock} and \texttt{reset\_n}, see
+\hyperref[sec:org0c81e61]{User Control}).  Each item
+has a target expression, a data expression and an optional reset
+value.  An item without a reset value is not reset.
 
-For well-coded FF, combinational part of the FF sources should be
-coded in a separate code block, so the \texttt{if-else} branches can be
-reduced.  mhdl provides a new \texttt{ff-endff} code block to reduce
-redundancy.  FF code in following two forms (\autoref{code:ff_blk}) are
-equivalent.
-
-\begin{lstlisting}[language=verilog,label= ,caption={ff-endff code block example},captionpos=b,firstnumber=1,numbers=left,label={code:ff_blk}]
-// troditional sequential block
-always_ff @ (posedge clk or negedge rst_n) 
-  if (!rst_n) 
-    a_ff <= 1'b0; 
-  else
-    a_ff <= a;
-
-// MetaHDL new sequential block
-ff; 
-  a_ff, a, 1'b0; 
-endff
-\end{lstlisting}
-
-
-\texttt{ff-endff} block can optionally specify clock and reset signal name.
-Usually they are ommitted to further reduce redundancy.  Each
-line in block describes a FF.  A line has three element:
-
-\begin{enumerate}
-\item FF variable name, \texttt{a\_ff} here.
-\item An expression containing the logic to update the FF, \texttt{a} here.  Any
-expression defined in \hyperref[sec:orgbcbe461]{Formal Syntax} are allowed here.
-\item An optinally reset value.  If no reset value is provided, FF
-variable will not be reset.
-\end{enumerate}
-
-Here is example:
-\begin{lstlisting}[language=verilog,label= ,caption={ff-endff block example and corresponding SystemVerilog},captionpos=b,firstnumber=1,numbers=left]
-ff clk_a, clk_a_rst_n;
-  a_ff, a, 1'b0;
-  b_ff, b;
-  c_ff, a_ff & b_ff, 1'b0;
+\begin{lstlisting}[language=verilog,label= ,caption={ff-endff and the generated always\_ff},captionpos=b,firstnumber=1,numbers=left]
+ff clk, rst_n;
+  count,    count + 1'b1,         8'd0;
+  valid_ff, valid;
+  flags_ff[1:0], {flags_ff[0], flag_in}, 2'b00;
 endff
 
-// Generated SystemVerilog from above code
-always_ff @(posedge clk_a or negedge clk_a_rst_n)
-  if (!clk_a_rst_n) begin
-     a_ff <= 1'b0; 
-     c_ff <= 1'b0; 
-  end 
+// generated SystemVerilog
+always_ff @(posedge clk or negedge rst_n)
+  if (!rst_n) begin
+    count    <= 8'd0;
+    flags_ff <= 2'b00;
+  end
   else begin
-     a_ff <= a; 
-     b_ff <= b; 
-     c_ff <= a_ff & b_ff; 
+    count    <= count + 1'b1;
+    valid_ff <= valid;
+    flags_ff <= {flags_ff[0], flag_in};
   end
 \end{lstlisting}
 
+A target may be a whole signal, a select, a slice or a concatenation,
+so a single item can update several bits of a register.  \texttt{always\_ff}
+remains available for designs that prefer the explicit always block.
 
 \section{FSM}
-\label{sec:orgac0159b}
-FSM in conventional RTL design requires many constant/parameter
-definitions to improve code readability.  But these definitions are
-tedious to maintain during develop iterations, especially for one-hot
-encoded FSM.  mhdl introduces \emph{symbol based} FSM programming paradigm
-that liberates designers from such frustrated situation.
+\label{sec:org1d9cf9d}
+FSM code blocks keep the state encoding out of the source.  The header
+names the FSM and optionally the clock and reset:
 
-FSM code block is enclosed by keywords \texttt{fsm}, \texttt{fsm\_nc} and \texttt{endfsm}.
-\texttt{fsm} keyword is followed by three identifiers:
+\begin{lstlisting}[language=verilog,label= ,caption={FSM code in mhdl},captionpos=b,firstnumber=1,numbers=left]
+fsm state_ctrl, clk, rst_n;
 
-\begin{enumerate}
-\item FSM name, which is mandatory.
-\item clock signal name, which is optional.
-\item reset signal name, which is optional, too.
-\end{enumerate}
-
-FSM name is used as based name of state register, \texttt{\_cs} and \texttt{\_ns}
-suffix are appended to FSM name to create current state register and
-next state next state register, respectively.  Clock and reset signal
-names are used in sequential block of FSM, which resets state register
-and perform current state refreshing.  Clock and reset names can be
-omitted together, and default name \texttt{clk} and \texttt{rst\_n} will be used.
-State transition is explicitly stated by \texttt{goto} keyword, instead of
-next state assignment.
-
-Symbol based FSM programming allows designers to code FSM using state
-names, one-hot state encodings are automatically generated by \texttt{mhdlc}.
-Constant definitions are generated according to state names to improve
-code readability.  To help designers eliminate state name typo, mhdlc
-will build a \emph{Directed Graph} representing state transition during
-parsing.  By checking the connectivity of every state, dead states and
-unreachable states are reported to designers for confirmation.
-\autoref{code:fsm_mhdl} is mhdl FSM description, \autoref{code:fsm_sv} is
-the corresponding SystemVerilog description, including constant
-definition.
-
-\begin{lstlisting}[language=verilog,label= ,caption={FSM code in MetaHDL},captionpos=b,firstnumber=1,numbers=left]
-fsm cmdrx, clk, rst_n; 
-
-cm_pim_ack = 1'b0;
+grant = 1'b0;                 // prologue: default outputs
 
 IDLE: begin
-   if ( pim_cm_req ) begin
-      cm_pim_ack = 1'b1; 
-      goto DATA; 
-   end
-   else begin
-      goto IDLE; 
-   end
+  if (req) begin
+    grant = 1'b1;
+    goto BUSY;
+  end
+  else begin
+    goto IDLE;
+  end
 end
 
-DATA: begin
-   cm_pim_ack = 1'b1; 
-   if ( pim_cm_eof ) begin
-      cm_pim_ack = 1'b0; 
-      goto IDLE; 
-   end
-   else
-     begin
-        goto DATA; 
-     end
+BUSY: begin
+  grant = 1'b1;
+  if (done) begin
+    goto IDLE;
+  end
+  else begin
+    goto BUSY;
+  end
 end
 
 endfsm
 \end{lstlisting}
 
-\begin{lstlisting}[language=verilog,label= ,caption={FSM code generated in SystemVerilog},captionpos=b,firstnumber=1,numbers=left]
-// other declarations...
-const logic [1:0] DATA = 2'b10; 
-const logic [1:0] IDLE = 2'b01; 
-const int _DATA_ = 1; 
-const int _IDLE_ = 0;
+The combinational prologue before the first state holds default
+assignments.  Each state is an identifier followed by a colon and a
+statement; \texttt{goto} transfers to the named state and is only valid
+inside an FSM block.  For an FSM named \texttt{state\_ctrl} the compiler
+generates:
 
-// Sequential part of cmdrx
-always_ff @(posedge clk or negedge rst_n) 
-  if( ~rst_n) begin
-     cmdrx_cs <= IDLE; 
-  end 
-  else begin
-     cmdrx_cs <= cmdrx_ns;
-  end
+\begin{itemize}
+\item a one-hot state register \texttt{state\_ctrl\_cs} and a next-state register
+\texttt{state\_ctrl\_ns}, both as wide as the number of states;
+\item a one-hot constant per state (\texttt{IDLE}, \texttt{BUSY}, \ldots{}) and an index
+constant per state (\texttt{\_IDLE\_}, \texttt{\_BUSY\_}, \ldots{});
+\item an \texttt{always\_ff} that resets to the first state and loads the next
+state;
+\item an \texttt{always\_comb} with a \texttt{unique case (1'b1)} over the state bits and
+a default next-state value of \texttt{'x}.
+\end{itemize}
 
-// Combnational part of cmdrx 
-always_comb begin 
-   cm_pim_ack = 1'b0;
-   unique case ( 1'b1 ) 
-     cmdrx_cs[_IDLE_] : begin 
-        if ( pim_cm_req ) begin
-           cm_pim_ack = 1'b1; 
-           cmdrx_ns = DATA; 
-        end
-        else begin
-           cmdrx_ns = IDLE; 
-        end
-     end
+\texttt{fsm\_nc} generates only the combinational part; the designer writes the
+state registers manually.  The manual sequential block must follow the
+\texttt{fsm\_nc} block, because the state signals appear after the block.  The
+\texttt{relaxedfsm} EVAR selects whether dead or unreachable states are
+warnings (the default) or errors.
 
-     cmdrx_cs[_DATA_] : begin
-        cm_pim_ack = 1'b1; 
-        if ( pim_cm_eof ) begin
-           cm_pim_ack = 1'b0; 
-           cmdrx_ns = IDLE; 
-        end
-        else begin
-           cmdrx_ns = DATA; 
-        end
-     end
+\begin{lstlisting}[language=verilog,label= ,caption={Generated state machine},captionpos=b,firstnumber=1,numbers=left]
+const logic [1:0] IDLE = 2'b01;
+const logic [1:0] BUSY = 2'b10;
+const int         _IDLE_ = 0;
+const int         _BUSY_ = 1;
+logic [1:0]       state_ctrl_cs;
+logic [1:0]       state_ctrl_ns;
 
-     default: begin 
-        cmdrx_ns = 2'hX; 
-     end 
-   endcase
+always_ff @(posedge clk or negedge rst_n)
+  if (!rst_n)
+    state_ctrl_cs <= IDLE;
+  else
+    state_ctrl_cs <= state_ctrl_ns;
+
+always_comb begin
+  grant = 1'b0;
+  unique case (1'b1)
+    state_ctrl_cs[_IDLE_]: begin
+      if (req) begin
+        grant = 1'b1;
+        state_ctrl_ns = BUSY;
+      end
+      else
+        state_ctrl_ns = IDLE;
+    end
+    state_ctrl_cs[_BUSY_]: begin
+      grant = 1'b1;
+      if (done)
+        state_ctrl_ns = IDLE;
+      else
+        state_ctrl_ns = BUSY;
+    end
+    default: state_ctrl_ns = 2'hX;
+  endcase
 end
 \end{lstlisting}
 
-Difference between \texttt{fsm} and \texttt{fsm\_nc} is Verilog generated from
-\texttt{fsm\_nc} block will not contain the sequential block.  That means
-designers have to manually code the sequential block.  This is
-expecially designed for FSM with synchronous reset.  \textbf{Note} that the
-manual crafted sequential block \emph{must} come after the block, because
-and signals are only accessible after block is parsed.
-
 \section{Module Instantiation}
-\label{sec:org2674b28}
-SystemVerilog module instantiation syntax is extended in mhdl, BNF is
-shown in \hyperref[sec:orgbcbe461]{Formal Syntax}, start from non-terminal "inst\_block". Features
-of mhdl instantiation syntax are highlighted below:
+\label{sec:org965c69e}
+mhdl extends SystemVerilog instantiation so that the common cases need
+less typing.  The instance name and the connection list are optional,
+and connection rules can fill the list from port names.
 
 \begin{enumerate}
-\item Instance name is optional.  Default instance name created by
-prefixeding \texttt{x\_} on module named.
-\item Port connection is optional.  Default behavior is to connect ports to
-net with identical name.
-\item Prefix and/or Suffix connection rules are allowed in port
-connection (see example below).
-\item Regular expression connection rule is allowed in port connection
-(see example below).
+\item \texttt{module;} instantiates with the default instance name \texttt{x\_<module>}
+and connects every port to the net of the same name.
+\item An explicit instance name and named connections follow
+SystemVerilog.
+\item A prefix rule connects port \texttt{p} to \texttt{<prefix>p}; a suffix rule
+connects it to \texttt{p<suffix>}.
+\item A regular-expression rule rewrites the port name with \texttt{s///}.
+\item Connections may omit the dot (\texttt{port(expr)}), a bare \texttt{port} is the
+same-name connection, and the list may separate items with commas
+or semicolons.
 \end{enumerate}
 
-\begin{lstlisting}[language=verilog,label= ,caption={Module \texttt{moda} to be instantiated},captionpos=b,firstnumber=1,numbers=left,label={code:moda}]
-module moda
-  (input i1,
-   input i2, 
-   output o1, 
-   output [1:0] o2
-   );
-
-endmodule
+\begin{lstlisting}[language=verilog,label= ,caption={Instantiation forms},captionpos=b,firstnumber=1,numbers=left]
+ram u_ram;                                  // default name and connections
+ram u_bank (.addr(addr), .din(din), .we(we), .dout(dout));
+ram x_pref ( ram_ + );                      // port addr -> net ram_addr
+ram x_suff ( + _buf );                      // port addr -> net addr_buf
+ram x_map  ( "s/^ram_//" );                 // port ram_addr -> net addr
+ram u_flat ( addr(addr), .din(din), we; dout(dout) );
 \end{lstlisting}
 
-\autoref{code:inst_moda_mhdl} shows different connection rules.
-\autoref{code:inst_moda_v} is the generated SystemVerilog. 
+Parameters are overridden in the usual named form
+\texttt{module \#(.NAME(value)) inst (...);}; positional overrides are also
+accepted.  The compiler resolves the instantiated module through the
+search path (\texttt{-mb}, \texttt{-ib} and \texttt{-I}), so directions and widths are
+known and connection widths are traced into the wrapper.
 
-\begin{lstlisting}[language=verilog,label= ,caption={Instantiate moda in mhdl},captionpos=b,firstnumber=1,numbers=left,label={code:inst_moda_mhdl}]
-// simplest instantiation
-moda;
+An instance may be an array, with one or more dimensions; the array
+form is preserved in the generated source.  Interface instances are
+declared and connected explicitly:
 
-// prefix connection rule
-moda x1_moda ( x1_ +);
+\begin{lstlisting}[language=verilog,label= ,caption={Instance arrays and interfaces},captionpos=b,firstnumber=1,numbers=left]
+ram bank[1:0]       (.addr(addr), .din(din), .we(we), .dout(dout));
+ram quad[1:0][2:0]  (.addr(addr), .din(din), .we(we), .dout(dout));
 
-// suffix connection rule after prefix rule
-moda x2_moda ( x2_ + , 
-               + _22);
-
-// regexp connection rule
-moda x3_moda
-  ( "s/o/out/g", 
-    "s/i/in/g" );
+bus_if bus();
+dma u_dma (.bus(bus), .req(req), .ack(ack));
 \end{lstlisting}
 
+The default instance name is \texttt{x\_<module>}; repeated default names
+receive a numeric suffix (\texttt{x\_ram\_2}, \ldots{}) so the generated names stay
+unique.
 
-\begin{lstlisting}[language=verilog,label= ,caption={Instaniate \texttt{moda}},captionpos=b,firstnumber=1,numbers=left,label={code:inst_moda_v}]
-moda x_moda
-  (.i1 (i1),
-   .i2 (i2),
-   .o1 (o1),
-   .o2 (o2) );
+\section{Generate Constructs}
+\label{sec:org54e1a6d}
+Generate constructs follow SystemVerilog: a \texttt{generate ... endgenerate}
+region, \texttt{for} loops, \texttt{if} and \texttt{case} constructs, and \texttt{genvar}
+declarations.  mhdl members, including declarations, instances,
+ff/fsm blocks and nested generate constructs, may appear inside a
+generate block.
 
-moda x1_moda
-  ( .i1 (x1_i1),
-    .i2 (x1_i2),
-    .o1 (x1_o1),
-    .o2 (x1_o2) );
+A generate loop is part of the language semantics, not a textual macro
+loop.  The compiler keeps the loop and the genvar symbolic and emits
+them verbatim: the header \texttt{for (genvar lane = 0; ...) begin : g\_lane}
+is preserved, and a name written \texttt{lane\_bus} is emitted as \texttt{lane\_bus},
+never renamed to a constant form.  Widths that mention the genvar stay
+symbolic.  A signal declared inside the block belongs to that block
+instance, so every iteration owns a distinct net.
 
-moda x2_moda
-  ( .i1 (x2_i1_22),
-    .i2 (x2_i2_22),
-    .o1 (x2_o1_22),
-    .o2 (x2_o2_22) );
+\begin{lstlisting}[language=verilog,label= ,caption={Generate loop with local declarations},captionpos=b,firstnumber=1,numbers=left]
+for (genvar lane = 0; lane < 4; lane++) begin : g_lane
+  nonport [lane:0] lane_bus;
+  assign lane_bus = din[lane:0];
+  delay_cell u_cell (.din(lane_bus), .dout(lane_out));
+end
+\end{lstlisting}
 
-moda x3_moda
-  ( .i1 (in1),
-    .i2 (in2),
-    .o1 (out1),
-    .o2 (out2) );
+Constant conditions are resolved at compile time: a zero-trip loop
+emits nothing, a constant \texttt{if} emits only the taken branch, and a
+constant \texttt{case} emits only the matching item.  Conditions that depend
+on parameters remain symbolic and every branch is emitted.  The
+elaborator creates one copy of the block per iteration, so a
+module-level net driven inside the loop is driven once per iteration;
+the compiler reports the repeated drive as a multi-driver warning.
+Genvar-indexed slices drive different bits and do not trigger the
+warning, and loops with symbolic bounds stay silent because their
+iteration count is unknown.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Repeated drive of a module-level net},captionpos=b,firstnumber=1,numbers=left]
+output dup;
+
+for (genvar k = 0; k < 2; k++) begin : g_dup
+  assign dup = din[k];       // warning: net 'dup' has 2 drivers
+end
 \end{lstlisting}
 
 \section{Parameter Tracing}
-\label{sec:org972f3d1}
+\label{sec:orge4da278}
 mhdl enables designers to creates parameterized module in two ways:
 \begin{enumerate}
 \item Write parameterized module in MetaHDl from draft.
@@ -586,309 +661,256 @@ parameter SETB = 9;
 endmodule
 \end{lstlisting}
 
-\section{Optional Declaration}
-\label{sec:org4348cb9}
-Declaration in Verilog and SystemVerilog is mandatory, but in mhdl is
-optional.  \texttt{mhdlc} can automatcially infer width, port directions, and
-variable type from a well designed synthesizable RTL code.  But in
-some cases, designers want to constrain the inference results.  This can
-be done by declaration statements.  Usually, declaration is used in
-follow sceanrios:
 
-\begin{enumerate}
-\item Force port direction, such as
-\begin{lstlisting}[language=verilog,label= ,caption= ,captionpos=b,numbers=none]
-input a;
-output b;
-nonport c;
+\section{Raw Code and Compiler Commands}
+\label{sec:org1825dc1}
+\texttt{rawcode ... endrawcode} passes text through to the generated file
+unchanged.  It is intended for constructs that the compiler does not
+need to understand, such as technology primitives, attributes or
+vendor-specific declarations.  The text is not parsed by mhdl, so any
+syntax error is reported by the target tool.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Verbatim raw code},captionpos=b,firstnumber=1,numbers=left]
+rawcode
+  (* keep = "true" *) wire spare;
+endrawcode
 \end{lstlisting}
 
-\item 2 dimensional array, such as
-\begin{lstlisting}[language=verilog,label= ,caption= ,captionpos=b,numbers=none]
-reg [31:0] unpacked_a [15:0];
-reg [31:0] [7:0] packed_b;
-
-always_comb begin
-   // i will be declared by mhdlc
-   for (i=0; i<8; i++)
-     packed_b[i] = unpacked_a[i];
-end
-\end{lstlisting}
-\end{enumerate}
-
-\chapter{Preprocessor}
-\label{sec:orga49f1d8}
-Preprocessor helps designers to embed script-like code configuration
-directives into RTL code for reuse oriented designs.  Conventionally,
-designers are used to write one-time scripts (Perl/sed/awk/csh) to
-preprocess their RTL for using in different project.  This methodology
-is not clean enough.  Verification engineers have to create additional
-steps in Makefile to preprocess code.  mhdl preprocessor uses
-SystemVerilog style macro syntax, introduces more flow control
-directives that help designers perform conditional and repetitive
-configuration on RTL.
-
-In addition to conventional \texttt{`ifdef}, \texttt{`ifndef}, \texttt{`else}, \texttt{`define}
-and \texttt{`include} macro directives, introduces \texttt{`for}, \texttt{`if} and \texttt{`let}
-to enlarge the power of preprocessor (see following examples).
-
-\autoref{code:pp_arb} is a simple Round Robin Arbiter FSM implemented in
-with facilitating preprocessor.  This arbiter can respond to a
-configurable number of slaves, which is controlled by macro
-\texttt{SLV\_NUM}.  Once the code is finished, various arbiters can be
-generated by giving different values to \texttt{SLV\_NUM}.
-
-\begin{lstlisting}[language=verilog,label= ,caption={Configurable Arbiter in mhdl},captionpos=b,firstnumber=1,numbers=left,label={code:pp_arb}]
-fsm arb;
-
-`for (i=1; `i<=`SLV NUM; i++)
-slave_grnt_`i = 1'b0;
-`endfor
-
-`for (i=1; `i<=`SLV NUM; i++)
- `let j = `i + 1
-
- `if `i != `SLV NUM
-SLAVE_`i: begin
-   if ( slave_req_`i ) begin
-      slave_grnt_`i = 1'b1;
-      if ( slave_eof_`i ) begin
-         slave_grnt_`i = 1'b0;
-         goto SLAVE_`j;
-      end
-      else begin
-         goto SLAVE_`i;
-      end
-   end
-   else
-     goto SLAVE_`j;
-end
-
- `else
-SLAVE_`i: begin
-   if ( slave_req_`i ) begin
-      slave_grnt_`i = 1'b1;
-      if ( slave_eof_`i ) begin
-         slave_grnt_`i = 1'b0;
-         goto SLAVE_1;
-      end
-      else
-        goto SLAVE_`i;
-   end
-   else
-     goto SLAVE_1;
-end
- `endif
-`endfor
-endfsm
-\end{lstlisting}
-
-A \texttt{`for} directive is used to repetitively "write" code with slight
-difference.  Default values of FSM output are set within this block.
-
-Another \texttt{`for} directive to write slave handling code, one state for
-each slave.  Since it is a Round Robin arbiter, every states perform
-same task: grant slave access if has request, move to next slave when
-current one has no request or transaction is done, roll back to the
-first slave when a arbitration round finishes.  A \texttt{`if} block is used
-to check whether current state is for last slave.
-
-A \texttt{`let} directive is used to perform arithmetic operation and
-calculate value of \texttt{`j}, which is the number of next slave.
-
-\autoref{code:pp_arb_v} shows te SyntemVerilog generated with \texttt{SLV\_NUM=4}.
-
-\begin{lstlisting}[language=verilog,label= ,caption={Generated Arbiter in SystemVerilog code (SLV\_NUM=4)},captionpos=b,firstnumber=1,numbers=left,label={code:pp_arb_v}]
-module arbiter (
-                clock,
-                reset_n,
-                slave_eof_1,
-                slave_eof_2,
-                slave_eof_3,
-                slave_eof_4,
-                slave_grnt_1,
-                slave_grnt_2,
-                slave_grnt_3,
-                slave_grnt_4,
-                slave_req_1,
-                slave_req_2,
-                slave_req_3,
-                slave_req_4);
-
-
-   input clock;
-   input reset_n;
-   input slave_eof_1;
-   input slave_eof_2;
-   input slave_eof_3;
-   input slave_eof_4;
-   output slave_grnt_1;
-   output slave_grnt_2;
-   output slave_grnt_3;
-   output slave_grnt_4;
-   input  slave_req_1;
-   input  slave_req_2;
-   input  slave_req_3;
-   input  slave_req_4;
-
-   const logic [3:0] SLAVE_1 = 4'b0001;
-   const logic [3:0] SLAVE_2 = 4'b0010;
-   const logic [3:0] SLAVE_3 = 4'b0100;
-   const logic [3:0] SLAVE_4 = 4'b1000;
-   const int         _SLAVE_1_ = 0;
-   const int         _SLAVE_2_ = 1;
-   const int         _SLAVE_3_ = 2;
-   const int         _SLAVE_4_ = 3;
-   logic [3:0]       arb_cs;
-   logic [3:0]       arb_ns;
-   logic             clock;
-   logic             reset_n;
-   logic             slave_eof_1;
-   logic             slave_eof_2;
-   logic             slave_eof_3;
-   logic             slave_eof_4;
-   logic             slave_grnt_1;
-   logic             slave_grnt_2;
-   logic             slave_grnt_3;
-   logic             slave_grnt_4;
-   logic             slave_req_1;
-   logic             slave_req_2;
-   logic             slave_req_3;
-   logic             slave_req_4;
-
-   // Sequential part of FSM /tmp/xin_meng/mhdlc/test/arbiter.mhdl:1.0-42.5
-   // /tmp/xin_meng/mhdlc/test/arbiter.mhdl:1.0-42.5
-   always_ff @(posedge clock or negedge reset_n)
-     if (~reset_n) begin
-        arb_cs <= SLAVE_1;
-     end
-     else begin
-        arb_cs <= arb_ns;
-     end
-
-   // Combnational part of FSM /tmp/xin_meng/mhdlc/test/arbiter.mhdl:1.0-42.5
-   // /tmp/xin_meng/mhdlc/test/arbiter.mhdl:1.0-42.5
-   always_comb begin
-      slave_grnt_1 = 1'b0;
-      slave_grnt_2 = 1'b0;
-      slave_grnt_3 = 1'b0;
-      slave_grnt_4 = 1'b0;
-      unique case ( 1'b1 )
-        arb_cs[_SLAVE_1_] : begin
-           if ( slave_req_1 ) begin
-              slave_grnt_1 = 1'b1;
-              if ( slave_eof_1 ) begin
-                 slave_grnt_1 = 1'b0;
-                 arb_ns = SLAVE_2;
-              end
-              else begin
-                 arb_ns = SLAVE_1;
-              end
-           end
-           else begin
-              arb_ns = SLAVE_2;
-           end
-        end
-
-        arb_cs[_SLAVE_2_] : begin
-           if ( slave_req_2 ) begin
-              slave_grnt_2 = 1'b1;
-              if ( slave_eof_2 ) begin
-                 slave_grnt_2 = 1'b0;
-                 arb_ns = SLAVE_3;
-              end
-              else begin
-                 arb_ns = SLAVE_2;
-              end
-           end
-           else begin
-              arb_ns = SLAVE_3;
-           end
-        end
-
-        arb_cs[_SLAVE_3_] : begin
-           if ( slave_req_3 ) begin
-              slave_grnt_3 = 1'b1;
-              if ( slave_eof_3 ) begin
-                 slave_grnt_3 = 1'b0;
-                 arb_ns = SLAVE_4;
-              end
-              else begin
-                 arb_ns = SLAVE_3;
-              end
-           end
-           else begin
-              arb_ns = SLAVE_4;
-           end
-        end
-
-        arb_cs[_SLAVE_4_] : begin
-           if ( slave_req_4 ) begin
-              slave_grnt_4 = 1'b1;
-              if ( slave_eof_4 ) begin
-                 slave_grnt_4 = 1'b0;
-                 arb_ns = SLAVE_1;
-              end
-              else begin
-                 arb_ns = SLAVE_4;
-              end
-           end
-           else begin
-              arb_ns = SLAVE_1;
-           end
-        end
-
-        default: begin
-           arb_ns = 4'hX;
-        end
-      endcase
-   end
-
-
-endmodule   
-\end{lstlisting}
-
-
-
-\texttt{`let} directive supports following functions:
+Three commands control the compiler from the source:
 
 \begin{itemize}
-\item Numeric operators: addition (\texttt{+}), subtraction (\texttt{-}), multiplication
-(\texttt{*}), division (\texttt{/}), modulus (\texttt{\%}), power (\texttt{**}).
-
-\item Logical operators: logical AND (\texttt{\&\&}), logical OR (\texttt{||}), logical
-NOT (\texttt{!}).
-
-\item Bit operators: bitwise XOR (\texttt{\textasciicircum{}}), bitwise AND (\texttt{\&}), bitwise OR (\texttt{|}),
-shift right (\texttt{>{}>{}}), shift left (\texttt{<{}<{}}).
-
-\item Functions: log 2 (\texttt{LOG2()}), round up (\texttt{CEIL()}), round down (\texttt{FLOOR()}),
-round to nearest value (\texttt{ROUND()}), max of two numbers (\texttt{MAX()}), min of
-two numbers (\texttt{MIN()}), odd (\texttt{ODD()}), even (\texttt{EVEN()}), absolute value
-(\texttt{ABS()}).
+\item \texttt{metahdl message "text";} prints a message on stderr while compiling;
+\item \texttt{metahdl exit;} stops compilation with exit code 1;
+\item \texttt{metahdl parse "text";} parses the string as mhdl source and splices
+its members into the module body at that position.  Macros and
+include paths of the containing file apply inside the injected text.
 \end{itemize}
 
-\begin{lstlisting}[language=verilog,label= ,caption={\texttt{`let} usage examples},captionpos=b,firstnumber=1,numbers=left]
-`define x 2
+\begin{lstlisting}[language=verilog,label= ,caption={Compiler commands},captionpos=b,firstnumber=1,numbers=left]
+`if WIDTH > 64
+metahdl message "width exceeds the supported range";
+metahdl exit;
+`endif
 
-// NOTE `let need "="
-`let y = `x ** 10 // now `y is 1024
-
-`let z = LOG2(`y) // `z is 10
-`let a = LOG2(`z) // `a is 3.321928
-`let c = CEIL(`a) // `c is 4
-`let f = FLOOR(`a) // `f is 3
-`let r = ROUND(`a) // `r is 3
-
-
-// we can concatenate macro value with other strings
-// using "::" operator
-assign cat_`f::k = 1'b0; // expand to ``assign cat_3k = 1'b0;''
-assign cat_`fk = 1'b0; // Error!! macro ``fk'' is not defined
+metahdl parse "nonport spare; assign spare = din[0];";
 \end{lstlisting}
 
+Variable assignments (\texttt{metahdl name = value}, \texttt{metahdl + var},
+\texttt{metahdl - var}) and the full control variable list are described in
+\hyperref[sec:org0c81e61]{User Control}.
+
+\chapter{Preprocessor}
+\label{sec:org7b704bb}
+The preprocessor runs before the parser.  It works on one line at a
+time: it handles directives, expands macros and MetaHDL variables, and
+selects the source text that survives conditional compilation.  The
+result is the token stream that the parser sees.  Directives may appear
+anywhere in a file, but a directive occupies one line unless it is
+continued by a backslash or it is part of a macro body.
+
+Standard SystemVerilog directives are accepted with their usual
+meaning: \texttt{`define}, \texttt{`undef}, \texttt{`undefineall}, \texttt{`include}, \texttt{`ifdef},
+\texttt{`ifndef}, \texttt{`elsif}, \texttt{`else}, \texttt{`endif}, \texttt{`line}, \texttt{`timescale},
+\texttt{`default\_nettype}, \texttt{`resetall}, \texttt{`celldefine}, \texttt{`endcelldefine},
+\texttt{`begin\_keywords}, \texttt{`end\_keywords}, \texttt{`pragma}, \texttt{`unconnected\_drive} and
+\texttt{`nounconnected\_drive}.  The protected-envelope directives are accepted
+and ignored.  MetaHDL adds integer variables, \texttt{`let}, \texttt{`if}, \texttt{`for},
+\texttt{`foreach}, \texttt{`while} and \texttt{`switch}.
+
+\section{Macros and Includes}
+\label{sec:org65a99d8}
+A macro is defined with \texttt{`define} and used as \texttt{`name}; function-like
+macros take arguments in the SystemVerilog form.  \texttt{`undef} removes one
+macro, \texttt{`undefineall} removes every macro, and \texttt{`include} searches the
+include path: the \texttt{-I} directories in command-line order, then the
+\texttt{-mb} and \texttt{-ib} trees with all their subdirectories, then the
+directories listed in \texttt{METAHDL\_SEARCH\_PATH}.  Macros may also be
+defined from the command line with \texttt{-D}.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Macros and include},captionpos=b,firstnumber=1,numbers=left]
+`define WIDTH 8
+`define MAX(a, b) (((a) > (b)) ? (a) : (b))
+
+`include "defs.vh"
+
+input [`WIDTH-1:0] din;
+assign dout = `MAX(din, `WIDTH'd0);
+\end{lstlisting}
+
+\section{Conditional Compilation}
+\label{sec:org0862f76}
+\texttt{`ifdef}, \texttt{`ifndef}, \texttt{`elsif}, \texttt{`else} and \texttt{`endif} select source text
+from macro definitions, exactly as in SystemVerilog.  MetaHDL adds
+\texttt{`if} for expression conditions.  Its branch is taken when the integer
+part of the expression is non-zero; the \texttt{`else} branch is optional and
+there is no \texttt{`elsif} form.  Standard \texttt{`ifdef} chains nest normally
+inside either form.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Conditional compilation},captionpos=b,firstnumber=1,numbers=left]
+`ifdef FAST
+  nonport mode;
+  assign mode = 1'b1;
+`elsif LOW_POWER
+  nonport mode;
+  assign mode = 1'b0;
+`else
+  `include "mode_default.mhdl"
+`endif
+
+`let WIDTH = `WIDTH_DEFAULT * 2
+`if `WIDTH > 64
+metahdl message "width exceeds 64";
+`else
+nonport [7:0] narrow;
+`endif
+\end{lstlisting}
+
+\section{MetaHDL Variables}
+\label{sec:orga194958}
+\texttt{`let} declares an integer or real variable:
+\texttt{`let name = expression}.  A trailing semicolon is optional.  The
+variable is referenced as \texttt{`name} and expands to its numeric value.
+In ordinary source text a \texttt{`name} token is first resolved as a
+\texttt{`define} macro; if no macro matches, it expands as a MetaHDL
+variable.  Variable names may also be written without the leading
+backtick inside directive headers and expressions.
+
+\begin{lstlisting}[language=verilog,label= ,caption={`let and the expression functions},captionpos=b,firstnumber=1,numbers=left]
+`let WIDTH  = 8
+`let LANES  = LOG2(16)
+`let HALF   = ROUND(`WIDTH / 2.0)
+`let MSB    = MAX(`WIDTH - 1, 0)
+`let IS_ODD = ODD(`WIDTH)
+
+input [`WIDTH-1:0] din;
+assign msb_bit = din[`MSB];
+\end{lstlisting}
+
+The directive expression language accepts:
+
+\begin{itemize}
+\item decimal integer literals and real literals, with optional \texttt{\_}
+separators inside digits;
+\item identifiers naming a \texttt{`define} macro or a MetaHDL variable;
+\item parentheses for grouping;
+\item unary plus (\texttt{+}), minus (\texttt{-}), logical NOT (\texttt{!}) and bitwise
+complement;
+\item binary \texttt{**}, \texttt{*}, \texttt{/}, \texttt{\%}, \texttt{+}, \texttt{-}, \texttt{<{}<{}}, \texttt{>{}>{}}, \texttt{<}, \texttt{<=}, \texttt{>},
+\texttt{>=}, \texttt{==}, \texttt{!=}, \texttt{\&}, \texttt{\textasciicircum{}}, \texttt{|}, \texttt{\&\&} and \texttt{||};
+\item the functions \texttt{LOG2(x)}, \texttt{CEIL(x)}, \texttt{FLOOR(x)}, \texttt{ROUND(x)},
+\texttt{MAX(a, b)}, \texttt{MIN(a, b)}, \texttt{ABS(x)}, \texttt{ODD(x)} and \texttt{EVEN(x)}.
+\end{itemize}
+
+Division and modulo by zero, \texttt{LOG2} of a non-positive value, an
+undefined name, a function called with the wrong number of arguments
+and an expression that cannot be parsed are reported as errors.
+Integral results print without a fractional part; other results print
+six fractional digits.  Macro expansion depth is limited to 16 levels.
+
+\section{Repeat Directives}
+\label{sec:org1e44044}
+\texttt{`for} repeats a region of source:
+\texttt{`for (variable = init; condition; step) ... `endfor}.  The variable
+is assigned before the first iteration, the condition is checked before
+every iteration and the step is applied after it.  The step may be
+\texttt{++}, \texttt{-{}-{}}, \texttt{+= expression}, \texttt{-= expression} or \texttt{= expression}.
+
+\begin{lstlisting}[language=verilog,label= ,caption={`for builds parameterized signal groups},captionpos=b,firstnumber=1,numbers=left]
+`let LANES = 4
+`let LAST  = `LANES - 1
+
+`for (i = 0; i <= `LAST; i += 1)
+  assign lane_sum_`i = din[`i*8 +: 8];
+`endfor
+\end{lstlisting}
+
+\texttt{`foreach} iterates over a list of values:
+\texttt{`foreach variable (value, value, ...) ... `endfor}.  A value is a
+token sequence, so it may be a number or a symbolic name such as
+\texttt{byte} or \texttt{word}.  The body is replayed once per value and the
+variable is replaced textually, both as a bare identifier and as a backticked reference.  The
+loop variable keeps its last value after the loop.
+
+\begin{lstlisting}[language=verilog,label= ,caption={`foreach over a value list},captionpos=b,firstnumber=1,numbers=left]
+`foreach T (byte, word, dword)
+  assign port_`T::_valid = valid_`T;
+`endfor
+\end{lstlisting}
+
+\texttt{`while} repeats while its condition is true:
+\texttt{`while (condition) ... `endwhile}.  The condition is re-evaluated
+before every iteration.
+
+\begin{lstlisting}[language=verilog,label= ,caption={`while with a `let counter},captionpos=b,firstnumber=1,numbers=left]
+`let n = 3
+`while (`n > 0)
+  localparam STAGE_`n = `n;
+  `let n = `n - 1
+`endwhile
+\end{lstlisting}
+
+\texttt{`for} and \texttt{`foreach} share the \texttt{`endfor} terminator; \texttt{`while} ends
+with \texttt{`endwhile}.  Loops can be nested and can contain conditionals;
+the collector counts nested openers, so an inner terminator never
+closes the outer loop.  A single loop may run at most 1,000,000
+iterations; exceeding the limit is an error.
+
+\section{Switch Directive}
+\label{sec:orgace5d2b}
+\texttt{`switch (expression) ... `endswitch} selects one group of source
+lines.  The body consists of \texttt{`case} labels, an optional \texttt{`default}
+label and \texttt{`breaksw} separators.  A \texttt{`case} label lists one or more
+comma-separated values and an optional colon.  The first matching
+\texttt{`case} is selected; if none matches, the \texttt{`default} group is selected.
+Selected code continues through following items until a \texttt{`breaksw} is
+reached, so consecutive labels share one group.  \texttt{`breaksw} outside a
+switch is an error.  Label expressions are evaluated with the current
+variables.
+
+\begin{lstlisting}[language=verilog,label= ,caption={`switch selects an implementation},captionpos=b,firstnumber=1,numbers=left]
+`switch (`MODE)
+`case 0
+  assign dout = din;
+`breaksw
+`case 1, 2
+  assign dout = din >> 1;
+`breaksw
+`default
+  assign dout = '0;
+`breaksw
+`endswitch
+\end{lstlisting}
+
+\section{Token Concatenation}
+\label{sec:org767aebd}
+MetaHDL keeps the legacy \texttt{::} concatenation operator.  An unescaped
+\texttt{::} between a token produced by a macro or variable expansion (or by
+an earlier paste) and the following token concatenates the two into one
+token; a plain \texttt{pkg::name} is left alone because \texttt{pkg} was not
+expanded.  \texttt{\textbackslash{}::} is the escaped literal \texttt{::} and never concatenates.
+Adjacent text is also pasted when a macro expansion touches an
+identifier and the result is a single token.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Concatenating an expansion with `::},captionpos=b,firstnumber=1,numbers=left]
+`let idx = 1
+
+output y_`idx::_out;                 // y_1_out
+assign y_`idx::_out = din[3:0];
+\end{lstlisting}
+
+\section{Limits and Diagnostics}
+\label{sec:org91c7048}
+MetaHDL directives are recognized only at the beginning of a line; a
+\texttt{`name} elsewhere in the line is a macro or variable expansion.  Loop
+and switch bodies are collected lexically, so a directive terminator
+inside a disabled \texttt{`ifdef} branch still counts as a terminator.
+Expansion depth is limited to 16 and each loop to 1,000,000
+iterations.  Malformed headers, missing terminators, unbalanced
+\texttt{`case}, \texttt{`default} or \texttt{`breaksw} tokens, and invalid expressions are
+reported with the source location of the directive.
+
 \chapter{User Control}
-\label{sec:org17bead1}
+\label{sec:org0c81e61}
 mhdl provides control syntax start with keyword \texttt{metahdl}, which
 interfaces with and controls the runtime behavior of compiler.
 Designers' controls are passed to compiler via variable assignments
@@ -917,7 +939,7 @@ compiler treat sections differently.  So the minimum granularity of
 EVAR is section divided by EVAR assignments.
 
 \section{Variable List}
-\label{sec:orge6b7b18}
+\label{sec:org6130e35}
 Following is the complete list of all compiler variables can be assigned
 by user control syntax, variable type (boolean or string) and variable
 scope (MVAR or EVAR) are listed with variable name.
@@ -954,7 +976,7 @@ exitonlintwarning & EVAR & boolean & false & Warning from port validation, multi
 
 
 \section{Example}
-\label{sec:org7f63deb}
+\label{sec:orgd656d7c}
 demonstrates user control syntax with code configuration.
 
 \begin{itemize}
@@ -1016,41 +1038,189 @@ endff
 
 
 \chapter{Compiler Usage}
-\label{sec:org32ec4ba}
-\section{Command Line Options}
-\label{sec:orgcd94bb9}
-\texttt{mhdlc} command line is listed below:
+\label{sec:org18c4e3a}
+\texttt{slang-mhdlc} is the compiler executable.  It has two working modes:
+compiler mode translates MetaHDL sources to SystemVerilog or Verilog,
+and design-analysis mode hands the command line to the Python netlist
+analysis package.
+
+\section{Working Modes}
+\label{sec:org8e78868}
 \begin{verbatim}
-% mhdlc <options> mhdl_file [mhdl_file mhdl_file ...]
+slang-mhdlc [options] file [file ...]
+slang-mhdlc design-analysis-mode [--python PATH] [args ...]
 \end{verbatim}
 
-Command line captions are case sensitive, which means \texttt{-p} and \texttt{-P}
-are different.  Major options are listed below:
+Compiler mode is the default.  It requires a MetaHDL base directory
+(\texttt{-mb}), compiles every \texttt{.mhdl} input and loads explicit \texttt{.v} / \texttt{.sv}
+inputs as IP modules.  Design-analysis mode is selected by the literal
+first argument \texttt{design-analysis-mode}; it replaces the process with
+\texttt{<python> -m slang\_mhdlc\_py} and passes every remaining argument
+through.
 
-\begin{enumerate}
-\item \texttt{-I} Specify single search path for \texttt{mhdlc} to look for \texttt{`include}
-files.
+\section{Compiler Mode}
+\label{sec:org74f2d3b}
+The compiler mode command line is:
 
-\item \texttt{-o} Specify output base directory for generated files.  mhdl source
-directory structure is mirrored under it.
+\begin{verbatim}
+slang-mhdlc [options] file [file ...]
+\end{verbatim}
 
-\item \texttt{-D} Define macro from command line. e.g., \texttt{-DCMD\_EN} defines a
-macro named \texttt{CMD\_EN}, \texttt{-DSLV\_NUM=4} defines a macro \texttt{SLV\_NUM} with
-\texttt{4} as its value.
+At least one input file or file list must be given, and \texttt{-mb} must be
+specified exactly once.  File names may be given directly or listed in
+a file passed with \texttt{-f}; listed files are one per line, and blank
+lines and lines starting with \texttt{\#} are ignored.  Inputs ending in
+\texttt{.mhdl} are compiled; inputs ending in \texttt{.v} or \texttt{.sv} are parsed as IP
+and are available for instantiation.  Any other extension is an
+error.
 
-\item \texttt{-mb} specify mhdl source base directory.  All mhdl files are
-searched recursively from this directory.  \texttt{-mb} can only be
-specified once, multiple values are not allowed.
+Generated files are written under the \texttt{-o} directory (default the
+current directory), mirroring the source directory structure below
+\texttt{-mb}.  The output file name comes from the source file name; the
+module name inside the generated file comes from the \texttt{modname} control
+variable or the file base name.  The compiler exits with status 0 on
+success, 1 when an error, a fatal warning or \texttt{metahdl exit} stopped the
+run, and 2 for a command-line usage error.
 
-\item \texttt{-ib} specify IP base directories, which contain existing verilog
-designs.  Multiple \texttt{-ib} can be spcified at command line.
-\end{enumerate}
+The recognized options are listed below.  Options are case sensitive;
+\texttt{-l} and \texttt{-L} are different options.
 
-All other text in command line and does not start with "-" are
-considered to be file names to be processed.
+\begin{longtable}{|l|l|p{.62\textwidth}|}
+\hline
+\rowcolor{ThemeColor}\tableheader{Option} & \tableheader{Argument} & \tableheader{Description}\\[0pt]
+\hline
+\endfirsthead
+\multicolumn{3}{l}{Continued from previous page} \\[0pt]
+\hline
+
+\rowcolor{ThemeColor}\tableheader{Option} & \tableheader{Argument} & \tableheader{Description }\\[0pt]
+
+\hline
+\endhead
+\hline\multicolumn{3}{r}{Continued on next page} \\
+\endfoot
+\endlastfoot
+\hline
+\texttt{-I} & directory & Add one MetaHDL/SystemVerilog include search path.\\[0pt]
+\texttt{-mb} & directory & MetaHDL base directory; all subdirectories are searched. May be given only once.\\[0pt]
+\texttt{-ib} & directory & IP base directory; all subdirectories are searched. May be repeated.\\[0pt]
+\texttt{-D} & name[=value] & Define a preprocessor macro, as in GCC or VCS. Can be repeated.\\[0pt]
+\texttt{-f} & file & Read additional input paths from a file list.\\[0pt]
+\texttt{-o} & directory & Output base directory (default: current directory).\\[0pt]
+\texttt{-l} & file & Append the interface summary of loaded IP modules to a log file.\\[0pt]
+\texttt{-C} &  & Copy every \texttt{.v} / \texttt{.sv} source touched by the compiler into the output tree.\\[0pt]
+\texttt{-CL} &  & Emit source line directives that map generated code back to the .mhdl source.\\[0pt]
+\texttt{-L} &  & Do not emit source line directives; overrides \texttt{-CL}.\\[0pt]
+\texttt{-F} &  & Fast dependency resolving: the first matching module source wins.\\[0pt]
+\texttt{-E} &  & Accepted for compatibility; currently has no effect.\\[0pt]
+\texttt{-d} & phase & Accepted for compatibility (\texttt{pp}, \texttt{parse}, \texttt{infer}, \texttt{emit}); no effect.\\[0pt]
+\texttt{-verilog} &  & Generate Verilog-2001 instead of SystemVerilog.\\[0pt]
+\texttt{-{}-{}propagate-case-modifier} &  & Keep \texttt{unique} / \texttt{priority} case modifiers in Verilog output (default).\\[0pt]
+\texttt{-{}-{}macro-case-modifier} &  & Wrap \texttt{unique} / \texttt{priority} case statements in an \texttt{ifdef USE\_UNIQUE} block.\\[0pt]
+\texttt{-{}-{}eliminate-case-modifier} &  & Remove \texttt{unique} / \texttt{priority} case modifiers from Verilog output.\\[0pt]
+\texttt{-{}-{}force-width-output} &  & Attach an explicit range to every generated signal, even when the source omits it.\\[0pt]
+\texttt{-{}-{}preserve-postpp-file} &  & Write the post-preprocessed source as \texttt{<source>.postpp} next to the output.\\[0pt]
+\texttt{-{}-{}no-sanity-check} & name & Disable the named sanity check. Accepted for compatibility; currently no effect.\\[0pt]
+\texttt{+dump2D+} &  & Accepted for compatibility; currently has no effect.\\[0pt]
+\texttt{-env} &  & Print the values of \texttt{METAHDL\_SEARCH\_PATH} and \texttt{METAHDL\_OUTPUT\_PATH}.\\[0pt]
+\texttt{-{}-{}version} &  & Print the compiler version.\\[0pt]
+\texttt{-h} &  & Print the usage message.\\[0pt]
+\hline
+\end{longtable}
+
+The log file name may be attached to the option (\texttt{-lcompile.log}) or
+passed as the next argument.  The preprocessor include path is built in a
+fixed order: the \texttt{-I}
+directories in command-line order, then the \texttt{-mb} tree and every \texttt{-ib}
+tree with all their subdirectories (sorted), then the directories in
+the \texttt{METAHDL\_SEARCH\_PATH} environment variable (space separated).
+Invalid directories in that variable produce a warning and are
+skipped.  The \texttt{-env} option displays the environment variables that
+the legacy compiler used; \texttt{METAHDL\_OUTPUT\_PATH} is reported but the
+output directory is selected by \texttt{-o}.
+
+\begin{lstlisting}[language=csh,label= ,caption={Compiler mode examples},captionpos=b,firstnumber=1,numbers=left]
+# Compile one module from the rtl tree into build/
+slang-mhdlc -mb rtl -o build rtl/top.mhdl
+
+# Compile a whole file list with IP libraries and macros
+slang-mhdlc -mb rtl -ib ip -I include -D FPGA -o build -f files.lst
+
+# Generate Verilog-2001 with case modifiers removed
+slang-mhdlc -mb rtl -o build -verilog --eliminate-case-modifier rtl/top.mhdl
+
+# Keep `line directives so tool messages point at the .mhdl source
+slang-mhdlc -mb rtl -o build -CL rtl/top.mhdl
+\end{lstlisting}
+
+\section{Design Analysis Mode}
+\label{sec:orgeb091eb}
+Design-analysis mode is a launcher for the Python package shipped with
+slang-mhdlc.  The package builds a netlist once and answers repeated
+queries from an interactive shell or an NDJSON server.
+
+\begin{verbatim}
+slang-mhdlc design-analysis-mode [--python PATH] <python arguments ...>
+\end{verbatim}
+
+The \texttt{-{}-{}python} option selects the interpreter.  Without it, the
+\texttt{SLANG\_MHDLC\_PYTHON} environment variable is used, and when that is
+unset the launcher uses \texttt{python3}.  The launcher executes
+
+\begin{verbatim}
+<python> -m slang_mhdlc_py <python arguments ...>
+\end{verbatim}
+
+and its exit status is the exit status of the Python process; a
+failure to start the interpreter exits with status 127.  The Python
+arguments are the package's own command line:
+
+\begin{longtable}{|l|p{.68\textwidth}|}
+\hline
+\rowcolor{ThemeColor}\tableheader{Argument} & \tableheader{Description}\\[0pt]
+\hline
+\endfirsthead
+\multicolumn{2}{l}{Continued from previous page} \\[0pt]
+\hline
+
+\rowcolor{ThemeColor}\tableheader{Argument} & \tableheader{Description }\\[0pt]
+
+\hline
+\endhead
+\hline\multicolumn{2}{r}{Continued on next page} \\
+\endfoot
+\endlastfoot
+\hline
+compile arguments & SystemVerilog files and slang driver options (file lists, \texttt{+define}, \texttt{+incdir+}, \texttt{-j} / \texttt{-{}-{}threads}, \ldots{}).\\[0pt]
+\texttt{-{}-{}interactive} & After the build, open a local REPL over the design session.\\[0pt]
+\texttt{-{}-{}plain} & Use the plain Python REPL instead of IPython.\\[0pt]
+\texttt{-{}-{}history} file & Readline history file for the interactive shell.\\[0pt]
+\texttt{-{}-{}server} & Serve queries over an NDJSON socket instead of a REPL.\\[0pt]
+\texttt{-{}-{}socket} path & Unix socket path for \texttt{-{}-{}server} or \texttt{-{}-{}attach}.\\[0pt]
+\texttt{-{}-{}listen} host:port & Additionally listen on a TCP address.\\[0pt]
+\texttt{-{}-{}allow-eval} & Allow arbitrary evaluation requests on the server.\\[0pt]
+\texttt{-{}-{}attach} path & Attach to a running server, interactively or for one method call.\\[0pt]
+\texttt{-{}-{}load-netlist} file & Load a serialized netlist instead of rebuilding from source.\\[0pt]
+\texttt{-{}-{}black-box} name & Treat the module as a black box. Can be repeated.\\[0pt]
+\texttt{-{}-{}no-resolve-assign-bits} & Disable assign-bit resolution in the netlist.\\[0pt]
+\texttt{-{}-{}no-prop-cuts-across-ports} & Disable propagation cuts across ports.\\[0pt]
+\texttt{-{}-{}expand-operations} & Expand operations into primitive nodes.\\[0pt]
+\hline
+\end{longtable}
+
+\begin{lstlisting}[language=csh,label= ,caption={Design-analysis mode examples},captionpos=b,firstnumber=1,numbers=left]
+# Build a design and open an interactive REPL
+slang-mhdlc design-analysis-mode -f files.lst --interactive
+
+# Run the NDJSON server on a Unix socket
+slang-mhdlc design-analysis-mode top.sv --server --socket /tmp/netlist.sock
+
+# Call one method on the running server
+slang-mhdlc design-analysis-mode --attach /tmp/netlist.sock status
+\end{lstlisting}
 
 \section{For VPerl Designers}
-\label{sec:orgd4e6ee2}
+\label{sec:orgff582ec}
 \begin{enumerate}
 \item \texttt{\&Depend} is no longer needed since automatically resolves
 dependency.
@@ -1074,6 +1244,6 @@ connect syntax.
 
 
 \chapter{Formal Syntax}
-\label{sec:orgbcbe461}
+\label{sec:orge58c1a5}
 \input{formal_syntax.tex}
 \end{document}

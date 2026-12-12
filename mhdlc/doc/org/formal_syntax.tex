@@ -1,20 +1,196 @@
-The formal syntax of MetaHDL is described using Backus-Naur Form (BNF). 
-The conventions used are:
+The formal syntax is described using Backus-Naur Form (BNF).  The
+conventions used are:
 \begin{itemize}
-\item Keywords are in lower case \textcolor{red}{red} text.
-\item Punctuation are in \textcolor{red}{red} text.
-\item A vertical bar ``$|$'' separates alternatives. 
-\item UPPER case \textcolor{red}{red} text are tokens from lexer.
+\item Terminals (keywords and punctuation) are in \textcolor{red}{red} text.
+\item A vertical bar \texttt{|} separates alternatives.
+\item Square brackets \texttt{[ ]} mark optional items; braces
+      \texttt{\{ \}} mark zero or more repetitions.
+\item Plain text are non-terminals.
 \end{itemize}
-\rule{130mm}{1pt}\\[1cm]
+The grammar has two layers.  The first layer is the MetaHDL dialect: the
+implicit module body of a \texttt{.mhdl} file and the code blocks that
+MetaHDL adds to SystemVerilog.  The second layer is the complete
+SystemVerilog grammar implemented by the syntax front end; the dialect
+layer refers to it for expressions, statements, data types, declarations
+and attributes.
 
-%% \parbox{130mm}{
-%% NOTE: UPPER case texts in \textcolor{red}{red} are tokens from lexer; 
-%% lower case texts in \textcolor{red}{red} are keywords; 
-%% punctuations are also in \textcolor{red}{red};
-%% other texts are non-terminals.}\\
+\section{MetaHDL dialect grammar}
+
+A \texttt{.mhdl} file contains exactly one implicit module body: there is
+no \texttt{module} header, no \texttt{endmodule}, and the module name is
+the file base name (or the \texttt{modname} control variable).  The body
+is the repetition of \texttt{metahdl\_member}, which includes ordinary
+SystemVerilog members (formal part two) and the MetaHDL code blocks,
+declarations and commands listed here.
 
 \begin{small}
-  \input{BNF.tex}
+\raggedright
+
+\vspace{0.35em}
+\noindent
+metahdl\_source $::=$
+\hspace*{1ex}\textcolor{red}{\{} metahdl\_member \textcolor{red}{\}}\par
+
+\vspace{0.35em}
+\noindent
+metahdl\_member $::=$
+\hspace*{1ex}ff\_block\par
+\hspace*{4ex}$|$ fsm\_block\par
+\hspace*{4ex}$|$ nonport\_declaration\par
+\hspace*{4ex}$|$ force\_port\_declaration\par
+\hspace*{4ex}$|$ metahdl\_instance\par
+\hspace*{4ex}$|$ generate\_region\par
+\hspace*{4ex}$|$ loop\_generate\_construct\par
+\hspace*{4ex}$|$ if\_generate\_construct\par
+\hspace*{4ex}$|$ case\_generate\_construct\par
+\hspace*{4ex}$|$ rawcode\_block\par
+\hspace*{4ex}$|$ metahdl\_command\par
+\hspace*{4ex}$|$ module\_item\par
+
+\vspace{0.35em}
+\noindent
+nonport\_declaration $::=$
+\hspace*{1ex}\textbf{\textcolor{red}{nonport}} \textcolor{red}{[} packed\_dimension \textcolor{red}{\{} packed\_dimension \textcolor{red}{\}} \textcolor{red}{]} identifier \textcolor{red}{;}\par
+
+\vspace{0.35em}
+\noindent
+force\_port\_declaration $::=$
+\hspace*{1ex}\textbf{\textcolor{red}{force}} port\_declaration\par
+
+\vspace{0.35em}
+\noindent
+ff\_block $::=$
+\hspace*{1ex}\textbf{\textcolor{red}{ff}} \textcolor{red}{[} clock\_identifier \textcolor{red}{[} \textcolor{red}{,} reset\_identifier \textcolor{red}{]} \textcolor{red}{]} \textcolor{red}{;}\par
+\hspace*{4ex}\textcolor{red}{\{} ff\_item \textcolor{red}{\}} \textbf{\textcolor{red}{endff}}\par
+
+\vspace{0.35em}
+\noindent
+ff\_item $::=$
+\hspace*{1ex}expression \textcolor{red}{,} expression \textcolor{red}{[} \textcolor{red}{,} expression \textcolor{red}{]} \textcolor{red}{;}\par
+
+\vspace{0.35em}
+\noindent
+fsm\_block $::=$
+\hspace*{1ex}\textcolor{red}{(} \textbf{\textcolor{red}{fsm}} $|$ \textbf{\textcolor{red}{fsm\_nc}} \textcolor{red}{)} fsm\_identifier \textcolor{red}{[} \textcolor{red}{,} clock\_identifier \textcolor{red}{[} \textcolor{red}{,} reset\_identifier \textcolor{red}{]} \textcolor{red}{]} \textcolor{red}{;}\par
+\hspace*{4ex}\textcolor{red}{\{} metahdl\_statement \textcolor{red}{\}} \textcolor{red}{\{} fsm\_state \textcolor{red}{\}} \textbf{\textcolor{red}{endfsm}}\par
+
+\vspace{0.35em}
+\noindent
+fsm\_state $::=$
+\hspace*{1ex}state\_identifier \textcolor{red}{:} metahdl\_statement\par
+
+\vspace{0.35em}
+\noindent
+metahdl\_statement $::=$
+\hspace*{1ex}statement\par
+\hspace*{4ex}$|$ goto\_statement\par
+
+\vspace{0.35em}
+\noindent
+goto\_statement $::=$
+\hspace*{1ex}\textbf{\textcolor{red}{goto}} state\_identifier \textcolor{red}{;}\par
+
+\vspace{0.35em}
+\noindent
+metahdl\_instance $::=$
+\hspace*{1ex}module\_identifier \textcolor{red}{[} parameter\_value\_assignment \textcolor{red}{]} \textcolor{red}{[} instance\_identifier \textcolor{red}{]}\par
+\hspace*{4ex}\textcolor{red}{[} \textcolor{red}{(} \textcolor{red}{[} connection\_item \textcolor{red}{\{} connection\_separator connection\_item \textcolor{red}{\}} \textcolor{red}{[} connection\_separator \textcolor{red}{]} \textcolor{red}{]} \textcolor{red}{)} \textcolor{red}{]} \textcolor{red}{;}\par
+
+\vspace{0.35em}
+\noindent
+connection\_separator $::=$
+\hspace*{1ex}\textcolor{red}{,}\par
+\hspace*{4ex}$|$ \textcolor{red}{;}\par
+
+\vspace{0.35em}
+\noindent
+connection\_item $::=$
+\hspace*{1ex}\textcolor{red}{.} port\_identifier \textcolor{red}{(} \textcolor{red}{[} expression \textcolor{red}{]} \textcolor{red}{)}\par
+\hspace*{4ex}$|$ port\_identifier \textcolor{red}{(} \textcolor{red}{[} expression \textcolor{red}{]} \textcolor{red}{)}\par
+\hspace*{4ex}$|$ port\_identifier\par
+\hspace*{4ex}$|$ prefix\_identifier \textcolor{red}{+}\par
+\hspace*{4ex}$|$ \textcolor{red}{+} suffix\_identifier\par
+\hspace*{4ex}$|$ string\_literal\par
+
+\vspace{0.35em}
+\noindent
+generate\_block $::=$
+\hspace*{1ex}\textbf{\textcolor{red}{begin}} \textcolor{red}{[} \textcolor{red}{:} generate\_block\_identifier \textcolor{red}{]} \textcolor{red}{\{} metahdl\_member \textcolor{red}{\}} \textbf{\textcolor{red}{end}}\par
+\hspace*{4ex}$|$ metahdl\_member\par
+
+\vspace{0.35em}
+\noindent
+rawcode\_block $::=$
+\hspace*{1ex}\textbf{\textcolor{red}{rawcode}} \textcolor{red}{\{} rawcode\_text \textcolor{red}{\}} \textbf{\textcolor{red}{endrawcode}}\par
+
+\vspace{0.35em}
+\noindent
+metahdl\_command $::=$
+\hspace*{1ex}\textbf{\textcolor{red}{metahdl}} \textbf{\textcolor{red}{message}} string\_literal \textcolor{red}{;}\par
+\hspace*{4ex}$|$ \textbf{\textcolor{red}{metahdl}} \textbf{\textcolor{red}{parse}} string\_literal \textcolor{red}{;}\par
+\hspace*{4ex}$|$ \textbf{\textcolor{red}{metahdl}} \textbf{\textcolor{red}{exit}} \textcolor{red}{;}\par
+\hspace*{4ex}$|$ \textbf{\textcolor{red}{metahdl}} \textcolor{red}{[} \textcolor{red}{+} $|$ \textcolor{red}{-} \textcolor{red}{]} identifier \textcolor{red}{;}\par
+\hspace*{4ex}$|$ \textbf{\textcolor{red}{metahdl}} identifier \textcolor{red}{=} expression \textcolor{red}{;}\par
+
 \end{small}
 
+\section{Preprocessor directives}
+
+Preprocessor directives run before the grammar above; they may appear on
+any line and produce the source text that the parser sees.  The standard
+directives (such as \texttt{\textasciigrave{}define}, \texttt{\textasciigrave{}include}, \texttt{\textasciigrave{}ifdef},
+\texttt{\textasciigrave{}ifndef}, \texttt{\textasciigrave{}elsif}, \texttt{\textasciigrave{}else}, \texttt{\textasciigrave{}endif},
+\texttt{\textasciigrave{}undef}, \texttt{\textasciigrave{}undefineall}, \texttt{\textasciigrave{}line}, \texttt{\textasciigrave{}timescale},
+\texttt{\textasciigrave{}default\_nettype}, \texttt{\textasciigrave{}resetall}, \texttt{\textasciigrave{}celldefine},
+\texttt{\textasciigrave{}endcelldefine}, \texttt{\textasciigrave{}begin\_keywords}, \texttt{\textasciigrave{}end\_keywords},
+\texttt{\textasciigrave{}pragma}, \texttt{\textasciigrave{}unconnected\_drive} and
+\texttt{\textasciigrave{}nounconnected\_drive}) follow the SystemVerilog preprocessor
+rules.  MetaHDL adds the following directives; \texttt{pp\_expr} is the
+numeric expression documented in the Preprocessor chapter.
+
+\begin{small}
+\raggedright
+
+\vspace{0.35em}
+\noindent
+metahdl\_directive $::=$
+\hspace*{1ex}\textcolor{red}{\textasciigrave{}let} identifier \textcolor{red}{=} pp\_expr \textcolor{red}{[} \textcolor{red}{;} \textcolor{red}{]}\par
+\hspace*{4ex}$|$ \textcolor{red}{\textasciigrave{}if} pp\_expr \textcolor{red}{\{} source\_text \textcolor{red}{\}} \textcolor{red}{[} \textcolor{red}{\textasciigrave{}else} \textcolor{red}{\{} source\_text \textcolor{red}{\}} \textcolor{red}{]} \textcolor{red}{\textasciigrave{}endif}\par
+\hspace*{4ex}$|$ \textcolor{red}{\textasciigrave{}for} \textcolor{red}{(} identifier \textcolor{red}{=} pp\_expr \textcolor{red}{;} pp\_expr \textcolor{red}{;} for\_step \textcolor{red}{)} \textcolor{red}{\{} source\_text \textcolor{red}{\}} \textcolor{red}{\textasciigrave{}endfor}\par
+\hspace*{4ex}$|$ \textcolor{red}{\textasciigrave{}foreach} identifier \textcolor{red}{(} pp\_expr \textcolor{red}{\{} \textcolor{red}{,} pp\_expr \textcolor{red}{\}} \textcolor{red}{)} \textcolor{red}{\{} source\_text \textcolor{red}{\}} \textcolor{red}{\textasciigrave{}endfor}\par
+\hspace*{4ex}$|$ \textcolor{red}{\textasciigrave{}while} \textcolor{red}{(} pp\_expr \textcolor{red}{)} \textcolor{red}{\{} source\_text \textcolor{red}{\}} \textcolor{red}{\textasciigrave{}endwhile}\par
+\hspace*{4ex}$|$ \textcolor{red}{\textasciigrave{}switch} \textcolor{red}{(} pp\_expr \textcolor{red}{)} \textcolor{red}{\{} switch\_item \textcolor{red}{\}} \textcolor{red}{\textasciigrave{}endswitch}\par
+
+\vspace{0.35em}
+\noindent
+for\_step $::=$
+\hspace*{1ex}\textcolor{red}{++}\par
+\hspace*{4ex}$|$ \textcolor{red}{--}\par
+\hspace*{4ex}$|$ \textcolor{red}{+=} pp\_expr\par
+\hspace*{4ex}$|$ \textcolor{red}{-=} pp\_expr\par
+\hspace*{4ex}$|$ \textcolor{red}{=} pp\_expr\par
+
+\vspace{0.35em}
+\noindent
+switch\_item $::=$
+\hspace*{1ex}\textcolor{red}{\textasciigrave{}case} pp\_expr \textcolor{red}{\{} \textcolor{red}{,} pp\_expr \textcolor{red}{\}} \textcolor{red}{:} \textcolor{red}{\{} source\_text \textcolor{red}{\}}\par
+\hspace*{4ex}$|$ \textcolor{red}{\textasciigrave{}default} \textcolor{red}{:} \textcolor{red}{\{} source\_text \textcolor{red}{\}}\par
+\hspace*{4ex}$|$ \textcolor{red}{\textasciigrave{}breaksw}\par
+
+\end{small}
+
+\section{Complete SystemVerilog grammar}
+
+The remainder of this chapter is the complete SystemVerilog grammar
+implemented by the syntax front end.  The MetaHDL productions above use
+these rules for \texttt{module\_item}, \texttt{port\_declaration},
+\texttt{statement}, \texttt{expression}, \texttt{data\_type},
+\texttt{packed\_dimension} and every other referenced non-terminal.  A
+\texttt{.mhdl} file begins directly at \texttt{metahdl\_source}; the
+\texttt{source\_text}, \texttt{module\_declaration} and
+\texttt{description} productions apply to the SystemVerilog and Verilog
+files read as IP.
+
+\setcounter{tocdepth}{3}
+\hypersetup{bookmarksdepth=3}
+\input{BNF.tex}
