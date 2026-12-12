@@ -605,9 +605,25 @@ AnnotateMacros = 1 << 5
   中 `pcie*.mhdl`、`cmn700_ptwrp.mhdl` 等大量 `s/pattern/replacement/` 规则
   测试编译性能，统计规则数/连接数、wall time 与峰值内存，确认没有
   “规则数 × 连接数”异常退化，并补充可重复的基准或阈值检查。
-- [ ] 检查一次编译中，定义在单独文件里的 package 是否按 SV IEEE 规范
-  全局可见（不依赖 include 顺序或同一 compilation unit）；核对 liblist/
-  filelist、编译单元边界和 `$unit` 作用域行为，并补相应测试。
+- [X] 核对 IEEE 1800-2017 对单独文件 package 可见性的规定（§3.12.1
+  compilation units、§26.1–26.3 packages）：
+  - modules、primitives、programs、interfaces、packages 在所有 compilation
+    unit 中可见，但 package 内的声明仍需 `import` 或 `pkg::name` 才能引用；
+    “package 写在同一编译命令里”不等于成员全局可见。
+  - “The compilation of a package shall precede the compilation of scopes
+    in which the package is imported”，导入方先编译/先出现时不保证可见。
+  - `$unit`（compilation-unit scope）中、package 外的声明只在所属
+    compilation unit 内可见；若工具把全部文件当作一个 compilation unit，
+    则按该 unit 内的声明顺序可见，否则跨文件不可见。include 进来的内容
+    属于 include 它的文件所在的 compilation unit。
+  - 当前 slang-mhdlc 逐 `.mhdl` 文件推断，`collectPackageConstants` 只看
+    当前文件的 package，因此跨文件 `import` 的常量不参与折叠，只报
+    `mhdl::infer.unresolved-decl-width` 并在生成 SV 中保留原文（`~/tmp/
+    private/pkgvis` 已用 package 先/后两种顺序验证，行为一致）。
+- [ ] 补跨文件 package 测试：package 在前时 import 应折叠（需按编译顺序
+  累积 package 常量表）；package 在后时按 IEEE 报未解析或给出明确诊断；
+  另测 package 成员未 import 时不可见、`pkg::NAME` 限定引用和 `$unit`
+  声明不跨文件可见。测试目录重组后放在 `parameter/` 或 `syntax/`。
 
 ** 测试目录重组（M2 开发任务完成后执行）
 把 `tests/slang-mhdlc` 按编译器功能领域重组成子目录，保留现有 runner：
