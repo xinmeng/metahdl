@@ -39,6 +39,14 @@ public:
 
   bool hasErrors() const;
 
+  /// Re-runs a fresh preprocessor over the file with the same `-D` / `-I`
+  /// options and serializes the expanded token stream (printable leading
+  /// trivia plus token raw text). MetaHDL directives are consumed by the
+  /// preprocessor and are not part of the result, so the text shows the
+  /// expansion only. The parse state and diagnostics of this object are left
+  /// untouched; this is used by `--preserve-postpp-file`.
+  std::string postProcessedText() const;
+
   /// The single implicit MetaHDL module parsed from the file, or nullptr when
   /// the compilation unit has no MetaHDL module member.
   const slang::syntax::MetaHDLModuleSyntax* module() const { return module_; }
@@ -47,6 +55,10 @@ private:
   ParsedMetaHDLFile(std::string path, std::string text, const Options& opt);
 
   std::string path_;
+  /// Source text and parse options are kept so postProcessedText() can run a
+  /// second, independent preprocessor without touching the parsed state.
+  std::string text_;
+  Options opt_;
   slang::SourceManager sourceManager_;
   slang::BumpAllocator alloc_;
   slang::Diagnostics diagnostics_;

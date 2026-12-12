@@ -12,7 +12,7 @@ namespace mhdlc {
 
 ParsedMetaHDLFile::ParsedMetaHDLFile(std::string path, std::string text,
                                      const Options& opt) :
-    path_(std::move(path)) {
+    path_(std::move(path)), text_(std::move(text)), opt_(opt) {
   // The display name controls slang's dialect detection; it must keep the
   // .mhdl suffix. Include paths and -D macros are handed to the preprocessor so
   // `include and `ifdef behave like the legacy compiler.
@@ -22,7 +22,7 @@ ParsedMetaHDLFile::ParsedMetaHDLFile(std::string path, std::string text,
   // `../../..` from the build directory), which is not a stable reference back
   // to the source. The driver already passes the resolved source path.
   sourceManager_.setDisableProximatePaths(true);
-  slang::SourceBuffer buffer = sourceManager_.assignText(path_, text);
+  slang::SourceBuffer buffer = sourceManager_.assignText(path_, text_);
 
   slang::Bag ppOptions;
   slang::parsing::PreprocessorOptions preprocessorOptions;
@@ -58,6 +58,69 @@ std::unique_ptr<ParsedMetaHDLFile> ParsedMetaHDLFile::parse(const std::string& p
 }
 
 bool ParsedMetaHDLFile::hasErrors() const { return mhdlc::hasErrors(diagnostics_); }
+
+std::string ParsedMetaHDLFile::postProcessedText() const {
+  // Use a private set of slang objects: the second preprocessor must not append
+  // diagnostics to this file's parse or disturb its SourceManager.
+  slang::SourceManager sourceManager;
+  sourceManager.setDisableProximatePaths(true);
+  slang::BumpAllocator alloc;
+  slang::Diagnostics diagnostics;
+
+  slang::Bag ppOptions;
+  slang::parsing::PreprocessorOptions preprocessorOptions;
+  preprocessorOptions.predefines = opt_.defines;
+  for (const auto& include : opt_.includePaths)
+    preprocessorOptions.additionalIncludePaths.emplace_back(include);
+  ppOptions.set(preprocessorOptions);
+
+  slang::parsing::Preprocessor preprocessor(sourceManager, alloc, diagnostics, ppOptions);
+  preprocessor.pushSource(sourceManager.assignText(path_, text_));
+
+  // Only printable trivia is emitted. Directives (including the MetaHDL `let`,
+  // `for`, `if`, ... forms) and skipped tokens are preprocessor bookkeeping
+  // whose raw text is empty; disabled branches must not reappear either.
+  auto appendTrivia = [](std::string& out, const slang::parsing::Token& token) {
+    bool hasWhitespace = false;
+    for (const auto& trivia : token.trivia()) {
+      switch (trivia.kind) {
+        case slang::parsing::TriviaKind::Whitespace:
+        case slang::parsing::TriviaKind::EndOfLine:
+          hasWhitespace = true;
+          out += trivia.getRawText();
+          break;
+        case slang::parsing::TriviaKind::LineComment:
+        case slang::parsing::TriviaKind::BlockComment:
+          out += trivia.getRawText();
+          break;
+        default:
+          break;
+      }
+    }
+    return hasWhitespace;
+  };
+
+  std::string result;
+  bool first = true;
+  while (true) {
+    slang::parsing::Token token = preprocessor.next();
+    if (token.kind == slang::parsing::TokenKind::EndOfFile) {
+      // Keep trailing comments / the final newline so the preserved file is a
+      // faithful text rendition of the expansion.
+      appendTrivia(result, token);
+      break;
+    }
+
+    const bool hadWhitespace = appendTrivia(result, token);
+    // Expansion can concatenate tokens whose trivia carries no separating
+    // whitespace; keep the text readable without changing the token stream.
+    if (!first && !hadWhitespace)
+      result.push_back(' ');
+    result += token.rawText();
+    first = false;
+  }
+  return result;
+}
 
 std::string formatSourceLocation(const slang::SourceManager& sourceManager,
                                  slang::SourceLocation location) {

@@ -151,6 +151,10 @@ private:
   void registerInterface(const ModuleInterface& iface, std::string_view lookupName);
   bool writeOutput(const std::string& sourcePath, const MetaHDLVariables& variables,
                    std::string_view text);
+  /// Writes `<output dir>/<source file name>.postpp` when
+  /// --preserve-postpp-file is set (legacy name: foo.mhdl -> foo.mhdl.postpp).
+  bool writePostProcessedFile(const std::string& sourcePath,
+                              const ParsedMetaHDLFile& parsed);
   fs::path outputDirectoryFor(const std::string& sourcePath) const;
   void copySource(const std::string& sourcePath);
 
@@ -490,6 +494,33 @@ bool Compiler::writeOutput(const std::string& sourcePath, const MetaHDLVariables
   return true;
 }
 
+bool Compiler::writePostProcessedFile(const std::string& sourcePath,
+                                      const ParsedMetaHDLFile& parsed) {
+  fs::path path = outputDirectoryFor(sourcePath) / (fileNameOf(sourcePath) + ".postpp");
+  path = path.lexically_normal();
+
+  std::error_code ec;
+  if (!path.parent_path().empty())
+    fs::create_directories(path.parent_path(), ec);
+  if (ec) {
+    reportError("mhdl::driver.output", "cannot create output directory '" +
+                                           path.parent_path().string() + "': " + ec.message());
+    return false;
+  }
+
+  std::ofstream output(path, std::ios::binary);
+  if (!output) {
+    reportError("mhdl::driver.output", "cannot open output file '" + path.string() + "'");
+    return false;
+  }
+  output << parsed.postProcessedText();
+  if (!output) {
+    reportError("mhdl::driver.output", "failed to write output file '" + path.string() + "'");
+    return false;
+  }
+  return true;
+}
+
 void Compiler::copySource(const std::string& sourcePath) {
   if (!opt_.copySources)
     return;
@@ -613,6 +644,15 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.parse", e.what());
+    stack.pop_back();
+    cache_[canonical] = ModuleCacheEntry{};
+    return false;
+  }
+
+  // The post-processed file exists for inspecting the expansion, so it is
+  // written as soon as the source was read and parsed -- before inference or
+  // lowering can fail. A parse that throws above writes nothing.
+  if (opt_.preservePostppFile && !writePostProcessedFile(path, *parsed)) {
     stack.pop_back();
     cache_[canonical] = ModuleCacheEntry{};
     return false;
