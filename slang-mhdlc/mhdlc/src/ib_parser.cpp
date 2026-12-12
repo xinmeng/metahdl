@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -264,6 +268,779 @@ bool isEmptyImplicitType(const DataTypeSyntax& type) {
   return !implicit.signing && implicit.dimensions.empty();
 }
 
+constexpr int MaxResolveDepth = 32;
+constexpr int MaxConstDepth = 32;
+
+/// Parses unsigned literal digits in @a base, skipping `_` separators.
+std::optional<int64_t> parseDigits(std::string_view text, int base) {
+  std::string digits;
+  for (char c : text) {
+    if (c != '_')
+      digits.push_back(c);
+  }
+  if (digits.empty())
+    return std::nullopt;
+  if (base == 10) {
+    try {
+      return std::stoll(digits);
+    }
+    catch (...) {
+      return std::nullopt;
+    }
+  }
+
+  int64_t value = 0;
+  for (char c : digits) {
+    int digit = 0;
+    if (c >= '0' && c <= '9')
+      digit = c - '0';
+    else if (c >= 'a' && c <= 'f')
+      digit = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F')
+      digit = c - 'A' + 10;
+    else
+      return std::nullopt; // x, z, ?
+    if (digit >= base)
+      return std::nullopt;
+    if (value > (std::numeric_limits<int64_t>::max() - digit) / base)
+      return std::nullopt;
+    value = value * base + digit;
+  }
+  return value;
+}
+
+std::optional<int64_t> literalInteger(const ExpressionSyntax& expr) {
+  switch (expr.kind) {
+    case SyntaxKind::IntegerLiteralExpression:
+      return parseDigits(expr.as<LiteralExpressionSyntax>().literal.rawText(), 10);
+    case SyntaxKind::IntegerVectorExpression: {
+      auto& literal = expr.as<IntegerVectorExpressionSyntax>();
+      const std::string_view baseText = literal.base.rawText();
+      if (baseText.empty())
+        return std::nullopt;
+      int base = 10;
+      switch (std::tolower(static_cast<unsigned char>(baseText.back()))) {
+        case 'b':
+          base = 2;
+          break;
+        case 'o':
+          base = 8;
+          break;
+        case 'd':
+          base = 10;
+          break;
+        case 'h':
+          base = 16;
+          break;
+        default:
+          return std::nullopt;
+      }
+      return parseDigits(literal.value.rawText(), base);
+    }
+    case SyntaxKind::UnbasedUnsizedLiteralExpression: {
+      const std::string_view text =
+          expr.as<LiteralExpressionSyntax>().literal.rawText();
+      return text.find('1') != std::string_view::npos ? 1 : 0;
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Folds an expression made only of integer literals and arithmetic operators.
+/// Identifiers, macros, and calls stay unresolved: a symbolic endpoint must
+/// never be guessed (spec §11 M2).
+std::optional<int64_t> evalConstant(const ExpressionSyntax& expr, int depth) {
+  if (depth > MaxConstDepth)
+    return std::nullopt;
+  if (auto literal = literalInteger(expr))
+    return literal;
+
+  switch (expr.kind) {
+    case SyntaxKind::ParenthesizedExpression:
+      return evalConstant(*expr.as<ParenthesizedExpressionSyntax>().expression,
+                          depth + 1);
+    case SyntaxKind::UnaryPlusExpression:
+      return evalConstant(*expr.as<PrefixUnaryExpressionSyntax>().operand, depth + 1);
+    case SyntaxKind::UnaryMinusExpression: {
+      auto value =
+          evalConstant(*expr.as<PrefixUnaryExpressionSyntax>().operand, depth + 1);
+      if (!value || *value == std::numeric_limits<int64_t>::min())
+        return std::nullopt;
+      return -*value;
+    }
+    case SyntaxKind::UnaryBitwiseNotExpression: {
+      auto value =
+          evalConstant(*expr.as<PrefixUnaryExpressionSyntax>().operand, depth + 1);
+      if (!value)
+        return std::nullopt;
+      return ~*value;
+    }
+    default:
+      break;
+  }
+
+  if (!BinaryExpressionSyntax::isKind(expr.kind))
+    return std::nullopt;
+  auto& binary = expr.as<BinaryExpressionSyntax>();
+  auto left = evalConstant(*binary.left, depth + 1);
+  auto right = evalConstant(*binary.right, depth + 1);
+  if (!left || !right)
+    return std::nullopt;
+
+  int64_t result = 0;
+  switch (expr.kind) {
+    case SyntaxKind::AddExpression:
+      if (__builtin_add_overflow(*left, *right, &result))
+        return std::nullopt;
+      return result;
+    case SyntaxKind::SubtractExpression:
+      if (__builtin_sub_overflow(*left, *right, &result))
+        return std::nullopt;
+      return result;
+    case SyntaxKind::MultiplyExpression:
+      if (__builtin_mul_overflow(*left, *right, &result))
+        return std::nullopt;
+      return result;
+    case SyntaxKind::DivideExpression:
+      if (*right == 0 ||
+          (*left == std::numeric_limits<int64_t>::min() && *right == -1))
+        return std::nullopt;
+      return *left / *right;
+    case SyntaxKind::ModExpression:
+      if (*right == 0 ||
+          (*left == std::numeric_limits<int64_t>::min() && *right == -1))
+        return std::nullopt;
+      return *left % *right;
+    case SyntaxKind::PowerExpression: {
+      if (*right < 0)
+        return std::nullopt;
+      result = 1;
+      int64_t factor = *left;
+      int64_t exponent = *right;
+      while (exponent > 0) {
+        if (exponent & 1) {
+          if (__builtin_mul_overflow(result, factor, &result))
+            return std::nullopt;
+        }
+        exponent >>= 1;
+        if (exponent > 0 && __builtin_mul_overflow(factor, factor, &factor))
+          return std::nullopt;
+      }
+      return result;
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Width of one `[a:b]` packed dimension; `[a+:b]`/`[a-:b]` and any
+/// non-constant endpoint stay unresolved.
+std::optional<int64_t> rangeWidth(const SelectorSyntax& selector) {
+  if (selector.kind != SyntaxKind::SimpleRangeSelect)
+    return std::nullopt;
+  auto& range = selector.as<RangeSelectSyntax>();
+  auto left = evalConstant(*range.left, 0);
+  auto right = evalConstant(*range.right, 0);
+  if (!left || !right)
+    return std::nullopt;
+
+  // Guard against absurd/overflowing bounds before computing the difference.
+  constexpr int64_t Limit = int64_t{1} << 40;
+  if (*left > Limit || *left < -Limit || *right > Limit || *right < -Limit)
+    return std::nullopt;
+  const int64_t width = (*left >= *right ? *left - *right : *right - *left) + 1;
+  if (width <= 0 || width > Limit)
+    return std::nullopt;
+  return width;
+}
+
+std::optional<int64_t> dimensionWidth(const VariableDimensionSyntax& dim) {
+  if (!dim.specifier ||
+      dim.specifier->kind != SyntaxKind::RangeDimensionSpecifier)
+    return std::nullopt;
+  const SelectorSyntax* selector =
+      dim.specifier->as<RangeDimensionSpecifierSyntax>().selector;
+  if (!selector)
+    return std::nullopt;
+  return rangeWidth(*selector);
+}
+
+int64_t keywordWidth(parsing::TokenKind keyword) {
+  switch (keyword) {
+    case parsing::TokenKind::ByteKeyword:
+      return 8;
+    case parsing::TokenKind::ShortIntKeyword:
+      return 16;
+    case parsing::TokenKind::IntKeyword:
+    case parsing::TokenKind::IntegerKeyword:
+      return 32;
+    case parsing::TokenKind::LongIntKeyword:
+    case parsing::TokenKind::TimeKeyword:
+      return 64;
+    default:
+      return 1;
+  }
+}
+
+/// Resolved packed width and kind of one type reference.
+struct ResolvedWidth {
+  std::string expr;
+  bool unknown = true;
+  IbTypeKind kind = IbTypeKind::Unknown;
+  int64_t width = 0;
+};
+
+ResolvedWidth makeResolved(int64_t width, IbTypeKind kind) {
+  ResolvedWidth result;
+  result.kind = kind;
+  if (width <= 0)
+    return result;
+  result.width = width;
+  result.unknown = false;
+  if (width > 1)
+    result.expr = std::to_string(width - 1) + ":0";
+  return result;
+}
+
+ResolvedWidth unknownOfKind(IbTypeKind kind) {
+  ResolvedWidth result;
+  result.kind = kind;
+  return result;
+}
+
+/// Name resolution context: the owning package or module plus its imports.
+struct ResolveScope {
+  std::string package;
+  std::string module;
+  std::vector<std::string> wildcardImports;
+  std::vector<std::pair<std::string, std::string>> itemImports;
+};
+
+struct TypeEntry {
+  std::string name;
+  std::string package;
+  std::string module;
+  const TypedefDeclarationSyntax* syntax = nullptr;
+  ResolveScope scope;
+  mutable int state = 0; // 0 unresolved, 1 resolving, 2 resolved
+  mutable ResolvedWidth resolved;
+};
+
+class TypeTable {
+public:
+  void add(std::string name, std::string package, std::string module,
+           const TypedefDeclarationSyntax& syntax, ResolveScope scope) {
+    const size_t index = entries_.size();
+    TypeEntry entry;
+    entry.name = std::move(name);
+    entry.package = std::move(package);
+    entry.module = std::move(module);
+    entry.syntax = &syntax;
+    entry.scope = std::move(scope);
+    entries_.push_back(std::move(entry));
+
+    byName_[entries_.back().name].push_back(index);
+    std::string key;
+    if (!entries_.back().package.empty())
+      key = entries_.back().package + "::" + entries_.back().name;
+    else if (!entries_.back().module.empty())
+      key = entries_.back().module + "::" + entries_.back().name;
+    else
+      key = "::" + entries_.back().name;
+    byQualified_[std::move(key)].push_back(index);
+  }
+
+  size_t size() const { return entries_.size(); }
+  const TypeEntry& entry(size_t index) const { return entries_[index]; }
+
+  const std::vector<size_t>* findByName(std::string_view name) const {
+    auto it = byName_.find(std::string(name));
+    return it == byName_.end() ? nullptr : &it->second;
+  }
+
+  const std::vector<size_t>* findByQualified(std::string_view key) const {
+    auto it = byQualified_.find(std::string(key));
+    return it == byQualified_.end() ? nullptr : &it->second;
+  }
+
+private:
+  std::vector<TypeEntry> entries_;
+  std::unordered_map<std::string, std::vector<size_t>> byName_;
+  std::unordered_map<std::string, std::vector<size_t>> byQualified_;
+};
+
+ResolvedWidth resolveDataType(const DataTypeSyntax& type, const TypeTable& table,
+                              const ResolveScope& scope, int depth);
+
+std::optional<size_t> uniqueIndex(const std::vector<size_t>* indices) {
+  if (!indices || indices->size() != 1)
+    return std::nullopt;
+  return (*indices)[0];
+}
+
+/// Like uniqueIndex, but drops module-local typedefs owned by other modules:
+/// an unqualified name in module A must not resolve through module B's local
+/// typedefs.
+std::optional<size_t> uniqueVisibleIndex(const std::vector<size_t>* indices,
+                                         const TypeTable& table,
+                                         const ResolveScope& scope) {
+  if (!indices)
+    return std::nullopt;
+  std::optional<size_t> found;
+  for (size_t index : *indices) {
+    const TypeEntry& entry = table.entry(index);
+    if (!entry.module.empty() && entry.module != scope.module)
+      continue;
+    if (found)
+      return std::nullopt;
+    found = index;
+  }
+  return found;
+}
+
+std::optional<size_t> findTypeEntry(const TypeTable& table, const ResolveScope& scope,
+                                    std::string_view package, std::string_view name) {
+  auto qualified = [&](std::string_view pkg) -> std::optional<size_t> {
+    if (pkg.empty())
+      return std::nullopt;
+    std::string key(pkg);
+    key += "::";
+    key += name;
+    return uniqueIndex(table.findByQualified(key));
+  };
+
+  // An explicit package qualifier is authoritative.
+  if (!package.empty())
+    return qualified(package);
+  if (!scope.package.empty()) {
+    if (auto found = qualified(scope.package))
+      return found;
+  }
+  for (const auto& item : scope.itemImports) {
+    if (item.second != name)
+      continue;
+    if (auto found = qualified(item.first))
+      return found;
+  }
+  for (const auto& pkg : scope.wildcardImports) {
+    if (auto found = qualified(pkg))
+      return found;
+  }
+  if (!scope.module.empty()) {
+    if (auto found = qualified(scope.module))
+      return found;
+  }
+  return uniqueVisibleIndex(table.findByName(name), table, scope);
+}
+
+ResolvedWidth resolveEntry(const TypeTable& table, size_t index, int depth) {
+  if (index >= table.size() || depth > MaxResolveDepth)
+    return {};
+  const TypeEntry& entry = table.entry(index);
+  if (entry.state == 2)
+    return entry.resolved;
+  if (entry.state == 1)
+    return {}; // typedef cycle
+
+  entry.state = 1;
+  ResolvedWidth result =
+      resolveDataType(*entry.syntax->type, table, entry.scope, depth + 1);
+  // Trailing typedef dimensions declare an unpacked type; M2 keeps those
+  // symbolic instead of flattening them into a packed width.
+  if (!entry.syntax->dimensions.empty()) {
+    result.expr.clear();
+    result.width = 0;
+    result.unknown = true;
+  }
+  entry.resolved = result;
+  entry.state = 2;
+  return result;
+}
+
+struct NamedTypeParts {
+  std::string package;
+  std::string name;
+  size_t selectorCount = 0;
+  bool valid = false;
+};
+
+std::string finalIdentifier(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::IdentifierSelectName:
+      return std::string(
+          name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    case SyntaxKind::ScopedName:
+      return finalIdentifier(*name.as<ScopedNameSyntax>().right);
+    default:
+      return {};
+  }
+}
+
+size_t finalSelectorCount(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return 0;
+    case SyntaxKind::IdentifierSelectName:
+      return name.as<IdentifierSelectNameSyntax>().selectors.size();
+    case SyntaxKind::ScopedName:
+      return finalSelectorCount(*name.as<ScopedNameSyntax>().right);
+    default:
+      return 1; // unknown name form: never treat it as dimensionless
+  }
+}
+
+std::string leftmostIdentifier(const NameSyntax& name) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName:
+      return std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+    case SyntaxKind::IdentifierSelectName:
+      return std::string(
+          name.as<IdentifierSelectNameSyntax>().identifier.valueText());
+    case SyntaxKind::ScopedName:
+      return leftmostIdentifier(*name.as<ScopedNameSyntax>().left);
+    default:
+      return {};
+  }
+}
+
+NamedTypeParts splitNamedType(const NamedTypeSyntax& named) {
+  NamedTypeParts parts;
+  const NameSyntax& name = *named.name;
+  parts.name = finalIdentifier(name);
+  if (parts.name.empty())
+    return parts;
+  if (name.kind == SyntaxKind::ScopedName)
+    parts.package = leftmostIdentifier(*name.as<ScopedNameSyntax>().left);
+  parts.selectorCount = finalSelectorCount(name);
+  parts.valid = true;
+  return parts;
+}
+
+ResolvedWidth resolveStructUnion(const StructUnionTypeSyntax& type, IbTypeKind kind,
+                                 const TypeTable& table, const ResolveScope& scope,
+                                 int depth) {
+  ResolvedWidth result = unknownOfKind(kind);
+  if (!type.dimensions.empty())
+    return result;
+  // An unpacked struct has no packed bit width; M2 only handles packed ones.
+  if (type.packed.kind == parsing::TokenKind::Unknown)
+    return result;
+
+  int64_t total = 0;
+  for (auto member : type.members) {
+    ResolvedWidth memberWidth =
+        resolveDataType(*member->type, table, scope, depth + 1);
+    if (memberWidth.unknown)
+      return result;
+    int64_t count = member->declarators.empty()
+                        ? 1
+                        : static_cast<int64_t>(member->declarators.size());
+    for (auto declarator : member->declarators) {
+      if (!declarator->dimensions.empty())
+        return result; // unpacked array member
+    }
+    int64_t product = 0;
+    if (__builtin_mul_overflow(memberWidth.width, count, &product))
+      return result;
+    if (__builtin_add_overflow(total, product, &total))
+      return result;
+  }
+  if (total <= 0)
+    return result;
+  return makeResolved(total, kind);
+}
+
+ResolvedWidth resolveNamedType(const NamedTypeSyntax& named, const TypeTable& table,
+                               const ResolveScope& scope, int depth) {
+  const NamedTypeParts parts = splitNamedType(named);
+  if (!parts.valid)
+    return {};
+  auto index = findTypeEntry(table, scope, parts.package, parts.name);
+  if (!index)
+    return {};
+  ResolvedWidth result = resolveEntry(table, *index, depth + 1);
+  if (result.unknown) {
+    result.expr.clear();
+    result.width = 0;
+    return result;
+  }
+  if (parts.selectorCount > 0) {
+    // Packed dimensions on a named type form a packed array; M2 keeps
+    // multi-dimensional packed types unknown instead of guessing a range.
+    result.expr.clear();
+    result.width = 0;
+    result.unknown = true;
+  }
+  return result;
+}
+
+ResolvedWidth resolveDataType(const DataTypeSyntax& type, const TypeTable& table,
+                              const ResolveScope& scope, int depth) {
+  if (depth > MaxResolveDepth)
+    return {};
+
+  if (IntegerTypeSyntax::isKind(type.kind)) {
+    auto& integer = type.as<IntegerTypeSyntax>();
+    if (integer.dimensions.empty())
+      return makeResolved(keywordWidth(integer.keyword.kind), IbTypeKind::Integer);
+    if (integer.dimensions.size() > 1)
+      return unknownOfKind(IbTypeKind::Integer);
+    auto width = dimensionWidth(**integer.dimensions.begin());
+    if (!width)
+      return unknownOfKind(IbTypeKind::Integer);
+    return makeResolved(*width, IbTypeKind::Integer);
+  }
+
+  switch (type.kind) {
+    case SyntaxKind::ImplicitType: {
+      auto& implicit = type.as<ImplicitTypeSyntax>();
+      if (implicit.dimensions.empty())
+        return makeResolved(1, IbTypeKind::Integer);
+      if (implicit.dimensions.size() > 1)
+        return unknownOfKind(IbTypeKind::Integer);
+      auto width = dimensionWidth(**implicit.dimensions.begin());
+      if (!width)
+        return unknownOfKind(IbTypeKind::Integer);
+      return makeResolved(*width, IbTypeKind::Integer);
+    }
+    case SyntaxKind::StructType:
+      return resolveStructUnion(type.as<StructUnionTypeSyntax>(), IbTypeKind::Struct,
+                                table, scope, depth);
+    case SyntaxKind::UnionType:
+      return resolveStructUnion(type.as<StructUnionTypeSyntax>(), IbTypeKind::Union,
+                                table, scope, depth);
+    case SyntaxKind::EnumType: {
+      auto& enumType = type.as<EnumTypeSyntax>();
+      if (!enumType.dimensions.empty())
+        return unknownOfKind(IbTypeKind::Enum);
+      if (!enumType.baseType)
+        return makeResolved(32, IbTypeKind::Enum);
+      ResolvedWidth base =
+          resolveDataType(*enumType.baseType, table, scope, depth + 1);
+      if (base.unknown)
+        return unknownOfKind(IbTypeKind::Enum);
+      return makeResolved(base.width, IbTypeKind::Enum);
+    }
+    case SyntaxKind::NamedType:
+      return resolveNamedType(type.as<NamedTypeSyntax>(), table, scope, depth);
+    default:
+      return {};
+  }
+}
+
+void appendImportItems(const PackageImportDeclarationSyntax& declaration,
+                       ResolveScope& scope) {
+  for (auto item : declaration.items) {
+    const std::string package(item->package.valueText());
+    if (package.empty())
+      continue;
+    if (item->item.kind == parsing::TokenKind::Star) {
+      scope.wildcardImports.push_back(package);
+      continue;
+    }
+    const std::string name(item->item.valueText());
+    if (!name.empty())
+      scope.itemImports.emplace_back(package, name);
+  }
+}
+
+void appendImports(const SyntaxList<PackageImportDeclarationSyntax>& imports,
+                   ResolveScope& scope) {
+  for (auto declaration : imports)
+    appendImportItems(*declaration, scope);
+}
+
+void appendBodyImports(const SyntaxList<MemberSyntax>& members, ResolveScope& scope) {
+  for (auto member : members) {
+    if (member->kind == SyntaxKind::PackageImportDeclaration)
+      appendImportItems(member->as<PackageImportDeclarationSyntax>(), scope);
+  }
+}
+
+ResolveScope packageScope(const ModuleDeclarationSyntax& package) {
+  ResolveScope scope;
+  scope.package = std::string(package.header->name.valueText());
+  appendImports(package.header->imports, scope);
+  appendBodyImports(package.members, scope);
+  return scope;
+}
+
+ResolveScope moduleScope(const ModuleDeclarationSyntax& module) {
+  ResolveScope scope;
+  scope.module = std::string(module.header->name.valueText());
+  appendImports(module.header->imports, scope);
+  appendBodyImports(module.members, scope);
+  return scope;
+}
+
+void addPackageTypes(TypeTable& table, const ModuleDeclarationSyntax& package) {
+  const ResolveScope scope = packageScope(package);
+  for (auto member : package.members) {
+    if (member->kind != SyntaxKind::TypedefDeclaration)
+      continue;
+    auto& declaration = member->as<TypedefDeclarationSyntax>();
+    const std::string name(declaration.name.valueText());
+    if (name.empty())
+      continue;
+    table.add(name, scope.package, {}, declaration, scope);
+  }
+}
+
+void addModuleTypes(TypeTable& table, const ModuleDeclarationSyntax& module) {
+  const ResolveScope scope = moduleScope(module);
+  for (auto member : module.members) {
+    if (member->kind != SyntaxKind::TypedefDeclaration)
+      continue;
+    auto& declaration = member->as<TypedefDeclarationSyntax>();
+    const std::string name(declaration.name.valueText());
+    if (name.empty())
+      continue;
+    table.add(name, {}, scope.module, declaration, scope);
+  }
+}
+
+IbTypeInfo typeInfoOf(const TypeTable& table, size_t index) {
+  const TypeEntry& entry = table.entry(index);
+  const ResolvedWidth resolved = resolveEntry(table, index, 0);
+  IbTypeInfo info;
+  info.name = entry.name;
+  info.package = entry.package;
+  info.widthExpr = resolved.expr;
+  info.widthUnknown = resolved.unknown;
+  info.kind = resolved.kind;
+  return info;
+}
+
+void appendParams(const SourceManager& sourceManager,
+                  const ParameterDeclarationBaseSyntax& parameter,
+                  std::vector<ParamInfo>& params);
+
+std::vector<IbInterfaceInfo> collectInterfaceInfos(
+    const SourceManager& sourceManager,
+    const std::vector<const ModuleDeclarationSyntax*>& declarations,
+    const std::string& path) {
+  std::vector<IbInterfaceInfo> result;
+  for (const auto* declaration : declarations) {
+    IbInterfaceInfo info;
+    info.name = std::string(declaration->header->name.valueText());
+    info.sourcePath = path;
+    if (declaration->header->parameters) {
+      for (auto parameter : declaration->header->parameters->declarations)
+        appendParams(sourceManager, *parameter, info.params);
+    }
+    for (auto member : declaration->members) {
+      if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
+        appendParams(
+            sourceManager,
+            *member->as<ParameterDeclarationStatementSyntax>().parameter,
+            info.params);
+      }
+      else if (member->kind == SyntaxKind::ModportDeclaration) {
+        for (auto item : member->as<ModportDeclarationSyntax>().items)
+          info.modports.push_back(
+              IbModportInfo{std::string(item->name.valueText())});
+      }
+    }
+    result.push_back(std::move(info));
+  }
+  return result;
+}
+
+/// Port type metadata extracted from one declared data type.
+struct PortTypeMetadata {
+  std::string typeText;
+  std::string widthExpr;
+  bool widthUnknown = false;
+  bool isTyped = false;
+  std::string typeName;
+  std::string typePackage;
+  IbTypeKind typeKind = IbTypeKind::Unknown;
+};
+
+PortTypeMetadata resolvePortType(const SourceManager& sourceManager,
+                                 const DataTypeSyntax& type, const TypeTable& table,
+                                 const ResolveScope& scope) {
+  PortTypeMetadata meta;
+  meta.typeText = typeTextOf(sourceManager, type);
+
+  switch (type.kind) {
+    case SyntaxKind::NamedType: {
+      const NamedTypeParts parts = splitNamedType(type.as<NamedTypeSyntax>());
+      meta.isTyped = true;
+      meta.typeName = parts.name;
+      meta.typePackage = parts.package;
+      if (!parts.valid) {
+        meta.widthUnknown = true;
+        return meta;
+      }
+      auto index = findTypeEntry(table, scope, parts.package, parts.name);
+      if (!index) {
+        meta.typeKind = IbTypeKind::Unknown;
+        meta.widthUnknown = true;
+        return meta;
+      }
+      const ResolvedWidth resolved = resolveEntry(table, *index, 0);
+      meta.typePackage = table.entry(*index).package;
+      meta.typeKind = resolved.kind;
+      meta.widthExpr = resolved.expr;
+      meta.widthUnknown = resolved.unknown;
+      if (parts.selectorCount > 0) {
+        // Packed dimensions on a named type are out of M2 scope.
+        meta.widthExpr.clear();
+        meta.widthUnknown = true;
+      }
+      return meta;
+    }
+    case SyntaxKind::StructType:
+    case SyntaxKind::UnionType:
+    case SyntaxKind::EnumType: {
+      const ResolvedWidth resolved = resolveDataType(type, table, scope, 0);
+      meta.isTyped = true;
+      meta.typeKind = resolved.kind;
+      meta.widthExpr = resolved.expr;
+      meta.widthUnknown = resolved.unknown;
+      return meta;
+    }
+    default:
+      break;
+  }
+
+  const PackedWidthInfo width = packedWidth(sourceManager, type);
+  meta.widthExpr = width.text;
+  meta.widthUnknown = width.unknown;
+  return meta;
+}
+
+/// Unpacked dimension after a declarator: inner range text without brackets.
+void unpackedDimensions(const SourceManager& sourceManager,
+                        const SyntaxList<VariableDimensionSyntax>& dims,
+                        std::string& expr, bool& unknown) {
+  if (dims.empty())
+    return;
+  if (dims.size() != 1) {
+    unknown = true;
+    return;
+  }
+  const auto* dim = *dims.begin();
+  if (!dim || !dim->specifier ||
+      dim->specifier->kind != SyntaxKind::RangeDimensionSpecifier) {
+    unknown = true;
+    return;
+  }
+  const SelectorSyntax* selector =
+      dim->specifier->as<RangeDimensionSpecifierSyntax>().selector;
+  if (!selector || selector->kind != SyntaxKind::SimpleRangeSelect) {
+    unknown = true;
+    return;
+  }
+  expr = stripWhitespace(rawText(sourceManager, *selector));
+  if (expr.empty())
+    unknown = true;
+}
+
 struct PortHeaderInfo {
   const DataTypeSyntax* dataType = nullptr;
   bool hasDirection = false;
@@ -348,8 +1125,8 @@ void appendPortExpression(const PortExpressionSyntax& expr, std::vector<PortInfo
 }
 
 void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& member,
-                    PortDir& currentDirection, std::string& lastTypeText,
-                    std::string& lastWidth, bool& lastWidthUnknown,
+                    const TypeTable& table, const ResolveScope& scope,
+                    PortDir& currentDirection, PortTypeMetadata& lastType,
                     std::vector<PortInfo>& ports) {
   PortInfo port;
   switch (member.kind) {
@@ -359,8 +1136,11 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
       auto header = analyzeHeader(*ansiPort.header);
       if (header.isInterface) {
         port.dir = PortDir::Interface;
-        port.typeText = std::move(header.interfaceName);
+        port.typeText = header.interfaceName;
+        port.typeName = header.interfaceName;
         port.modport = std::move(header.modport);
+        unpackedDimensions(sourceManager, ansiPort.declarator->dimensions,
+                           port.arrayDimExpr, port.arrayDimUnknown);
         break;
       }
       if (header.hasDirection)
@@ -371,19 +1151,27 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
       if (isEmptyImplicitType(type) && !header.hasDirection && !header.hasVarKeyword) {
         // A port inherits the previous port's kind and type only when direction,
         // `var`, and the data type are all omitted; otherwise it is 1-bit logic.
-        port.typeText = lastTypeText;
-        port.widthExpr = lastWidth;
-        port.widthUnknown = lastWidthUnknown;
+        port.typeText = lastType.typeText;
+        port.widthExpr = lastType.widthExpr;
+        port.widthUnknown = lastType.widthUnknown;
+        port.isTyped = lastType.isTyped;
+        port.typeName = lastType.typeName;
+        port.typePackage = lastType.typePackage;
+        port.typeKind = lastType.typeKind;
       }
       else {
-        port.typeText = typeTextOf(sourceManager, type);
-        const PackedWidthInfo width = packedWidth(sourceManager, type);
-        port.widthExpr = width.text;
-        port.widthUnknown = width.unknown;
-        lastTypeText = port.typeText;
-        lastWidth = port.widthExpr;
-        lastWidthUnknown = port.widthUnknown;
+        PortTypeMetadata meta = resolvePortType(sourceManager, type, table, scope);
+        port.typeText = meta.typeText;
+        port.widthExpr = meta.widthExpr;
+        port.widthUnknown = meta.widthUnknown;
+        port.isTyped = meta.isTyped;
+        port.typeName = meta.typeName;
+        port.typePackage = meta.typePackage;
+        port.typeKind = meta.typeKind;
+        lastType = std::move(meta);
       }
+      unpackedDimensions(sourceManager, ansiPort.declarator->dimensions,
+                         port.arrayDimExpr, port.arrayDimUnknown);
       break;
     }
     case SyntaxKind::ExplicitAnsiPort: {
@@ -401,12 +1189,14 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
 }
 
 void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDeclarationSyntax& module,
+                           const TypeTable& table, const ResolveScope& scope,
                            std::vector<PortInfo>& ports) {
   struct DeclaredPort {
     PortDir dir = PortDir::Input;
-    std::string typeText;
-    std::string width;
-    bool widthUnknown = false;
+    PortTypeMetadata type;
+    std::string modport;
+    std::string arrayDimExpr;
+    bool arrayDimUnknown = false;
   };
   std::unordered_map<std::string, DeclaredPort> declared;
   for (auto member : module.members) {
@@ -416,18 +1206,28 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
     auto header = analyzeHeader(*declaration.header);
     if (header.isInterface) {
       for (auto declarator : declaration.declarators) {
-        declared[std::string(declarator->name.valueText())] = {
-            PortDir::Interface, header.interfaceName, {}, false};
+        DeclaredPort info;
+        info.dir = PortDir::Interface;
+        info.type.typeText = header.interfaceName;
+        info.type.typeName = header.interfaceName;
+        info.modport = header.modport;
+        unpackedDimensions(sourceManager, declarator->dimensions,
+                           info.arrayDimExpr, info.arrayDimUnknown);
+        declared[std::string(declarator->name.valueText())] = std::move(info);
       }
       continue;
     }
     if (!header.dataType)
       continue;
-    const std::string typeText = typeTextOf(sourceManager, *header.dataType);
-    const PackedWidthInfo width = packedWidth(sourceManager, *header.dataType);
+    PortTypeMetadata type =
+        resolvePortType(sourceManager, *header.dataType, table, scope);
     for (auto declarator : declaration.declarators) {
-      declared[std::string(declarator->name.valueText())] = {
-          header.direction, typeText, width.text, width.unknown};
+      DeclaredPort info;
+      info.dir = header.direction;
+      info.type = type;
+      unpackedDimensions(sourceManager, declarator->dimensions,
+                         info.arrayDimExpr, info.arrayDimUnknown);
+      declared[std::string(declarator->name.valueText())] = std::move(info);
     }
   }
 
@@ -436,17 +1236,40 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
     if (it == declared.end())
       continue;
     port.dir = it->second.dir;
-    port.typeText = it->second.typeText;
-    port.widthExpr = it->second.width;
-    port.widthUnknown = it->second.widthUnknown;
+    port.typeText = it->second.type.typeText;
+    port.widthExpr = it->second.type.widthExpr;
+    port.widthUnknown = it->second.type.widthUnknown;
+    port.isTyped = it->second.type.isTyped;
+    port.typeName = it->second.type.typeName;
+    port.typePackage = it->second.type.typePackage;
+    port.typeKind = it->second.type.typeKind;
+    port.modport = it->second.modport;
+    port.arrayDimExpr = it->second.arrayDimExpr;
+    port.arrayDimUnknown = it->second.arrayDimUnknown;
   }
 }
 
 ModuleInterface buildInterface(const SourceManager& sourceManager,
-                               const ModuleDeclarationSyntax& module, const std::string& path) {
+                               const ModuleDeclarationSyntax& module, const std::string& path,
+                               const TypeTable& table,
+                               const std::vector<IbInterfaceInfo>& interfaceDefs) {
   ModuleInterface result;
   result.name = std::string(module.header->name.valueText());
   result.sourcePath = path;
+  result.interfaces = interfaceDefs;
+
+  // Every package typedef in this compilation unit is visible to the module
+  // (through imports); module-local typedefs stay scoped to their own module.
+  for (size_t i = 0; i < table.size(); ++i) {
+    const TypeEntry& entry = table.entry(i);
+    if (!entry.package.empty())
+      result.types.push_back(typeInfoOf(table, i));
+  }
+  for (size_t i = 0; i < table.size(); ++i) {
+    const TypeEntry& entry = table.entry(i);
+    if (entry.package.empty() && entry.module == result.name)
+      result.types.push_back(typeInfoOf(table, i));
+  }
 
   if (module.header->parameters) {
     for (auto declaration : module.header->parameters->declarations)
@@ -458,16 +1281,15 @@ ModuleInterface buildInterface(const SourceManager& sourceManager,
                    *member->as<ParameterDeclarationStatementSyntax>().parameter, result.params);
   }
 
+  const ResolveScope scope = moduleScope(module);
   const PortListSyntax* portList = module.header->ports;
   const bool ansi = portList && portList->kind == SyntaxKind::AnsiPortList;
   if (ansi) {
     PortDir currentDirection = PortDir::Input;
-    std::string lastTypeText;
-    std::string lastWidth;
-    bool lastWidthUnknown = false;
+    PortTypeMetadata lastType;
     for (auto port : portList->as<AnsiPortListSyntax>().ports)
-      appendAnsiPort(sourceManager, *port, currentDirection, lastTypeText, lastWidth,
-                     lastWidthUnknown, result.ports);
+      appendAnsiPort(sourceManager, *port, table, scope, currentDirection, lastType,
+                     result.ports);
   }
   else if (portList && portList->kind == SyntaxKind::NonAnsiPortList) {
     for (auto port : portList->as<NonAnsiPortListSyntax>().ports) {
@@ -479,11 +1301,11 @@ ModuleInterface buildInterface(const SourceManager& sourceManager,
         result.ports.push_back(std::move(info));
       }
     }
-    applyPortDeclarations(sourceManager, module, result.ports);
+    applyPortDeclarations(sourceManager, module, table, scope, result.ports);
   }
   else {
     // No port list at all (`module foo;`): only body declarations exist.
-    applyPortDeclarations(sourceManager, module, result.ports);
+    applyPortDeclarations(sourceManager, module, table, scope, result.ports);
   }
 
   return result;
@@ -518,13 +1340,33 @@ std::vector<ModuleInterface> parseIbInterfaces(
   if (!errors.empty())
     throw std::runtime_error(errors);
 
-  std::vector<ModuleInterface> result;
+  TypeTable table;
+  std::vector<const ModuleDeclarationSyntax*> modules;
+  std::vector<const ModuleDeclarationSyntax*> interfaceDecls;
   for (auto member : tree->root().as<CompilationUnitSyntax>().members) {
-    if (member->kind != SyntaxKind::ModuleDeclaration)
-      continue;
-    result.push_back(
-        buildInterface(sourceManager, member->as<ModuleDeclarationSyntax>(), path));
+    switch (member->kind) {
+      case SyntaxKind::PackageDeclaration:
+        addPackageTypes(table, member->as<ModuleDeclarationSyntax>());
+        break;
+      case SyntaxKind::InterfaceDeclaration:
+        interfaceDecls.push_back(&member->as<ModuleDeclarationSyntax>());
+        break;
+      case SyntaxKind::ModuleDeclaration:
+        modules.push_back(&member->as<ModuleDeclarationSyntax>());
+        break;
+      default:
+        break;
+    }
   }
+  for (const auto* module : modules)
+    addModuleTypes(table, *module);
+
+  const std::vector<IbInterfaceInfo> interfaceDefs =
+      collectInterfaceInfos(sourceManager, interfaceDecls, path);
+
+  std::vector<ModuleInterface> result;
+  for (const auto* module : modules)
+    result.push_back(buildInterface(sourceManager, *module, path, table, interfaceDefs));
   return result;
 }
 

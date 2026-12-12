@@ -11,6 +11,33 @@ namespace mhdlc {
 
 enum class PortDir { Input, Output, Inout, Interface, NonPort };
 
+/// Kind of a typedef resolved from an IP compilation unit.
+enum class IbTypeKind { Unknown, Integer, Struct, Union, Enum, Named };
+
+struct IbTypeInfo {
+  std::string name;      // typedef name
+  std::string package;   // owning package, empty for module-local types
+  std::string widthExpr; // packed range text, e.g. "32:0"; empty if unknown
+  bool widthUnknown = true;
+  IbTypeKind kind = IbTypeKind::Unknown;
+};
+
+struct ParamInfo {
+  std::string name;
+  std::string defaultExpr;
+};
+
+struct IbModportInfo {
+  std::string name;
+};
+
+struct IbInterfaceInfo {
+  std::string name;
+  std::vector<ParamInfo> params;
+  std::vector<IbModportInfo> modports;
+  std::string sourcePath;
+};
+
 struct PortInfo {
   std::string name;
   PortDir dir = PortDir::Input;
@@ -22,11 +49,15 @@ struct PortInfo {
   /// the connected net (C2).
   bool widthUnknown = false;
   std::string modport;   // interface 端口使用
-};
 
-struct ParamInfo {
-  std::string name;
-  std::string defaultExpr;
+  /// True for a named or inline struct/union/enum port type.
+  bool isTyped = false;
+  std::string typeName;    // typedef name; empty for inline types
+  std::string typePackage; // package owning typeName
+  IbTypeKind typeKind = IbTypeKind::Unknown;
+  /// Unpacked range inner text after the declarator, e.g. "P_TLPEL_COUNT_PER_Q-1:0".
+  std::string arrayDimExpr;
+  bool arrayDimUnknown = false;
 };
 
 struct ModuleInterface {
@@ -34,6 +65,14 @@ struct ModuleInterface {
   std::string sourcePath;
   std::vector<PortInfo> ports;
   std::vector<ParamInfo> params;
+  std::vector<IbTypeInfo> types;
+  std::vector<IbInterfaceInfo> interfaces;
+
+  /// Returns nullptr when @a name is absent or defined more than once with
+  /// different (package, widthExpr) pairs.
+  const IbTypeInfo* findType(std::string_view name) const;
+  /// Returns nullptr when @a name is absent or defined more than once.
+  const IbInterfaceInfo* findInterface(std::string_view name) const;
 };
 
 /// Lazily loads module interfaces through an InputResolver.
@@ -54,15 +93,26 @@ public:
 
   void add(ModuleInterface iface);
 
+  /// Looks up typedef / interface metadata merged from every module whose
+  /// interface was parsed or added so far.
+  const IbTypeInfo* findType(std::string_view name) const;
+  const IbInterfaceInfo* findInterface(std::string_view name) const;
+
   /// Number of interfaces parsed from source so far (cache misses only).
   size_t parseCount() const { return parseCount_; }
 
 private:
+  void mergeMetadata(const ModuleInterface& iface);
+
   class InputResolver& resolver_;
   std::vector<std::string> includePaths_;
   std::vector<std::string> defines_;
   std::unordered_map<std::string, ModuleInterface> cache_;
   std::unordered_set<std::string> notFound_;
+  std::unordered_map<std::string, IbTypeInfo> types_;
+  std::unordered_set<std::string> ambiguousTypes_;
+  std::unordered_map<std::string, IbInterfaceInfo> interfaces_;
+  std::unordered_set<std::string> ambiguousInterfaces_;
   size_t parseCount_ = 0;
 };
 
