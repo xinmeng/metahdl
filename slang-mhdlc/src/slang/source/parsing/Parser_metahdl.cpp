@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 //------------------------------------------------------------------------------
 #include "slang/diagnostics/ParserDiags.h"
+#include "slang/parsing/LexerFacts.h"
 #include "slang/parsing/Parser.h"
 #include "slang/parsing/Preprocessor.h"
 #include "slang/util/ScopeGuard.h"
@@ -380,6 +381,22 @@ MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
                                                      closeParen);
         }
 
+        // Bare connection item: `port;` is the statement form of the implicit
+        // same-name connection `.port(port)`. The dot and the parentheses are
+        // synthesized, and the connected expression is an identifier naming
+        // the port itself, so inference and lowering see the same node shape
+        // as an explicitly written `.port(port)`.
+        if (peek(1).kind == TokenKind::Semicolon) {
+            auto portName = consume();
+            auto dot = missingToken(TokenKind::Dot, portName.location());
+            auto openParen = missingToken(TokenKind::OpenParenthesis, portName.location());
+            auto closeParen = missingToken(TokenKind::CloseParenthesis,
+                                          portName.location() + portName.rawText().size());
+            auto& expr = factory.identifierName(portName);
+            return factory.metaHDLInstanceConnection(dot, portName, openParen, &expr,
+                                                     closeParen);
+        }
+
         // Prefix rule: x_ +
         auto prefix = consume();
         auto plus = expect(TokenKind::Plus);
@@ -409,10 +426,71 @@ MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
     Token closeParen;
     SeparatedSyntaxList<MetaHDLInstanceItemSyntax> items;
     if (peek(TokenKind::OpenParenthesis)) {
-        parseList<isMetaHDLInstanceItemStart, isEndOfParenList>(
-            TokenKind::OpenParenthesis, TokenKind::CloseParenthesis, TokenKind::Comma, openParen,
-            items, closeParen, RequireItems::False, diag::ExpectedPortConnection,
-            [this] { return &parseMetaHDLInstanceItem(); }, AllowEmpty::True);
+        openParen = consume();
+
+        SmallVector<TokenOrSyntax, 16> buffer;
+        auto current = peek();
+        if (isEndOfParenList(current.kind))
+            closeParen = expect(TokenKind::CloseParenthesis);
+        else if (!isMetaHDLInstanceItemStart(current.kind)) {
+            // Same shape as the generic list parser: report at the open
+            // parenthesis and leave a missing close token.
+            if (!haveDiagAtCurrentLoc())
+                addDiag(diag::ExpectedPortConnection, openParen.location());
+            closeParen = missingToken(TokenKind::CloseParenthesis, current.location());
+        }
+        else {
+            while (true) {
+                // A token that cannot start an item (for example a port
+                // declaration keyword in sources that mix declarations into
+                // the list) ends the list here; the closing `)` expectation
+                // below reports it and the enclosing member parser takes
+                // over, so the following text is not swallowed as items.
+                if (!isMetaHDLInstanceItemStart(peek().kind))
+                    break;
+
+                buffer.push_back(&parseMetaHDLInstanceItem());
+
+                auto next = peek();
+                if (next.kind == TokenKind::CloseParenthesis ||
+                    next.kind == TokenKind::EndOfFile) {
+                    break;
+                }
+
+                // `,` separates the legacy connection rules; `;` separates
+                // the statement style items that newer sources mix into the
+                // same list (bare `port;` connections and port declarations).
+                if (next.kind == TokenKind::Comma || next.kind == TokenKind::Semicolon) {
+                    buffer.push_back(consume());
+                    auto after = peek();
+                    if (after.kind == TokenKind::CloseParenthesis ||
+                        after.kind == TokenKind::EndOfFile) {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Missing separator: report it and skip to the next separator
+                // or the end of the list so parsing can make progress.
+                addDiag(diag::ExpectedToken, next.location())
+                    << LexerFacts::getTokenKindText(TokenKind::Comma);
+                while (!peek(TokenKind::Comma) && !peek(TokenKind::Semicolon) &&
+                       !peek(TokenKind::CloseParenthesis) &&
+                       !peek(TokenKind::EndOfFile)) {
+                    skipToken(std::nullopt);
+                }
+
+                auto recovered = peek();
+                if (recovered.kind == TokenKind::CloseParenthesis ||
+                    recovered.kind == TokenKind::EndOfFile) {
+                    break;
+                }
+                buffer.push_back(consume());
+            }
+            closeParen = expect(TokenKind::CloseParenthesis);
+        }
+
+        items = SeparatedSyntaxList<MetaHDLInstanceItemSyntax>(alloc, buffer);
     }
 
     auto semi = expect(TokenKind::Semicolon);

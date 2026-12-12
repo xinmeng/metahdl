@@ -654,6 +654,13 @@ Token Lexer::lexToken(KeywordVersion keywordVersion) {
         case '[':
             return create(TokenKind::OpenBracket);
         case '\\':
+            // MetaHDL escapes its concatenation separator: `\::` produces a
+            // literal `::` scope separator instead of being removed by the
+            // preprocessor.
+            if (options.metaHDLDialect && peek() == ':' && peek(1) == ':') {
+                advance(2);
+                return create(TokenKind::DoubleColon);
+            }
             return lexEscapeSequence(false);
         case ']':
             return create(TokenKind::CloseBracket);

@@ -2117,3 +2117,83 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
   net 的 fail-closed）；新增 fixture `fixtures/typed_io_ip.sv`。
 - real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
   28 ok / 22 error，manifest 未变；无 ok 回退。
+
+* slang-mhdlc 编译器重写（M2）：R5-dialect `::` 拼接与 bare connection
+
+按 `docs/plans/2026-12-12-slang-mhdlc-m2-remaining.md` R5 的方言缺口部分
+实现；`metahdl parse` 语句半部分属于后续任务，本次未动。
+
+** `::`/`::::` 拼接分隔符
+
+- `Lexer.cpp`：MetaHDL 方言（`metaHDLDialect`）下 `\::` 词法为一个
+  `DoubleColon` token（location 指向反斜杠），输出文本为 `::`；`.sv`
+  缓冲区的 escaped identifier 语义保持原样。
+- `MetaHDLDirectives.cpp` 的 `nextMetaProcessed()`：`::` run 只在左侧
+  token 来自宏/`let` 展开或前一次拼接（`lagPasteable`）时才作为拼接
+  分隔符处理——整段 run 一次删除，右侧 token 再拼接一次：
+  ``a_`x::b`` → `a_1b`、``h_`x::::i`` → `h_1i`；右侧不可拼接时（如
+  `({`）只删分隔符，表达式 token 原样交给 parser。拼接逻辑抽成
+  `pasteWith()`，与既有相邻 token 拼接路径分离。
+- 拼接/删除只对 `.mhdl` 缓冲区生效（按 token 原始文件位置判断，replay
+  的 loop body 仍指向 `.mhdl`）；从 `include` 进来的 `.sv` 保持旧的
+  paste-or-pass-through 行为。`pkg::name`/`pkg::CONST` 左侧是普通
+  标识符，不触发删除（R4a 依赖）。
+- `\::` 由原始字符判定，不参与删除；`expandMetaHDLValue` 生成的数字
+  token 位置不变。
+- 嵌套 `for`/`if`/`endfor`/`endif` 连接表达式（gic_ss/naqu 形状）由已有
+  replay 帧展开，parser 不跳过任何 token。
+
+** bare connection item
+
+- `Parser_metahdl.cpp`：连接表内 `Identifier Semicolon` 解析为
+  `MetaHDLInstanceConnection`，missing `dot`/`(`/`)` 的合成方式与 dotless
+  `port(expr)` 一致，表达式为同名 `IdentifierName`。CST/IR/lowering 共用
+  一个节点形状，infer/lower 无需特殊分支。
+- `parseMetaHDLInstance` 的连接表接受 `,` 与 `;` 两种分隔符（后者用于
+  语句式条目）；缺失分隔符仍报 `ExpectedToken(expected ',')` 并跳到
+  下一个分隔符/`)`。遇到不能作为 item 起始的 token（例如 `output`
+  端口声明）时结束连接表，由 `expect(CloseParenthesis)` 与外层成员解析
+  接管，不把后续声明当作坏 item 吞掉。只在打开的连接表内生效，不影响
+  声明或 `type name;` 实例判定。
+- 降低结果为 `.port(port)`；`-verilog` 可表示该形式，未新增 fail-closed。
+
+** 边界
+
+- bare 条目必须带 `;`；`port)` 仍按 prefix rule 报 `ExpectedToken`。
+- `::` 删除不改变左右 token 的 location/trivia；`::::` 后接非拼接 token
+  时只删分隔符。
+- ace 文件的 `output ...;` 端口声明仍在连接表内报错（另一处方言缺口，
+  未在本次实现）：连接表在该 token 前结束，`output` 声明交给成员解析，
+  其 undefined macro 诊断不变。
+- 独立 `.sv` 缓冲区不进入 MetaHDL 处理：`` `X:: `` 不拼接、`\::` 仍是
+  escaped identifier；被 `include` 进 MetaHDL token 流的 `.sv` 保持旧的
+  paste-or-pass-through，不做分隔符删除。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：通过，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过。
+- 单元：463 test cases / 4271 assertions 全绿；targeted `[mhdl-pp]`
+  58 例/142 断言、`[mhdl-parser]` 32 例/454 断言、`[infer][direction]`
+  50 例/494 断言、`[lower][inst]` 27 例/183 断言、`[lower][verilog]`
+  43 例/308 断言、`[e2e][compile]` 15 例/127 断言。
+- golden：27/27 通过；新增 `bare_conn` 用例（bare + 混用分隔符，期望
+  `.port(port)`、`-CL` 锚点保持相对路径）。
+- real-mhdl：37 ok / 38 error（不变）；manifest 1 行文本变化：
+  `ace_to_native_if.mhdl` 主 code 仍为 `ExpectedToken`，诊断从
+  `expected '+'` 推进到 `expected ')'`。bare 条目 43–48 已通过；首个
+  解析错误 48:12（bare run 之后缺 `)`），107:1 的 `);` 报
+  `UnexpectedEndDelim`；其余为无关的 `UnknownDirective`（共 26 条
+  error，声明混入连接表仍属未实现的方言缺口）。
+- top-integration 95P：28 ok / 22 error（不变），无 ok 回退；11 个 error
+  行的主 code 推进（均 error→error）：
+  - `gic_ss.mhdl`、`naqu.mhdl`、`naqu_pkg.mhdl`：`ExpectedToken` →
+    `mhdl::driver.missing-module`。`::` 行 2850/2861 不再报错；`gic_ss`
+    自身首个错误 3938:1（`io_group_dvdd12_0` 缺模块），`naqu` 4169:1，
+    `naqu_pkg` 无自身错误；日志中最早的错误来自依赖 `css.mhdl:872:9`
+    `UnknownDirective`。
+  - `n2core_136{,_0,_4,_16,_32,_72}.mhdl`：`ExpectedIdentifier` →
+    `mhdl::infer.unknown-port`（如 `n2core_136_0.mhdl:149:4`
+    `perseus1_ptwrp_stub` 无 `dft_dummy_in`；`::::` 行 2971+ 已通过）。
+  - `top_misc_north.mhdl` / `top_misc_south.mhdl`：`ExpectedIdentifier` →
+    `mhdl::driver.missing-module`（38:1 / 39:3 缺模块）。

@@ -910,6 +910,54 @@ Token Preprocessor::nextMetaProcessed() {
         return extent;
     };
 
+    // `\::` is the escaped spelling of a literal `::`. The lexer hands it to
+    // us as a DoubleColon token, so recover the escape from the source text:
+    // it must survive the concatenation separator removal below.
+    auto isEscapedColon = [&](const Token& colon) {
+        SourceLocation loc = colon.location();
+        if (sourceManager.isMacroLoc(loc))
+            loc = sourceManager.getFullyOriginalLoc(loc);
+        if (!sourceManager.isFileLoc(loc))
+            return false;
+        std::string_view text = sourceManager.getSourceText(loc.buffer());
+        return loc.offset() < text.size() && text[loc.offset()] == '\\';
+    };
+
+    // The legacy `::` separator removal is a MetaHDL dialect rule only; a
+    // SystemVerilog file pulled into the token stream by an `include keeps its
+    // scope separators. Replayed loop bodies carry their original .mhdl file
+    // location, so this also recognizes them.
+    auto isMetaHDLColon = [&](const Token& colon) {
+        SourceLocation loc = colon.location();
+        if (sourceManager.isMacroLoc(loc))
+            loc = sourceManager.getFullyOriginalLoc(loc);
+        return loc.valid() && isMetaHDLBufferName(loc.buffer());
+    };
+
+    // Appends @a right to the lag token as one spliced token. Returns false
+    // when the right-hand token cannot be pasted (or the texts do not
+    // lex into a single identifier), leaving the caller to decide what to do
+    // with the separator.
+    auto pasteWith = [&](const Token& right) {
+        auto rightExtent = fileExtentOf(right);
+        if (!isPasteCandidate(right) || !rightExtent.valid)
+            return false;
+
+        SmallVector<Token> results;
+        if (!Lexer::concatenateTokens(alloc, sourceManager, lexerOptions, state.lagToken, right,
+                                      results)) {
+            return false;
+        }
+
+        for (size_t i = 0; i + 1 < results.size(); i++)
+            state.outQueue.push_back(results[i]);
+
+        state.lagToken = results.back();
+        state.lagEnd = rightExtent.end;
+        state.lagPasteable = true;
+        return true;
+    };
+
     while (true) {
         if (state.outIndex < state.outQueue.size()) {
             Token result = state.outQueue[state.outIndex++];
@@ -936,25 +984,50 @@ Token Preprocessor::nextMetaProcessed() {
 
         if (token.kind == TokenKind::DoubleColon && state.lagPasteable) {
             Token right = takeToken();
-            auto rightExtent = fileExtentOf(right);
-            if (isPasteCandidate(right) && rightExtent.valid) {
-                SmallVector<Token> results;
-                if (Lexer::concatenateTokens(alloc, sourceManager, lexerOptions, state.lagToken,
-                                             right, results)) {
-                    for (size_t i = 0; i + 1 < results.size(); i++)
-                        state.outQueue.push_back(results[i]);
 
-                    state.lagToken = results.back();
-                    state.lagEnd = rightExtent.end;
-                    state.lagPasteable = true;
+            if (!isMetaHDLColon(token)) {
+                // A SystemVerilog scope operator inside a MetaHDL compilation
+                // (an `include pulled into the stream) keeps its meaning:
+                // paste when the right side allows it, otherwise let `::`
+                // through to the parser.
+                if (pasteWith(right))
                     continue;
-                }
+
+                Token result = state.lagToken;
+                state.clearLag();
+                state.lookahead.push_back(token);
+                state.lookahead.push_back(right);
+                return result;
             }
 
-            // Can't paste; emit the left token and let the `:: through.
+            // The escaped literal separator is not a concatenation separator:
+            // emit the left token and hand `::` and the next token back to
+            // the normal pipeline unchanged.
+            if (isEscapedColon(token)) {
+                Token result = state.lagToken;
+                state.clearLag();
+                state.lookahead.push_back(token);
+                state.lookahead.push_back(right);
+                return result;
+            }
+
+            // An unescaped `::` run acts as a concatenation separator when the
+            // token on its left was produced by a macro expansion or an
+            // earlier paste (legacy vpp deleted the run). Consume the whole
+            // run first so `::::` splices once instead of leaving colons
+            // behind. A plain `pkg::name` never reaches this branch because
+            // `pkg` is not pasteable, so a SystemVerilog package qualifier
+            // keeps its separator.
+            while (right.kind == TokenKind::DoubleColon && !isEscapedColon(right))
+                right = takeToken();
+
+            if (pasteWith(right))
+                continue;
+
+            // The separator is deleted without leaving anything for the
+            // parser; emit the left token and put the right-hand token back.
             Token result = state.lagToken;
             state.clearLag();
-            state.lookahead.push_back(token);
             state.lookahead.push_back(right);
             return result;
         }
