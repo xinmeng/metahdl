@@ -600,6 +600,12 @@ AnnotateMacros = 1 << 5
 - [ ] 如需 override 表达式原文，解析实例语法节点，而非 ParameterSymbol。
 - [ ] 评估头文件依赖导致的 416 模块重建是否可接受；可选 `--no-include-closure`。
 
+** 编译器
+- [ ] regex connrule 性能回归：用 `tests/slang-mhdlc/top_integration/mhdl/95P`
+  中 `pcie*.mhdl`、`cmn700_ptwrp.mhdl` 等大量 `s/pattern/replacement/` 规则
+  测试编译性能，统计规则数/连接数、wall time 与峰值内存，确认没有
+  “规则数 × 连接数”异常退化，并补充可重复的基准或阈值检查。
+
 ** pyslang / netlist
 - [ ] 为 pyslang_netlist 增加 NetlistSerializer 绑定（save/load）。
 - [ ] 增加 NetlistDiagnostics、DOT、寄存器/报表格式化绑定，或继续调用 CLI。

@@ -56,6 +56,36 @@ bool isIncDecKind(SyntaxKind kind) {
 
 std::string tokenText(const parsing::Token& token) { return std::string(token.valueText()); }
 
+/// Returns the source spelling of a MetaHDL rule token with the quotes removed
+/// and `\"` unescaped.
+///
+/// `Token::valueText()` decodes Verilog escape sequences and silently drops the
+/// backslash of an unknown one: the rule `"s/(.*)/\U$1/"` arrives as
+/// `s/(.*)/U$1/` and a regex class such as `"s/foo_s\d//"` degrades to a
+/// literal `d`. MetaHDL rules are not Verilog strings there: the legacy
+/// frontend kept every escape except `\"` and the rules rely on that (case
+/// markers and regex classes), so the rule text is taken from the raw token.
+std::string ruleText(const parsing::Token& token) {
+  std::string_view raw = token.rawText();
+  // Unquoted tokens and triple-quoted (SV-2023) strings keep slang's decoded
+  // text; MetaHDL rules are plain quoted strings.
+  if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"' ||
+      raw.rfind("\"\"\"", 0) == 0)
+    return tokenText(token);
+  raw = raw.substr(1, raw.size() - 2);
+  std::string result;
+  result.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '\\' && i + 1 < raw.size() && raw[i + 1] == '"') {
+      result += '"';
+      ++i;
+      continue;
+    }
+    result += raw[i];
+  }
+  return result;
+}
+
 /// Extracts the base net of an lvalue-ish expression.
 struct NetTarget {
   std::string name;
@@ -120,6 +150,73 @@ bool startsWithDigit(std::string_view text) {
   return !text.empty() && std::isdigit(static_cast<unsigned char>(text.front())) != 0;
 }
 
+// Perl-style case markers (`\U`, `\L`) belong to the MetaHDL replacement text,
+// not to the C++ regex syntax. What a backslash means inside a replacement
+// string is not specified for std::regex_replace and implementations differ, so
+// the replacement never reaches it verbatim: the markers and any other
+// backslashes are swapped for bytes that cannot occur in a net name, `$n` is
+// expanded by regex_replace, and the bytes are resolved afterwards.
+constexpr char kUpperSentinel = '\x01';
+constexpr char kLowerSentinel = '\x02';
+constexpr char kBackslashSentinel = '\x03';
+
+/// Hides case markers and literal backslashes from std::regex_replace.
+std::string encodeReplacement(std::string_view replacement) {
+  std::string encoded;
+  encoded.reserve(replacement.size());
+  for (size_t i = 0; i < replacement.size(); ++i) {
+    const char ch = replacement[i];
+    if (ch != '\\') {
+      encoded += ch;
+      continue;
+    }
+    if (i + 1 < replacement.size() &&
+        (replacement[i + 1] == 'U' || replacement[i + 1] == 'L')) {
+      encoded += replacement[i + 1] == 'U' ? kUpperSentinel : kLowerSentinel;
+      ++i;
+      continue;
+    }
+    encoded += kBackslashSentinel;
+  }
+  return encoded;
+}
+
+/// Applies the case markers of a replacement and restores literal backslashes.
+///
+/// A marker converts the run of characters that follows it up to the next
+/// backslash, space, marker or the end of the text, then disappears. This
+/// mirrors the legacy `ConvertCase` regexes `(\\U)([^ \\]+)` / `(\\L)([^ \\]+)`
+/// (a marker is a backslash there, so it also ends the run), except that text
+/// after the last converted run is kept instead of truncated.
+std::string decodeCaseMarkers(std::string_view replaced) {
+  std::string result;
+  result.reserve(replaced.size());
+  size_t i = 0;
+  while (i < replaced.size()) {
+    const char ch = replaced[i];
+    if (ch == kBackslashSentinel) {
+      result += '\\';
+      ++i;
+      continue;
+    }
+    if (ch != kUpperSentinel && ch != kLowerSentinel) {
+      result += ch;
+      ++i;
+      continue;
+    }
+    const bool upper = ch == kUpperSentinel;
+    ++i;
+    while (i < replaced.size() && replaced[i] != kBackslashSentinel &&
+           replaced[i] != kUpperSentinel && replaced[i] != kLowerSentinel &&
+           replaced[i] != ' ') {
+      const auto code = static_cast<unsigned char>(replaced[i]);
+      result += static_cast<char>(upper ? std::toupper(code) : std::tolower(code));
+      ++i;
+    }
+  }
+  return result;
+}
+
 void applyRegexRule(InstanceConnection& connection, std::string_view rule,
                     std::vector<Diagnostic>& diagnostics) {
   // Rules have the form s<delim>pattern<delim>replacement<delim>flags.
@@ -145,8 +242,13 @@ void applyRegexRule(InstanceConnection& connection, std::string_view rule,
                                                      : replacementEnd - patternEnd - 1));
   try {
     const std::regex regex(pattern);
-    const std::string replaced =
-        std::regex_replace(connection.netName, regex, replacement);
+    // `match_not_null` keeps a rule like `s/(.*)/.../` from also replacing the
+    // empty match at the end of the name, which would append the replacement
+    // text a second time (legacy did the same).
+    const std::string expanded =
+        std::regex_replace(connection.netName, regex, encodeReplacement(replacement),
+                           std::regex_constants::match_not_null);
+    const std::string replaced = decodeCaseMarkers(expanded);
     if (replaced.empty()) {
       // Legacy drops the net when the rewrite is empty: the port stays
       // unconnected.
@@ -182,7 +284,7 @@ void applyRule(std::vector<InstanceConnection>& connections,
                const MetaHDLConnectionRuleSyntax& rule,
                std::vector<Diagnostic>& diagnostics) {
   if (rule.regex) {
-    const std::string text = tokenText(rule.regex);
+    const std::string text = ruleText(rule.regex);
     for (auto& connection : connections) {
       if (connection.unconnected || connection.netName.empty() ||
           connection.direction == PortDir::Interface)
@@ -192,7 +294,7 @@ void applyRule(std::vector<InstanceConnection>& connections,
     return;
   }
   const bool isPrefix = static_cast<bool>(rule.prefix);
-  const std::string affix = isPrefix ? tokenText(rule.prefix) : tokenText(rule.suffix);
+  const std::string affix = isPrefix ? ruleText(rule.prefix) : ruleText(rule.suffix);
   for (auto& connection : connections) {
     if (connection.unconnected || connection.netName.empty() ||
         connection.direction == PortDir::Interface)
