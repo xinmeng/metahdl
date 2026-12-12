@@ -79,6 +79,10 @@ struct GeneratePlan {
   std::vector<int64_t> values;
   /// Selected branch for `if`/`case`; unused for loops.
   size_t branch = 0;
+  /// True when the plan is symbolic (task C): a parameter-dependent loop
+  /// bound or if/case condition. Such constructs are inferred once and
+  /// re-emitted with their original control syntax, not unrolled.
+  bool symbolic = false;
 };
 
 /// Plans how @a node is expanded.

@@ -504,9 +504,14 @@ void scanGeneratedNode(const infer::InferredModule& inferred,
   }
   if (node.kind == infer::GenerateKind::If ||
       node.kind == infer::GenerateKind::Case) {
-    if (node.plannedBranch < node.branches.size())
+    if (node.symbolic) {
+      for (const auto& branch : node.branches)
+        scanGeneratedScope(inferred, branch.scope, /* loopBody */ true);
+    }
+    else if (node.plannedBranch < node.branches.size()) {
       scanGeneratedScope(inferred, node.branches[node.plannedBranch].scope,
                          /* loopBody */ true);
+    }
     return;
   }
   for (const auto& branch : node.branches)

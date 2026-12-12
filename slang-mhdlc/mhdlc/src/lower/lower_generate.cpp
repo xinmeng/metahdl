@@ -421,6 +421,10 @@ struct GenerateEmitter::Impl {
 
   std::string emitLoopIterations(const infer::GenerateNodeIR& node, int indent,
                                  const EmitContext& ctx);
+  std::string emitSymbolicLoop(const infer::GenerateNodeIR& node, int indent,
+                               const EmitContext& ctx);
+  std::string emitSymbolicIfCase(const infer::GenerateNodeIR& node, int indent,
+                                 const EmitContext& ctx);
   std::string emitSelectedBranch(const infer::GenerateNodeIR& node, int indent,
                                  const EmitContext& ctx);
   std::string emitNestedRegion(const infer::GenerateNodeIR& node, int indent,
@@ -451,6 +455,156 @@ std::string GenerateEmitter::Impl::emitNestedRegion(
   appendLine(out, indent, "begin : " + label);
   emitScopeMembers(out, scope, indent + kBlockOffset, ctx, /* entry */ nullptr);
   appendLine(out, indent, "end");
+  return out;
+}
+
+std::string GenerateEmitter::Impl::emitSymbolicLoop(
+    const infer::GenerateNodeIR& node, int indent, const EmitContext&) {
+  if (!node.planned || !node.symbolic ||
+      node.syntax->kind != SyntaxKind::LoopGenerate)
+    throwUnsupported("loop", nodeLocation(node));
+
+  const infer::InferredGenerate* entry = nullptr;
+  if (cursor < inferred.generates.size() &&
+      inferred.generates[cursor].node == &node) {
+    entry = &inferred.generates[cursor++];
+  }
+  if (!entry)
+    throwUnsupported("loop", nodeLocation(node));
+
+  auto& loop = node.syntax->as<LoopGenerateSyntax>();
+  EmitContext inner = withSubst(entry->subst);
+  std::string label = bodyLabel(loop.block);
+  if (!label.empty())
+    label = mapGeneratedName(inner, label);
+  else
+    label = "genblk_" + std::to_string(node.order);
+
+  std::string header = "for (genvar ";
+  header += loop.identifier.valueText();
+  header += " = ";
+  header += generatedExpressionText(*loop.initialExpr, inner);
+  header += "; ";
+  header += generatedExpressionText(*loop.stopExpr, inner);
+  header += "; ";
+  header += generatedExpressionText(*loop.iterationExpr, inner);
+  header += ") begin : " + label;
+
+  std::string out;
+  appendLineDirective(out, inner, nodeLocation(node));
+  appendLine(out, indent, header);
+  std::string declarations =
+      iterationDeclarations(*entry, indent + kBlockOffset, inner);
+  if (!declarations.empty()) {
+    appendLineDirective(out, inner, nodeLocation(node));
+    out += declarations;
+  }
+  emitScopeMembers(out, *entry->scope, indent + kBlockOffset, inner, entry);
+  appendLine(out, indent, "end");
+  return out;
+}
+
+std::string GenerateEmitter::Impl::emitSymbolicIfCase(
+    const infer::GenerateNodeIR& node, int indent, const EmitContext& ctx) {
+  if (!node.planned || !node.symbolic)
+    throwUnsupported(node.kind == infer::GenerateKind::If ? "if" : "case",
+                     nodeLocation(node));
+
+  const auto emitBranch = [&](std::string& out, size_t index,
+                              std::string_view prefix, int branchIndent) {
+    const infer::InferredGenerate* entry = nullptr;
+    if (cursor < inferred.generates.size() &&
+        inferred.generates[cursor].node == &node) {
+      entry = &inferred.generates[cursor++];
+    }
+    if (!entry || entry->branch != index)
+      throwUnsupported(node.kind == infer::GenerateKind::If ? "if" : "case",
+                       nodeLocation(node));
+
+    const auto& branch = node.branches[index];
+    std::string label = bodyLabel(branch.body);
+    if (!label.empty())
+      label = mapGeneratedName(ctx, label);
+    else
+      label = "genblk_" + std::to_string(node.order) + "_" +
+              std::to_string(index);
+
+    appendLine(out, branchIndent,
+               std::string(prefix) + "begin : " + label);
+    EmitContext inner = withSubst(entry->subst);
+    std::string declarations =
+        iterationDeclarations(*entry, branchIndent + kBlockOffset, inner);
+    if (!declarations.empty()) {
+      appendLineDirective(out, inner, nodeLocation(node));
+      out += declarations;
+    }
+    emitScopeMembers(out, *entry->scope, branchIndent + kBlockOffset, inner,
+                     entry);
+    appendLine(out, branchIndent, "end");
+  };
+
+  std::string out;
+  appendLineDirective(out, ctx, nodeLocation(node));
+  if (node.kind == infer::GenerateKind::If) {
+    auto& ifGenerate = node.syntax->as<IfGenerateSyntax>();
+    const std::string condition =
+        generatedExpressionText(*ifGenerate.condition, ctx);
+    const auto emitIfBranch = [&](size_t index, std::string_view leader) {
+      const auto& branch = node.branches[index];
+      std::string label = bodyLabel(branch.body);
+      label = label.empty() ? "genblk_" + std::to_string(node.order) + "_" +
+                                  std::to_string(index)
+                            : mapGeneratedName(ctx, label);
+      appendLine(out, indent, std::string(leader) + "begin : " + label);
+      const infer::InferredGenerate* entry = nullptr;
+      if (cursor < inferred.generates.size() &&
+          inferred.generates[cursor].node == &node)
+        entry = &inferred.generates[cursor++];
+      if (!entry || entry->branch != index)
+        throwUnsupported("if", nodeLocation(node));
+      EmitContext inner = withSubst(entry->subst);
+      std::string declarations =
+          iterationDeclarations(*entry, indent + kBlockOffset, inner);
+      if (!declarations.empty()) {
+        appendLineDirective(out, inner, nodeLocation(node));
+        out += declarations;
+      }
+      emitScopeMembers(out, *entry->scope, indent + kBlockOffset, inner, entry);
+      appendLine(out, indent, "end");
+    };
+    emitIfBranch(0, "if (" + condition + ") ");
+    if (node.branches.size() > 1)
+      emitIfBranch(1, "else ");
+    return out;
+  }
+
+  auto& caseGenerate = node.syntax->as<CaseGenerateSyntax>();
+  const std::string selector =
+      generatedExpressionText(*caseGenerate.condition, ctx);
+  appendLine(out, indent,
+             std::string(caseGenerate.keyword.valueText()) + " (" + selector +
+                 ")");
+  for (size_t index = 0; index < node.branches.size(); ++index) {
+    const CaseItemSyntax* item = node.branches[index].item;
+    std::string prefix;
+    if (item && item->kind == SyntaxKind::StandardCaseItem) {
+      const auto& standard = item->as<StandardCaseItemSyntax>();
+      for (size_t expression = 0; expression < standard.expressions.size();
+           ++expression) {
+        if (expression)
+          prefix += ", ";
+        const ExpressionSyntax* label = standard.expressions[expression];
+        if (label)
+          prefix += generatedExpressionText(*label, ctx);
+      }
+      prefix += ": ";
+    }
+    else {
+      prefix = "default: ";
+    }
+    emitBranch(out, index, prefix, indent + kBlockOffset);
+  }
+  appendLine(out, indent, "endcase");
   return out;
 }
 
@@ -512,13 +666,19 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
       return;
     }
     if (nested.kind == infer::GenerateKind::Loop && nested.planned) {
-      out += emitLoopIterations(nested, indent, ctx);
+      if (nested.symbolic)
+        out += emitSymbolicLoop(nested, indent, ctx);
+      else
+        out += emitLoopIterations(nested, indent, ctx);
       return;
     }
     if ((nested.kind == infer::GenerateKind::If ||
          nested.kind == infer::GenerateKind::Case) &&
         nested.planned) {
-      out += emitSelectedBranch(nested, indent, ctx);
+      if (nested.symbolic)
+        out += emitSymbolicIfCase(nested, indent, ctx);
+      else
+        out += emitSelectedBranch(nested, indent, ctx);
       return;
     }
     if (nested.containsMetaHDL)
@@ -728,8 +888,12 @@ std::string GenerateEmitter::emit(const infer::GenerateNodeIR& node) {
   std::string inner;
   switch (node.kind) {
     case infer::GenerateKind::Loop:
-      inner = impl_->emitLoopIterations(node, kModuleIndent + kBlockOffset,
+      if (node.symbolic)
+        inner = impl_->emitSymbolicLoop(node, kModuleIndent + kBlockOffset,
                                         impl_->base);
+      else
+        inner = impl_->emitLoopIterations(node, kModuleIndent + kBlockOffset,
+                                          impl_->base);
       break;
     case infer::GenerateKind::Region:
       for (const auto& branch : node.branches)
@@ -739,8 +903,12 @@ std::string GenerateEmitter::emit(const infer::GenerateNodeIR& node) {
       break;
     case infer::GenerateKind::If:
     case infer::GenerateKind::Case:
-      inner = impl_->emitSelectedBranch(node, kModuleIndent + kBlockOffset,
-                                        impl_->base);
+      if (node.symbolic)
+        inner = impl_->emitSymbolicIfCase(node, kModuleIndent + kBlockOffset,
+                                          impl_->base);
+      else
+        inner = impl_->emitSelectedBranch(node, kModuleIndent + kBlockOffset,
+                                          impl_->base);
       break;
   }
   if (inner.empty())

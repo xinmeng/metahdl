@@ -1974,6 +1974,29 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       result.diagnostics};
   result.generates = inferGenerateLoops(result.ir, generateContext);
 
+  // A generate-local net has no module-level storage: referencing it from
+  // outside its block would silently create an unrelated implicit net (or
+  // leave the generated declaration undriven). Only explicitly module-level
+  // names may cross the boundary.
+  for (const auto& name : generateLocalNames) {
+    if (result.ir.moduleScope->resolve(name) != NameClass::Unknown)
+      continue;
+    const NetGraph::Node* node = graph.find(name);
+    if (!node)
+      continue;
+    slang::SourceLocation location;
+    if (!node->drivers.empty())
+      location = node->drivers.front();
+    else if (!node->sinks.empty())
+      location = node->sinks.front();
+    result.diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.generate-cross-block-reference",
+        "generated name '" + name +
+            "' is referenced outside its generate block; declare it at module "
+            "level or keep the reference inside the block",
+        location));
+  }
+
   // Fail closed on every active generate construct lowering will not
   // synthesize. Constant loops lowered by A3 are silent; `if`/`case`,
   // symbolic loops, rawcode/control members, subroutines and interface

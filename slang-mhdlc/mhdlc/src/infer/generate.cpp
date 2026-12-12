@@ -136,6 +136,13 @@ public:
     while (owner && !owner->hasParam(name))
       owner = owner->parent();
     if (owner) {
+      // A module `parameter` is overridable and therefore symbolic even when
+      // its default is a literal; `localparam` and iteration-bound genvars
+      // fold normally.
+      if (!owner->isGenerateScope() && !owner->isLocalParam(name)) {
+        auto it = cache_.emplace(key, WidthExpr::symbol(key)).first;
+        return &it->second;
+      }
       if (const ExpressionSyntax* defaultValue = owner->paramDefault(name)) {
         Scope evaluator(&scope_);
         evaluator.setWidthLookup(this);
@@ -439,9 +446,9 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
 /// (`bindGenvar == false`) and only contributes a branch-scoped environment.
 void inferScope(ModuleIR& module, GenerateNodeIR& node,
                 const GenerateScopeIR& branch, const GeneratePlan& plan,
-                size_t iteration, int64_t value, const GenerateSubst& subst,
-                bool bindGenvar, const Scope& parentScope,
-                const ParamEnv& parentParams,
+                size_t iteration, int64_t value, const WidthExpr& genvarValue,
+                const GenerateSubst& subst, bool bindGenvar,
+                const Scope& parentScope, const ParamEnv& parentParams,
                 GenerateInferenceContext& context,
                 std::vector<InferredGenerate>& out) {
   auto holder = std::make_unique<GenerateIterationScope>();
@@ -454,7 +461,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   state->scope = Scope::createGenerateScope(parentScope);
   if (bindGenvar) {
     state->scope->addParam(node.genvarName, nullptr, nullptr);
-    state->paramValues[node.genvarName] = WidthExpr::constant(value);
+    state->paramValues[node.genvarName] = genvarValue;
   }
   state->lookup = std::make_unique<GenerateWidthLookup>(
       state->widths, state->paramValues, parentScope.widthLookup());
@@ -462,11 +469,12 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
 
   ParamEnv localParams = parentParams;
   if (bindGenvar)
-    localParams.bind(node.genvarName, WidthExpr::constant(value));
+    localParams.bind(node.genvarName, genvarValue);
 
   // Local parameters are constants visible in this iteration only.
   for (const ParamIR& param : branch.params) {
-    state->scope->addParam(param.name, param.defaultValue, param.type);
+    state->scope->addParam(param.name, param.defaultValue, param.type,
+                           param.local);
     WidthExpr paramValue = WidthExpr::unknown();
     if (param.defaultValue)
       paramValue = evalConstant(*param.defaultValue, *state->scope);
@@ -772,8 +780,47 @@ void inferIteration(ModuleIR& module, GenerateNodeIR& node,
                     GenerateInferenceContext& context,
                     std::vector<InferredGenerate>& out) {
   const GenerateSubst subst(&parentSubst, node.genvarName, value);
-  inferScope(module, node, branch, plan, iteration, value, subst,
-             /* bindGenvar */ true, parentScope, parentParams, context, out);
+  inferScope(module, node, branch, plan, iteration, value,
+             WidthExpr::constant(value), subst, /* bindGenvar */ true,
+             parentScope, parentParams, context, out);
+}
+
+/// Compares the local signals inferred for every branch of a symbolic if/case.
+///
+/// Both branches are emitted, so a name present in more than one branch must
+/// have the same direction, type, unpacked shape and width in all of them.
+void checkSymbolicBranchConsistency(
+    const GenerateNodeIR& node,
+    const std::vector<InferredGenerate>& entries, size_t begin,
+    std::vector<Diagnostic>& diagnostics) {
+  std::map<std::string, const InferredSignal*> shared;
+  for (size_t index = begin; index < entries.size(); ++index) {
+    if (entries[index].node != &node)
+      continue;
+    for (const InferredSignal& signal : entries[index].signals) {
+      auto [it, inserted] = shared.emplace(signal.name, &signal);
+      if (inserted)
+        continue;
+      const InferredSignal& previous = *it->second;
+      const bool same =
+          previous.direction == signal.direction &&
+          previous.isTyped == signal.isTyped &&
+          previous.typeName == signal.typeName &&
+          previous.typePackage == signal.typePackage &&
+          previous.typeText == signal.typeText &&
+          previous.unpackedDimsText == signal.unpackedDimsText &&
+          previous.width == signal.width;
+      if (same)
+        continue;
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.generate-branch-mismatch",
+          "generate branches infer different types or widths for '" +
+              signal.name + "': " + previous.width.toString() + " vs " +
+              signal.width.toString() + "; both branches are emitted, so the "
+              "shared name must agree",
+          signal.location));
+    }
+  }
 }
 
 void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
@@ -798,6 +845,22 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
     case GenerateKind::Loop: {
       const GeneratePlan plan =
           planGenerate(node, parentScope, context.diagnostics);
+      if (plan.mode == GeneratePlan::Mode::SymLoop) {
+        if (!plan.symbolic)
+          return; // unresolved bound: already reported
+        node.planned = true;
+        node.symbolic = true;
+        node.plannedIterations = 1;
+        if (node.branches.empty())
+          return;
+        const GenerateSubst subst(&parentSubst, node.genvarName, std::nullopt);
+        inferScope(context.module, node, node.branches.front().scope, plan,
+                   /* iteration */ 0, /* value */ 0,
+                   WidthExpr::symbol(node.genvarName), subst,
+                   /* bindGenvar */ true, parentScope, parentParams, context,
+                   out);
+        return;
+      }
       if (plan.mode != GeneratePlan::Mode::ConstLoop)
         return;
       // A constant loop is fully planned even when it is zero-trip: lowering
@@ -821,6 +884,22 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
     case GenerateKind::Case: {
       const GeneratePlan plan =
           planGenerate(node, parentScope, context.diagnostics);
+      if (plan.symbolic) {
+        node.planned = true;
+        node.symbolic = true;
+        const size_t begin = out.size();
+        for (size_t index = 0; index < node.branches.size(); ++index) {
+          GeneratePlan branchPlan = plan;
+          branchPlan.branch = index;
+          inferScope(context.module, node, node.branches[index].scope,
+                     branchPlan, /* iteration */ 0, /* value */ 0,
+                     WidthExpr::unknown(), parentSubst,
+                     /* bindGenvar */ false, parentScope, parentParams, context,
+                     out);
+        }
+        checkSymbolicBranchConsistency(node, out, begin, context.diagnostics);
+        return;
+      }
       if (plan.mode != GeneratePlan::Mode::SelectedIf &&
           plan.mode != GeneratePlan::Mode::SelectedCase)
         return;
@@ -829,9 +908,9 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
       if (plan.branch >= node.branches.size())
         return; // no selected branch: emits nothing
       inferScope(context.module, node, node.branches[plan.branch].scope, plan,
-                 /* iteration */ 0, /* value */ 0, parentSubst,
-                 /* bindGenvar */ false, parentScope, parentParams, context,
-                 out);
+                 /* iteration */ 0, /* value */ 0, WidthExpr::unknown(),
+                 parentSubst, /* bindGenvar */ false, parentScope, parentParams,
+                 context, out);
       return;
     }
   }
@@ -1000,8 +1079,10 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
                             diagnostics);
       return plan;
     }
-    if (!condition.isConstant())
-      return plan; // symbolic: no expansion in task B
+    if (!condition.isConstant()) {
+      plan.symbolic = true;
+      return plan;
+    }
 
     if (node.kind == GenerateKind::If) {
       plan.mode = GeneratePlan::Mode::SelectedIf;
@@ -1042,7 +1123,8 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
           return plan;
         }
         else {
-          return plan; // symbolic case item
+          plan.symbolic = true;
+          return plan;
         }
       }
       if (matched) {
@@ -1091,9 +1173,9 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
     plan.values.clear();
   };
   auto symbolic = [&]() {
-    // Parameter-dependent (symbolic) loops are detected but expanded in task C.
     plan.mode = GeneratePlan::Mode::SymLoop;
     plan.values.clear();
+    plan.symbolic = true;
   };
 
   // Start value.
@@ -1396,8 +1478,15 @@ bool nestedLowerable(const GenerateMemberIR& member, GenerateGap& gap) {
   }
   if ((nested.kind == GenerateKind::If || nested.kind == GenerateKind::Case) &&
       nested.planned) {
-    if (nested.plannedBranch >= nested.branches.size())
+    if (nested.symbolic || nested.plannedBranch >= nested.branches.size()) {
+      if (!nested.symbolic)
+        return true;
+      for (const GenerateBranchIR& branch : nested.branches) {
+        if (!scopeLowerable(branch.scope, /* loopBody */ true, gap))
+          return false;
+      }
       return true;
+    }
     return scopeLowerable(nested.branches[nested.plannedBranch].scope,
                           /* loopBody */ true, gap);
   }
@@ -1520,6 +1609,13 @@ bool nodeLowerable(const GenerateNodeIR& node, GenerateGap& gap) {
       // one is lowerable once inference selected a constant branch; only that
       // branch has to be valid.
       if (node.planned) {
+        if (node.symbolic) {
+          for (const GenerateBranchIR& branch : node.branches) {
+            if (!scopeLowerable(branch.scope, /* loopBody */ true, gap))
+              return false;
+          }
+          return true;
+        }
         if (node.plannedBranch >= node.branches.size())
           return true;
         return scopeLowerable(node.branches[node.plannedBranch].scope,
@@ -1555,7 +1651,7 @@ void walkGapNode(const GenerateNodeIR& node, std::vector<Diagnostic>& diagnostic
   if (generateNodeLowerable(node))
     return;
   if ((node.kind == GenerateKind::If || node.kind == GenerateKind::Case) &&
-      node.planned) {
+      node.planned && !node.symbolic) {
     if (node.plannedBranch < node.branches.size())
       walkGapScope(node.branches[node.plannedBranch].scope, diagnostics);
     return;

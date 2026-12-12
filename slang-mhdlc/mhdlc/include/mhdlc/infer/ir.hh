@@ -80,7 +80,8 @@ public:
   /// Adds a module-level parameter.
   void addParam(std::string_view name,
                 const slang::syntax::ExpressionSyntax* defaultValue = nullptr,
-                const slang::syntax::DataTypeSyntax* type = nullptr);
+                const slang::syntax::DataTypeSyntax* type = nullptr,
+                bool local = false);
 
   /// Adds a function or task name. Names of subroutines are never signals.
   void addSubroutine(std::string_view name,
@@ -89,6 +90,9 @@ public:
   bool hasLocal(std::string_view name) const;
   bool hasSignal(std::string_view name) const;
   bool hasParam(std::string_view name) const;
+  /// True for a `localparam` (or a non-overridable internal parameter). A
+  /// module `parameter` stays overridable and is symbolic in generate planning.
+  bool isLocalParam(std::string_view name) const;
   bool hasSubroutine(std::string_view name) const;
 
   const slang::syntax::DataTypeSyntax* localType(std::string_view name) const;
@@ -127,6 +131,7 @@ private:
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> localTypes_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> signals_;
   std::unordered_map<std::string, const slang::syntax::ExpressionSyntax*> params_;
+  std::unordered_set<std::string> localParams_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> paramTypes_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> subroutines_;
   const WidthLookup* widthLookup_ = nullptr;
@@ -373,6 +378,11 @@ struct GenerateNodeIR {
   /// `branches.size()` when no branch is selected (an `if (0)` without an
   /// `else`, or a `case` with no matching item and no `default`).
   size_t plannedBranch = 0;
+  /// True when the construct is kept symbolic instead of unrolled: a
+  /// parameter-bound loop, or an `if`/`case` whose condition is symbolic.
+  /// Lowering re-emits the original control construct with substitution and
+  /// every branch synthesized in place.
+  bool symbolic = false;
 };
 
 /// A `metahdl` control statement (`metahdl portchk;`,

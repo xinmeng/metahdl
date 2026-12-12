@@ -647,7 +647,8 @@ void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt
   appendParameters(ir.params, stmt);
   for (size_t index = begin; index < ir.params.size(); ++index) {
     const ParamIR& info = ir.params[index];
-    ir.moduleScope->addParam(info.name, info.defaultValue, info.type);
+    ir.moduleScope->addParam(info.name, info.defaultValue, info.type,
+                             info.local);
   }
 }
 
@@ -783,13 +784,19 @@ void Scope::addSignal(std::string_view name, const DataTypeSyntax* type) {
 }
 
 void Scope::addParam(std::string_view name, const ExpressionSyntax* defaultValue,
-                     const DataTypeSyntax* type) {
+                     const DataTypeSyntax* type, bool local) {
   const std::string key(name);
   params_.emplace(key, defaultValue);
   if (defaultValue && params_[key] == nullptr)
     params_[key] = defaultValue;
   if (type)
     paramTypes_.insert_or_assign(key, type);
+  if (local)
+    localParams_.insert(key);
+}
+
+bool Scope::isLocalParam(std::string_view name) const {
+  return localParams_.contains(std::string(name));
 }
 
 void Scope::addSubroutine(std::string_view name, const DataTypeSyntax* returnType) {

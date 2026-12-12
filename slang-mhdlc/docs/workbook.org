@@ -1848,27 +1848,52 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
   内嵌套 `if (1)` 的 genvar 链、lowering 只输出选中分支；纯 SV
   generate 用例不变。
 
+** Task C：参数符号边界与符号 if/case
+
+- **参数 vs localparam**：`Scope` 记录 localparam 标记。生成边界求值时，
+  模块 `parameter`（可被外部覆盖）即使有字面默认值也保持
+  `WidthExpr::symbol`，循环单次符号展开；`localparam`/genvar/字面量仍
+  折叠为常量并逐迭代展开。这样 `parameter N=3` 的循环输出仍保留
+  `for (genvar k=0; k<N; k++)`，改 N 后重新 elaborate 仍成立。
+- **符号循环 lowering**：在 `generate` 内重发原 `for` 头，块内合成
+  局部声明、ff/fsm/实例；名字不做数字替换（`q_k` 保持 `q_k`），由
+  generate 块天然提供每次迭代作用域。`entry.subst` 是 `nullopt` 链，
+  `owns` 仍可做参数化检查。
+- **符号 if/case**：条件/selector 为参数符号时两个分支都推断、都发射；
+  共享名字的 direction/type/unpacked 形状/width 必须一致，否则报
+  `mhdl::infer.generate-branch-mismatch`。lowering 重发
+  `if (...) begin : t ... end else ...` 或 `case (...)`，每个分支
+  合成自己的声明与成员。
+- **跨块引用**：`inferModule` 在 generate 推断后检查生成局部名是否出现
+  在模块级 net graph 中；未在模块作用域显式声明的名字报
+  `mhdl::infer.generate-cross-block-reference`。
+- rawcode/`metahdl` control/port declaration/interface instance 出现在
+  活动 generate（含符号构造任一分支）仍 fail-closed。
+
 ** 验证数据（2026-12-12，本机）
 
 - `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过（新增
   `lower-generate`）。
-- 新增 git-ignored 测试：`infer_generate_test.cpp`（30 例，460 断言，
-  覆盖嵌套/参数/零次/超限/隐式 ff 与实例网/常量 if/case/负例）、
-  `lower_generate_test.cpp`（8 例，62 断言，覆盖常量循环、零次、纯 SV
-  透传、注释、Verilog-2001、if/case 选择；正例均 elaborate 0 error）。
+- 新增 git-ignored 测试：`infer_generate_test.cpp`（32 例，473 断言，
+  覆盖嵌套/参数/零次/超限/隐式 ff 与实例网/常量 if/case/符号分支一致性/
+  跨块引用）、`lower_generate_test.cpp`（12 例，88 断言，覆盖常量循环、
+  零次、纯 SV 透传、注释、Verilog-2001、if/case 选择、符号循环/if/case；
+  正例均 elaborate 0 error）。
 - golden：新增 `generate_const`（`nonport [k:0] w_k`、`modc` 实例、
-  `ff` 目标 `q_k`、`-CL`）、`generate_if`（if/case 选中分支）与
+  `ff` 目标 `q_k`、`-CL`）、`generate_if`（if/case 选中分支）、
+  `generate_symbolic`（参数循环与符号 if 双分支）与
   `generate_passthrough`；全部 golden 通过。
 - real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
   28 ok / 22 error，manifest 未变；无 ok 回退。
 
 ** 边界与后续
 
-- 参数符号循环/符号 `if/case` 尚未展开，当前仍报
-  `mhdl::infer.generate-unsupported`；Task C 实现单次符号分析与分支
-  类型一致性。
-- pattern/`matches` 形式的 case generate 以及非常量 case item 仍按符号
-  构造处理。
+- pattern/`matches` 形式的 case generate 仍 fail-closed；普通常量/符号
+  case 已支持。符号分支之间只比较同名局部信号，FSM 状态常量的同名冲突
+  尚未单独诊断。
+- 符号循环中的隐式 ff 目标/实例连接网按 genvar 段判定局部名；没有
+  genvar 段的连接网仍按模块级网处理，跨块引用由
+  `generate-cross-block-reference` 拦截。
 - active generate 内的 interface 实例、rawcode/`metahdl` control/
   subroutine/port declaration 仍 fail-closed。
 - pass-through 成员的行尾注释（`assign w_k = i; // tail`）仍可能丢失；
