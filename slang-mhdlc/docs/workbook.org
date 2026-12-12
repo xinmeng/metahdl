@@ -1714,3 +1714,47 @@ packed 宽度仍是元素宽度。
 ** 提交
 
 `test(mhdlc): cover unpacked MDA declarations and refresh baselines`
+
+* slang-mhdlc 编译器重写（M2-C）：IB 仅头解析与 interface-only 源
+
+真实 DWC/95P 语料暴露了两类 IB 解析问题：vendor 把多个 RTL 文件拼接成
+一个 `.v`（以 `==ttar==` 分隔），以及 module body 里带无法解析的宏/寄存器
+属性；旧实现把整棵 SyntaxTree 的任何 error 都当作致命，导致 header 明明
+完整却报 `ib-parse-error`。另外，只有 interface 声明、没有 module 的
+`.sv` 源不会被 Driver/ModuleDB 加载。
+
+** 实现语义
+
+- **仅头解析**（`ib_parser.cpp`）：仍解析完整 SyntaxTree 以取得 package
+  typedef 和 interface modport，但按源区间分类诊断。module header、
+  package/interface declaration、typedef 声明区的 error 保持致命；module
+  body、body include、拼接文件分隔符等 error 忽略。header 有 parser
+  inserted missing token 时仍抛出，避免返回被截断的端口表。
+- **interface-only 源**（`ib_parser.cpp`/`module_db.cpp`/`driver.cpp`）：
+  新增 `IbFileContents { modules, interfaces }` 与 `parseIbFile()`；
+  `ModuleDB::addInterfaces()` 合并独立 interface 定义。Driver 维护独立的
+  `knownInterfaces_`，不再为 interface 造 fake module；同 stem 的
+  `foo.sv`（`interface foo`）可满足 interface 依赖。
+- **ModuleDB 惰性查找**：`find(name)` 定位到 interface-only 文件时合并其
+  interface 定义并把该名字记入 `notFound_`，返回 nullptr，让推断按
+  interface instance 分类，而不是抛 "module not found"。
+- 限定与边界：源解析仍按文件名 stem 匹配；`foo.sv` 声明
+  `interface bar` 不能解析 `bar` 依赖（显式把文件作为输入可以）。interface
+  body 仍整体保护，非 modport 区的 vendor 宏错误仍会使该文件失败。
+
+** 验证数据（2026-12-12，本机）
+
+- `ctest --test-dir mhdlc/build --output-on-failure`：32/32 通过。
+- real-mhdl：75 文件 **34 ok / 41 error**（R2 前 26 ok / 49 error）；
+  `ib-parse-error` 7 → 0，无 ok 回退。8 个文件从 error → ok；4 个文件推进
+  到 `mhdl::infer.instance-width-conflict`。
+- top-integration 95P：50 文件 **28 ok / 22 error**（R2 前 27 ok / 23 error）；
+  `95P/cmn_ppu.mhdl` 从 `ib-parse-error` 变为 ok，其余码计数不变。
+- 新增测试（git-ignored）：header/body 分离、坏 header 仍致命、
+  package/interface 诊断保护、`parseIbFile` 独立 interface、interface-only
+  端到端 `-mb/-ib/-C` 与 modport 负例。
+
+** 提交
+
+`fix(mhdlc): parse IP headers independently of module bodies`
+`feat(mhdlc): resolve interface-only SystemVerilog sources`
