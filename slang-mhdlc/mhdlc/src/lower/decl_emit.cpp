@@ -12,6 +12,20 @@ namespace {
 
 constexpr int kBodyIndent = 3;
 
+bool hasWildcardImport(const slang::syntax::MetaHDLModuleSyntax& unit,
+                       std::string_view package) {
+  for (const auto* member : unit.members) {
+    if (!member || member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
+      continue;
+    auto& decl = member->as<slang::syntax::PackageImportDeclarationSyntax>();
+    for (const auto* item : decl.items) {
+      if (item && item->package.valueText() == package && item->item.valueText() == "*")
+        return true;
+    }
+  }
+  return false;
+}
+
 std::string_view directionKeyword(mhdlc::PortDir dir) {
   switch (dir) {
     case mhdlc::PortDir::Input:
@@ -188,6 +202,10 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   // deduplicated.
   bool anyImport = false;
   for (const auto& package : inferred.packageImports) {
+    // An explicit source `import pkg::*;` is hoisted above this section; do
+    // not duplicate it. A specific-item import still needs the wildcard.
+    if (hasWildcardImport(unit, package))
+      continue;
     appendLine(out, kBodyIndent, "import " + package + "::*;");
     anyImport = true;
   }
