@@ -80,6 +80,115 @@ std::string rawText(const SourceManager& sourceManager, const SyntaxNode& node) 
   return text;
 }
 
+/// A source region whose parse errors make the extracted interface unreliable.
+///
+/// IB extraction needs the module header (name, parameters, ports), package
+/// declarations (typedefs), typedef declarations, and interface declarations
+/// (ports and modports). Errors outside these regions belong to a module or
+/// interface body: vendors ship concatenated RTL files and bodies with macros
+/// the parser cannot handle, but those bodies do not contribute to the
+/// interface, so their errors are ignored.
+struct ProtectedRange {
+  SourceRange range;
+  /// Syntax node that owns @a range. Parser recovery inserts missing tokens
+  /// into the owning node; that is used to tell a malformed declaration from a
+  /// diagnostic that merely points at the next declaration's first token.
+  const SyntaxNode* owner = nullptr;
+};
+
+bool hasMissingTokens(const SyntaxNode& node) {
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const SyntaxNode* child = node.childNode(i)) {
+      if (hasMissingTokens(*child))
+        return true;
+      continue;
+    }
+    if (node.childToken(i).isMissing())
+      return true;
+  }
+  return false;
+}
+
+void collectProtectedRanges(const CompilationUnitSyntax& root,
+                            std::vector<ProtectedRange>& ranges) {
+  auto addTypedefs = [&ranges](const SyntaxList<MemberSyntax>& members) {
+    for (auto member : members) {
+      if (member->kind == SyntaxKind::TypedefDeclaration ||
+          member->kind == SyntaxKind::ForwardTypedefDeclaration)
+        ranges.push_back(ProtectedRange{member->sourceRange(), member});
+    }
+  };
+
+  for (auto member : root.members) {
+    switch (member->kind) {
+      case SyntaxKind::ModuleDeclaration: {
+        // Only the header is protected. Body parameters are still read when
+        // the body happens to parse, but a broken body must not invalidate the
+        // header ports.
+        const auto& declaration = member->as<ModuleDeclarationSyntax>();
+        ranges.push_back(
+            ProtectedRange{declaration.header->sourceRange(), declaration.header.get()});
+        addTypedefs(declaration.members);
+        break;
+      }
+      case SyntaxKind::InterfaceDeclaration:
+      case SyntaxKind::PackageDeclaration:
+        // Interfaces carry ports and modports in their body; packages carry
+        // the typedefs type resolution relies on. Their whole declaration is
+        // therefore as load-bearing as a module header.
+        ranges.push_back(ProtectedRange{member->sourceRange(), member});
+        break;
+      case SyntaxKind::TypedefDeclaration:
+      case SyntaxKind::ForwardTypedefDeclaration:
+        ranges.push_back(ProtectedRange{member->sourceRange(), member});
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+/// Returns true when @a location is inside @a range, including its first
+/// character. Preprocessor buffers (includes and macro expansions) are mapped
+/// back into the compilation-unit space so an error in a header include stays
+/// attributed to the header.
+bool rangeContains(const SourceManager& sourceManager, SourceRange range,
+                   SourceLocation location) {
+  if (!location.valid() || !range.start().valid() || !range.end().valid())
+    return false;
+  const auto beforeStart =
+      sourceManager.isBeforeInCompilationUnit(location, range.start());
+  if (!beforeStart || *beforeStart)
+    return false;
+  const auto beforeEnd =
+      sourceManager.isBeforeInCompilationUnit(location, range.end());
+  return !beforeEnd || *beforeEnd;
+}
+
+bool isProtectedDiagnostic(const SourceManager& sourceManager,
+                           const std::vector<ProtectedRange>& ranges,
+                           SourceLocation location) {
+  // A diagnostic without a source location cannot be attributed to a body;
+  // keep it fatal rather than silently dropping a possible header error.
+  if (!location.valid())
+    return true;
+  for (const auto& entry : ranges) {
+    if (!rangeContains(sourceManager, entry.range, location))
+      continue;
+    // A diagnostic exactly at the first token is the recovery point for the
+    // preceding bad member (slang anchors a missing token at the next token it
+    // does not consume). When the declaration itself has no missing tokens the
+    // error belongs to that junk, e.g. the `==ttar==` separators in
+    // vendor-concatenated IP that immediately precede the next `module`. Keep
+    // it fatal when the declaration is genuinely incomplete.
+    if (location == entry.range.start() && entry.owner &&
+        !hasMissingTokens(*entry.owner))
+      continue;
+    return true;
+  }
+  return false;
+}
+
 PortDir directionOf(const parsing::Token& token) {
   switch (token.kind) {
     case parsing::TokenKind::InputKeyword:
@@ -1345,23 +1454,10 @@ std::vector<ModuleInterface> parseIbInterfaces(
   }
   auto tree = *treeOrError;
 
-  std::string errors;
-  DiagnosticEngine engine(sourceManager);
-  for (const auto& diagnostic : tree->diagnostics()) {
-    if (diagnostic.isError())
-      errors += engine.formatMessage(diagnostic);
-  }
-  if (!errors.empty())
-    throw std::runtime_error(errors);
-
-  TypeTable table;
   std::vector<const ModuleDeclarationSyntax*> modules;
   std::vector<const ModuleDeclarationSyntax*> interfaceDecls;
   for (auto member : tree->root().as<CompilationUnitSyntax>().members) {
     switch (member->kind) {
-      case SyntaxKind::PackageDeclaration:
-        addPackageTypes(table, member->as<ModuleDeclarationSyntax>());
-        break;
       case SyntaxKind::InterfaceDeclaration:
         interfaceDecls.push_back(&member->as<ModuleDeclarationSyntax>());
         break;
@@ -1371,6 +1467,36 @@ std::vector<ModuleInterface> parseIbInterfaces(
       default:
         break;
     }
+  }
+
+  std::vector<ProtectedRange> protectedRanges;
+  collectProtectedRanges(tree->root().as<CompilationUnitSyntax>(), protectedRanges);
+
+  std::string errors;
+  DiagnosticEngine engine(sourceManager);
+  for (const auto& diagnostic : tree->diagnostics()) {
+    if (!diagnostic.isError())
+      continue;
+    if (isProtectedDiagnostic(sourceManager, protectedRanges, diagnostic.location))
+      errors += engine.formatMessage(diagnostic);
+  }
+  // A header that recovery turned into a partial syntax node is unusable for
+  // IB construction even if its diagnostic landed on the recovery token at the
+  // declaration boundary. Do not silently return a truncated port list.
+  for (const auto* module : modules) {
+    if (module->header->name.isMissing() || hasMissingTokens(*module->header)) {
+      errors += "malformed header for module '";
+      errors += module->header->name.valueText();
+      errors += "'";
+    }
+  }
+  if (!errors.empty())
+    throw std::runtime_error(errors);
+
+  TypeTable table;
+  for (auto member : tree->root().as<CompilationUnitSyntax>().members) {
+    if (member->kind == SyntaxKind::PackageDeclaration)
+      addPackageTypes(table, member->as<ModuleDeclarationSyntax>());
   }
   for (const auto* module : modules)
     addModuleTypes(table, *module);
