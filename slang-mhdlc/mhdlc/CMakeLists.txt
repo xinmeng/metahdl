@@ -32,9 +32,19 @@ add_executable(slang-mhdlc src/main.cpp)
 target_link_libraries(slang-mhdlc PRIVATE mhdlc_core)
 
 if(MHDLC_BUILD_TESTS)
-  set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
-  set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
-  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/catch2" catch2-build)
+  # Tests are local-only (not checked in); they live under <worktree>/tests
+  # with one directory per mode. A checkout without them still builds.
   enable_testing()
-  add_subdirectory(tests)
+  set(MHDLC_LOCAL_TESTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../tests")
+  if(EXISTS "${MHDLC_LOCAL_TESTS_DIR}/slang-mhdlc/CMakeLists.txt")
+    set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
+    set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../src/catch2" catch2-build)
+    add_subdirectory("${MHDLC_LOCAL_TESTS_DIR}/slang-mhdlc"
+                     "${CMAKE_CURRENT_BINARY_DIR}/tests/slang-mhdlc")
+  endif()
+  if(EXISTS "${MHDLC_LOCAL_TESTS_DIR}/slang-analysis/CMakeLists.txt")
+    add_subdirectory("${MHDLC_LOCAL_TESTS_DIR}/slang-analysis"
+                     "${CMAKE_CURRENT_BINARY_DIR}/tests/slang-analysis")
+  endif()
 endif()

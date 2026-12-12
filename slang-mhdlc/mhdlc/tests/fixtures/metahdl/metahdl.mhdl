@@ -1,8 +1,0 @@
-metahdl + portchk;
-metahdl - verbose;
-metahdl portchk;
-metahdl clock = clk_125M;
-metahdl width = 32;
-metahdl message "MetaHDL control directives";
-metahdl exit;
-nonport internal_net;

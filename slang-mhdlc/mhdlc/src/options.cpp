@@ -118,10 +118,10 @@ options:
   -ib        Specify IP Base directory, all subdirectories are searched.
   -D         Define macro as used in VCS or GCC.
   -C         Copy V/SV codes touched by compiler into output directory.
-  -CL        Output code location for cross referencing between .v/.sv and .mhdl source.
+  -CL        Output `line directives linking generated .v/.sv to .mhdl source.
   -E         Preserve macro after preprocessing.
   -F         Fast dependency resolving, first found file win.
-  -L         NOT output `line directive from preprocessor
+  -L         Do NOT output `line directives (overrides -CL).
   -f         Specify a list of files to be processed.
   -o         Specify output base directory.
              METAHDL_OUTPUT_PATH environment variable.
@@ -188,7 +188,7 @@ Options parseCommandLine(int argc, char** argv) {
     else if (arg == "-C")
       opt.copySources = true;
     else if (arg == "-CL")
-      opt.codeLocation = true;
+      opt.lineDirective = true;
     else if (arg == "-o")
       opt.outputBase = requireValue(argc, argv, i, arg);
     else if (arg == "-l")

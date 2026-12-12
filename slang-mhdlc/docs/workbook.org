@@ -450,6 +450,55 @@ slang -E --preprocess-source -I <src> <file.sv>
   - 循环上限 `CompilationOptions.maxGenerateSteps`（默认 131072，CLI `--max-generate-steps`）。
   - 只做结构展开，不执行 always/initial 的过程语句。
 
+** golden 专项：注释保真与 `line 指令（2026-12-12）
+
+- 手动更新 `golden/mhdl/ff.mhdl`：ff 块后增加多行块注释、`always_comb`
+  和文件末尾独立行注释，暴露两个 lowering 问题。
+- 修复 1（`lower.cpp` 未修改成员路径）：synthesized 声明区/ff/fsm/instance/
+  rawcode 之后的首个未修改成员，按该成员首 token 的源行重新输出
+  `` `line ``。指令放在前导注释/空行之后、原缩进之前，使代码行与源行
+  1:1；连续未修改成员共享上一条指令。
+- 修复 2（EOF trivia）：`endOfFileTrivia` 把 EOF token 的 trivia 拆成
+  同行部分（仍拼到上一输出行）与其余部分（独立行注释和空行原样追加，
+  仅裁掉末尾纯空白）；`fidelity` 与 `ff` 的末尾注释不再丢失。
+- CLI 调整（用户要求）：`` `line `` 默认不生成，`-CL` 开启，`-L` 覆盖
+  关闭；旧 `-CL` 的 `// <file>:<line>` 注释输出移除。golden 的 16 个
+  用例全部带 `-CL`，runner 统一在 golden 目录内以相对 `-mb mhdl` 编译，
+  指令路径固定为 `mhdl/...`（去掉 `@LINE@` 特例）；DWC 也在 dwc/ 内用
+  相对 `-mb` + `-CL`，并正向检查 `line 指令存在；driver/e2e 均带 `-CL`。
+- 新增 golden：
+  - `verbatim`（`-CL`）：odd 缩进成员注释、双空行、块注释、`always_comb`
+    内部大缩进与空行、`end` 后同行注释、tab 缩进的 EOF 注释，逐字节固定。
+  - `line_directives`（`-CL`）：固定声明区 line 1、assign line 8、ff
+    line 10、ff 后 always_comb line 16 共四条指令。
+  - `ff_verilog` 拆到 `ff_verilog/ff.mhdl`（模块名仍为 `ff`，输出镜像为
+    `ff_verilog/ff.v`）。
+- 移除 `mhdl::infer.unused-output`：模块 output 本来就可以没有内部负载，
+  逐输出告警无意义；`exitonlintwarning` 测试改用 multi-driver。
+- 验证：golden 16/16；ctest 26/26；DWC 仍通过。
+
+** DWC 端口类型推断用例（2026-12-12）
+
+- 在 `pex16_DWC_pcie_ctl` 使用的 DWC 库模块中选取：
+  `pex16_xplh_dllp_decoder`（enum 输入 + packed-struct 输出，Plh/）、
+  `pex16_pm_active_flags`（struct 输入/输出，power_management/）、
+  `pex16_DWC_pcie_ordrb_tlpel_arb_out`（纯 interface 端口，Ordrb/）。
+- 新增 `.mhdl`：`infer_struct_ports`、`infer_struct_vectors`、
+  `infer_struct_in_out`、`infer_if_ports`、`infer_if_explicit`。
+- 结果（M1 行为，已由 runner 固定）：
+  - struct/enum 端口方向可正确推断（含 struct 输入与输出两种方向）；
+    宽度无法解析时保持 1-bit，并报 `unknown-port-width`（每个端口一条）。
+  - 显式向量连接可补足宽度：`dllp_struct` = 24b pyld + 8b type + 1b valid
+    = 33 bit，生成 `output logic [32:0]`，无 width-conflict；IB 端口本身
+    仍按 unknown 报告。
+  - interface 端口识别为 `PortDir::Interface`：默认不自动同名连接，
+    生成 `.b_clk()`；显式 `.b_clk(b_clk)` 原样透传、不建网/不生成顶层端口。
+    M1 无 interface 实例声明语法，生成文件把名字留给外层设计提供。
+- `run_dwc_test.sh` 增加五项编译 + 生成行/告警/路径/parse 断言；五个
+  `.mhdl` 在实例端口列表内用注释记录模块绝对源路径（注释不进入生成
+  文件，确定性检查不受影响）。
+- 验证：`ctest -R '^dwc$'` 通过（~5.0 s）；全量 ctest 26/26。
+
 * 问题与解决记录
 
 | 问题 | 根因 | 解决 |
@@ -907,9 +956,9 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
   `-verilog` 对 package/import 报 `mhdl::verilog-unsupported`。
 - `.sv` 输出与 `-verilog` Verilog-2001 输出；`--*-case-modifier` 三种
   策略；SV-only 构造在 Verilog 模式按 legacy 宏块/报错 fail-closed。
-- 默认输出 `` `line `` 指令：声明区锚定第 1 行，ff/fsm/例化合成块锚定各自
-  首 token 行；未修改 body 成员沿用前一条指令（逐成员指令留待 M2）。
-  `-L` 关闭指令；`-CL` 输出独立的 `// <file>:<line>` 注释。
+- `-CL` 输出 `` `line `` 指令（默认关闭，`-L` 覆盖关闭）：声明区锚定
+  第 1 行，ff/fsm/例化合成块锚定各自首 token 行；合成块之后的首个未修改
+  body 成员按自身首 token 重新锚定，连续未修改成员共享上一条指令。
 
 *** 驱动与用户控制（`mhdlc/src/driver.cpp`、`src/driver/metahdl_vars.cpp`）
 
@@ -939,25 +988,35 @@ M0 内容保留在上方作为历史记录。M1 在 M0 共享接口只扩展、�
 - `ctest --test-dir mhdlc/build --output-on-failure` →
   `100% tests passed out of 26`，本机 5.8–6.7 s，含 golden、dwc、
   analysis-dispatch、driver、e2e-basic。
-- `./mhdlc/build/tests/mhdlc_tests` →
+- `./mhdlc/build/tests/slang-mhdlc/mhdlc_tests` →
   `All tests passed (1977 assertions in 241 test cases)`。
-- golden runner → `golden: 14 case(s) passed`：`ff`、`ff_verilog`、
-  `fsm_cmdrx`、`arbiter`、`moda_top`、`modc_wrap`、`fidelity`，
-  以及语法覆盖用例 `preproc`（`let` 函数、`` `:: ``、`switch/while`）、
-  `fsm_evar`（EVAR clock/reset、`ff;`、`ff clk;`、`fsm_nc`）、
-  `controls`（modname/outfile/portchk/message、nonport）、`rawcode`、
-  `sv_mix`（package/import、初始化声明、always_comb、裸 generate）、
-  `int_ip_top`（IB int/byte 宽度与默认连接）、`fsm_verilog`
+- golden runner → `golden: 16 case(s) passed`：`ff`、`ff_verilog`、
+  `fsm_cmdrx`、`arbiter`、`moda_top`、`modc_wrap`、`fidelity`、`verbatim`、
+  `line_directives`，以及语法覆盖用例 `preproc`（`let` 函数、`` `:: ``、
+  `switch/while`）、`fsm_evar`（EVAR clock/reset、`ff;`、`ff clk;`、
+  `fsm_nc`）、`controls`（modname/outfile/portchk/message、nonport）、
+  `rawcode`、`sv_mix`（package/import、初始化声明、always_comb、裸
+  generate）、`int_ip_top`（IB int/byte 宽度与默认连接）、`fsm_verilog`
   （legacy `` `ifdef USE_UNIQUE `` 形式）；每个用例逐字节比对
   `expected/<case>/`，并检查缺失/多余输出、绝对路径和 parse/elaborate。
-  含 golden expected 的最终修复均在用例扩充前完成，未修改既有 golden。
+  所有用例均带 `-CL` 并在 golden 目录内以相对 `-mb mhdl` 编译，指令
+  路径固定为 `mhdl/...`；`verbatim` 固定注释/用户缩进/空行的逐字节
+  保真，`line_directives` 固定 `` `line 1/8/10/16
+  "mhdl/line_directives.mhdl" `` 四条指令（声明、ff 前的 assign、ff、
+  ff 之后的 always_comb）。`ff_verilog` 改用独立 fixture
+  `ff_verilog/ff.mhdl`，因为手动更新后的 `ff.mhdl` 含 Verilog-2001
+  不支持的块内声明。
 - DWC runner → `dwc: ok (942 DWC ports, 942 expanded connections, full
-  elaboration, definition resolved)`。接口快照：942 端口、1 参数、
+  elaboration, definition resolved; rule-expanded top: 942 connections,
+  full elaboration, definition resolved)`。接口快照：942 端口、1 参数、
   input=249 / output=693 / inout=0 / interface=0；生成 `top_pcie.sv`
-  2892 行 / 101905 字节；`DWC_pcie_ctl.lst` 的 673 个文件以单一共享
-  预处理编译单元 elaborate，0 error（约 4800 warning，仅 warning）；
-  约 743 MiB 峰值 RSS、~0.93 s。Runner 在 300 s 超时/OOM 时回退
-  parse-only，本机未触发回退。
+  2892 行 / 101905 字节，以及前缀规则例化的 `top_pcie_rules.sv`
+  （`dwc_ +` 覆盖 942 端口，显式覆盖 core_clk/sticky_rst_n）；两个 top
+  均以 `DWC_pcie_ctl.lst` 的 673 个文件作为单一共享预处理编译单元
+  elaborate，0 error（约 4800 warning，仅 warning）；约 743 MiB 峰值
+  RSS、每个 top ~0.9–1.0 s，runner 约 4.5 s。Runner 在 300 s 超时/OOM
+  时回退 parse-only，本机未触发回退。生成文件写入 runner 的临时目录，
+  测试结束即删除（不入库）。
 - 现有 Python 回归（未改动 `slang_mhdlc_py`）：
   `ctest --test-dir src/slang-netlist/build -R python-shell-tests` →
   `Ran 67 tests ... OK`；`python3 -m unittest discover -s scripts/tests` →
@@ -1094,7 +1153,8 @@ M1 验收按“生成代码可 parse+elaborate、接口/结构等价”判定，
 *** 测试覆盖边界
 
 - golden/DWC runner 以退出码 0 且无 error 为通过，不比较 warning 文本
-  （unused-output、CaseRedundantDefault、PortWidthTruncate 等预期存在）。
+  （DWC 目前仍有 55 条 unknown-port-width，elaboration 有
+  CaseRedundantDefault/PortWidthTruncate 等）。
 - DWC 快照绑定 6.10a-lu03 的端口名/宽度；升级需重新冻结，不能盲目更新。
 - DWC 断言覆盖接口快照、生成行、942 连接数和定义解析；不校验每个端口的
   方向/宽度（slang 对宽度失配只给 warning，方向翻转也可能 elaborate
@@ -1117,14 +1177,16 @@ cmake -S mhdlc -B mhdlc/build -G Ninja \
 cmake --build mhdlc/build -j 8
 ctest --test-dir mhdlc/build --output-on-failure
 
-# 单测 / golden / DWC
-./mhdlc/build/tests/mhdlc_tests
-bash mhdlc/tests/golden/run_golden.sh \
-  ./mhdlc/build/slang-mhdlc ./mhdlc/build/tests/golden_elaborate mhdlc/tests/golden
-DWC_SRC=<i_DWC_pcie_ctl_X16/src> bash mhdlc/tests/dwc/run_dwc_test.sh \
-  ./mhdlc/build/slang-mhdlc ./mhdlc/build/tests/dwc_ib_summary \
-  ./mhdlc/build/tests/golden_elaborate ./mhdlc/build/tests/dwc_slang_elaborate \
-  mhdlc/tests/dwc
+# 单测 / golden / DWC（测试树为 worktree 根目录 tests/，本地目录、不入库）
+./mhdlc/build/tests/slang-mhdlc/mhdlc_tests
+bash ../tests/slang-mhdlc/golden/run_golden.sh \
+  ./mhdlc/build/slang-mhdlc ./mhdlc/build/tests/slang-mhdlc/golden_elaborate \
+  ../tests/slang-mhdlc/golden
+DWC_SRC=<i_DWC_pcie_ctl_X16/src> bash ../tests/slang-mhdlc/dwc/run_dwc_test.sh \
+  ./mhdlc/build/slang-mhdlc ./mhdlc/build/tests/slang-mhdlc/dwc_ib_summary \
+  ./mhdlc/build/tests/slang-mhdlc/golden_elaborate \
+  ./mhdlc/build/tests/slang-mhdlc/dwc_slang_elaborate \
+  ../tests/slang-mhdlc/dwc
 
 # design-analysis 回归（Python 包未改动）
 ctest --test-dir src/slang-netlist/build -R python-shell-tests --output-on-failure
@@ -1140,7 +1202,15 @@ python3 scripts/vendor.py check slang
 - 规格：`docs/specs/2026-12-11-slang-mhdlc-rewrite-design.md`。
 - 计划：`docs/plans/2026-12-11-slang-mhdlc-rewrite.md`（M0 Task 1–8，
   M1 Task 9–37）。
-- 测试清单：`mhdlc/tests/CMakeLists.txt`；golden 清单：
-  `mhdlc/tests/golden/cases.conf`；DWC 说明：`mhdlc/tests/dwc/README.md`。
+- 测试清单（本地、不入库）：`../tests/slang-mhdlc/CMakeLists.txt`；golden
+  清单：`../tests/slang-mhdlc/golden/cases.conf`；DWC 说明：
+  `../tests/slang-mhdlc/dwc/README.md`；交互测试入口：
+  `../tests/slang-analysis/`（含 `run_python_tests.sh`）。
+- 编译模式测试采用“每个测试目录自带 mhdl/ 与 sv/”的结构：
+  `golden/mhdl` + `golden/sv/<case>`（元数据在 `golden/log`）、
+  `dwc/mhdl` + `dwc/sv`（摘要/日志在 `dwc/log`）、
+  `driver|e2e-basic/mhdl` + `.../sv` + `.../log`、`unit/mhdl` +
+  `unit/sv`（Catch2 夹具与 e2e 生成）。`tests/` 由根 `.gitignore` 的 `/tests/` 忽略，
+  生成物不会扩散到仓库其它位置。
 - vendored 方言改动：`src/slang/source/parsing/MetaHDLDirectives.cpp`、
   `Parser_metahdl.cpp`；快照见 `vendor/patches/slang/local.patch`。

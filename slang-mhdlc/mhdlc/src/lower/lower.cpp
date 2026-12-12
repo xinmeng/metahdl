@@ -173,15 +173,52 @@ void appendSynthesizedChunk(std::string& out, std::string_view leading, std::str
   appendChunk(out, chunk, firstChunk);
 }
 
-/// Same-line trailing comment carried by the end-of-file token, i.e. a comment
-/// after the last body member. Returns an empty string when the module syntax
-/// is detached from its compilation unit.
-std::string endOfFileTrailingComment(const slang::syntax::MetaHDLModuleSyntax& unit) {
+/// Trivia carried by the end-of-file token, i.e. everything after the last body
+/// member. The first line can hold a comment that belongs on the previous
+/// output line; the remaining lines hold own-line comments and blank lines.
+struct EndOfFileTrivia {
+  std::string sameLineComment;
+  std::string remaining;
+};
+
+/// Splits the EOF trivia into the same-line part and the verbatim remainder.
+/// Both are empty when the module syntax is detached from its compilation unit.
+EndOfFileTrivia endOfFileTrivia(const slang::syntax::MetaHDLModuleSyntax& unit) {
+  EndOfFileTrivia result;
   const slang::syntax::SyntaxNode* parent = unit.parent;
   if (!parent || parent->kind != slang::syntax::SyntaxKind::CompilationUnit)
-    return {};
-  return sameLineTrailingComment(
-      parent->as<slang::syntax::CompilationUnitSyntax>().endOfFile);
+    return result;
+  const auto& eof = parent->as<slang::syntax::CompilationUnitSyntax>().endOfFile;
+  result.sameLineComment = sameLineTrailingComment(eof);
+  std::string raw;
+  size_t split = std::string::npos;
+  for (const auto& trivia : eof.trivia()) {
+    raw += trivia.getRawText();
+    // Split after the EndOfLine trivia, not at the first newline character: a
+    // same-line block comment may itself contain newlines and must not be
+    // repeated in the remainder.
+    if (split == std::string::npos &&
+        trivia.kind == slang::parsing::TriviaKind::EndOfLine)
+      split = raw.size();
+  }
+  if (split != std::string::npos)
+    result.remaining = raw.substr(split);
+  return result;
+}
+
+/// Appends the EOF trivia after the first line break verbatim, so own-line
+/// comments after the last member survive lowering. Trailing whitespace-only
+/// content is dropped; the caller's `endmodule` spacing adds the final newline.
+void appendEndOfFileText(std::string& out, std::string_view text) {
+  size_t end = text.size();
+  while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+                     text[end - 1] == '\r' || text[end - 1] == '\n'))
+    --end;
+  if (end == 0)
+    return;
+  out += text.substr(0, end);
+  if (out.back() != '\n')
+    out += '\n';
 }
 
 /// Source file name for @a location: the path the driver used to load the
@@ -192,24 +229,8 @@ std::string_view sourceFileName(const EmitContext& ctx, slang::SourceLocation lo
   return ctx.sourceManager->getFileName(location);
 }
 
-/// `-CL`: a comment linking a generated construct to its `.mhdl` source line.
-/// This mirrors the legacy compiler's `PrintLoc` (`// <file>:<line>`).
-///
-/// The comment is written to a synthesized body buffer (not directly to @a out)
-/// so it always lands on its own line, before the generated construct. The
-/// module-level call is the only caller that appends to an empty @a out.
-void appendCodeLocation(std::string& out, const EmitContext& ctx,
-                        slang::SourceLocation location) {
-  if (!ctx.options.codeLocation || !ctx.sourceManager || !location.valid())
-    return;
-  out += "// ";
-  out += std::string(sourceFileName(ctx, location));
-  out += ':';
-  out += std::to_string(ctx.sourceManager->getLineNumber(location));
-  out += '\n';
-}
-
-/// `` `line <line> "<file>" 0`` for a synthesized chunk (`-L` disables it).
+/// `` `line <line> "<file>" 0`` for a synthesized chunk. Output is opt-in via
+/// `-CL`; `-L` overrides it and disables the directives again.
 ///
 /// Scheme (W5a Fix D, documented in the W5a report):
 /// - the synthesized declaration section is anchored at source line 1;
@@ -217,11 +238,14 @@ void appendCodeLocation(std::string& out, const EmitContext& ctx,
 ///   first source token;
 /// - the directive is the last preamble line, directly before the first
 ///   generated code line, so that line maps 1:1 to the source line;
-/// - rawcode and unmodified members inherit the preceding directive.
+/// - rawcode is emitted verbatim without an inner directive; an unmodified
+///   member following a synthesized chunk (or the declarations) is anchored
+///   at its own first token, after its leading comment/blank-line trivia.
 void appendLineDirective(std::string& out, const EmitContext& ctx,
                          slang::SourceLocation location,
                          std::optional<size_t> lineOverride = std::nullopt) {
-  if (ctx.options.noLineDirective || !ctx.sourceManager || !location.valid())
+  if (!ctx.options.lineDirective || ctx.options.noLineDirective ||
+      !ctx.sourceManager || !location.valid())
     return;
   const size_t line = lineOverride.value_or(ctx.sourceManager->getLineNumber(location));
   out += "`line ";
@@ -472,8 +496,6 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                         const infer::InferredModule& inferred,
                         const EmitContext& ctx) {
   std::string out;
-  if (ctx.options.codeLocation && ctx.sourceManager && !unit.members.empty())
-    appendCodeLocation(out, ctx, unit.getFirstToken().location());
   // Packages are file-scope constructs: hoist every top-level package verbatim
   // above the module so package declarations and their imports are legal
   // SystemVerilog (I3). The body loop skips them as synthesized members.
@@ -533,6 +555,11 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
 
   size_t fallbackOrder = 0;
   bool firstChunk = true;
+  // The declaration section is synthesized, so the first body chunk needs a
+  // fresh anchor; after every synthesized block the next verbatim member does
+  // too. Consecutive verbatim members stay contiguous in the source, so one
+  // anchor is enough until a synthesized chunk intervenes again.
+  bool needLineDirective = true;
   for (const auto* member : unit.members) {
     const size_t memberOrder = fallbackOrder++;
     if (!member)
@@ -573,23 +600,23 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
             member->getFirstToken().location()});
       }
       std::string body;
-      appendCodeLocation(body, ctx, member->getFirstToken().location());
       appendLineDirective(body, ctx, member->getFirstToken().location());
       appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index], ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
+      needLineDirective = true;
       continue;
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLFFStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
-      appendCodeLocation(body, ctx, member->getFirstToken().location());
       appendLineDirective(body, ctx, member->getFirstToken().location());
       appendFfBlock(body, member->as<slang::syntax::MetaHDLFFStatementSyntax>(),
                     inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
+      needLineDirective = true;
       continue;
     }
 
@@ -597,23 +624,23 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
         member->kind == slang::syntax::SyntaxKind::MetaHDLFSMNCStatement) {
       const infer::BlockIR* block = inferred.ir.findBlock(*member);
       std::string body;
-      appendCodeLocation(body, ctx, member->getFirstToken().location());
       appendLineDirective(body, ctx, member->getFirstToken().location());
       appendFsmBlock(body, member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
                      inferred.ir, block ? block->order : memberOrder, ctx);
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
+      needLineDirective = true;
       continue;
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLRawCode) {
-      // Rawcode is emitted verbatim; a location comment still precedes the
-      // block, but no `line directive is emitted inside raw text.
+      // Rawcode is emitted verbatim; no `line directive is emitted inside raw
+      // text, and the following unmodified member is re-anchored.
       std::string body;
-      appendCodeLocation(body, ctx, member->getFirstToken().location());
       body += rawCodeText(member->as<slang::syntax::MetaHDLRawCodeSyntax>());
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
+      needLineDirective = true;
       continue;
     }
 
@@ -621,15 +648,56 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     // re-indentation and no injected blank lines; the next member's leading
     // trivia carries the original separation (Task 31 / spec 6.3).
     std::string chunk = dialectText(*member, ctx);
-    if (firstChunk)
+    std::string leading = leadingTriviaText(member->getFirstToken());
+    if (firstChunk) {
       chunk = std::string(stripLeadingNewlines(chunk));
-    appendChunk(out, chunk, firstChunk);
+      leading = std::string(stripLeadingNewlines(leading));
+    }
+    if (needLineDirective) {
+      // Re-anchor at the member's first source token. The directive goes
+      // after the leading comments/blank lines and before the original
+      // indentation, so the first code line maps 1:1 to its source line.
+      const size_t leadingSize = leading.size();
+      const bool hasLeadingPrefix =
+          chunk.size() >= leadingSize &&
+          chunk.compare(0, leadingSize, leading) == 0;
+      if (hasLeadingPrefix) {
+        std::string head = std::move(leading);
+        std::string indent;
+        const size_t lastNewline = head.rfind('\n');
+        if (lastNewline != std::string::npos) {
+          indent = head.substr(lastNewline + 1);
+          head.erase(lastNewline + 1);
+        }
+        else {
+          indent = std::move(head);
+          head.clear();
+        }
+        appendChunk(out, head, firstChunk);
+        if (!out.empty() && out.back() != '\n')
+          out += '\n';
+        appendLineDirective(out, ctx, member->getFirstToken().location());
+        appendChunk(out, indent + chunk.substr(leadingSize), false);
+      }
+      else {
+        if (!out.empty() && out.back() != '\n')
+          out += '\n';
+        appendLineDirective(out, ctx, member->getFirstToken().location());
+        appendChunk(out, chunk, firstChunk);
+      }
+      needLineDirective = false;
+    }
+    else {
+      appendChunk(out, chunk, firstChunk);
+    }
     firstChunk = false;
   }
 
   if (!out.empty() && out.back() != '\n')
     out += '\n';
-  appendTrailingComment(out, endOfFileTrailingComment(unit));
+  const EndOfFileTrivia trailing = endOfFileTrivia(unit);
+  appendTrailingComment(out, trailing.sameLineComment);
+  appendEndOfFileText(out, trailing.remaining);
   // Established style: one blank line before `endmodule`.
   if (out.size() < 2 || out[out.size() - 2] != '\n')
     out += '\n';

@@ -1086,20 +1086,8 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
           node.drivers.empty() ? SourceLocation() : node.drivers.front()));
     }
   }
-  for (const auto& [name, direction] : result.directions) {
-    if (direction != PortDir::Output && direction != PortDir::Inout)
-      continue;
-    const Node* node = find(name);
-    if (node && !node->sinks.empty())
-      continue;
-    SourceLocation location;
-    if (node && !node->drivers.empty())
-      location = node->drivers.front();
-    else if (explicitInfo.count(name))
-      location = explicitInfo[name]->location;
-    result.diagnostics.push_back(Diagnostic::warning(
-        "mhdl::infer.unused-output", "output '" + name + "' is not used", location));
-  }
+  // Outputs are roots of the module boundary; having no internal load is
+  // normal, so no unused-output lint is reported.
 
   sortDiagnostics(result.diagnostics);
   return result;

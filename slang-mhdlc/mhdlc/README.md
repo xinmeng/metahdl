@@ -13,9 +13,12 @@ Lexer/Parser 的 MetaHDL 编译器重写。本目录（`mhdlc/`）是 C++ 主程
 mhdlc/
 ├── CMakeLists.txt         # 独立工程；add_subdirectory(../src/slang)
 ├── include/mhdlc/         # 公共头（options/input_resolver/ib_parser/module_db/driver/…）
-├── src/                   # 实现
-└── tests/                 # Catch2 单测 + shell 集成测试 + fixtures
+└── src/                   # 实现
 ```
+
+测试不在工程树内（不入库）：本地测试位于 worktree 根目录的 `tests/`，
+按模式分为 `tests/slang-mhdlc/`（编译模式）与 `tests/slang-analysis/`
+（交互/design-analysis 模式）。CMake 仅在检测到该目录时才构建测试目标。
 
 ## 构建（离线）
 
@@ -58,14 +61,21 @@ M1 编译器模式限制：
 
 - 被例化模块按 `<module>.mhdl/.sv/.v` 文件名自动加载；无法从文件名推断的模块报
   `mhdl::driver.missing-module`。
-- 默认输出 `` `line `` 指令：声明区锚定到源文件第 1 行，每个合成成员
-  （`ff`/`fsm`/例化）锚定到其首 token 所在行，`-L` 关闭这些指令。未修改的
-  body 成员沿用前一条指令，不单独输出逐成员指令（该限制为 M1 已知缺口，
-  逐成员指令留待 M2）。
+- `` `line `` 指令由 `-CL` 开启（默认关闭，`-L` 覆盖关闭）：声明区锚定到
+  源文件第 1 行，每个合成成员（`ff`/`fsm`/例化）锚定到其首 token 所在行，
+  合成块之后的未修改成员按自身首 token 重新锚定。
 - `-C` 复制原始 `.v/.sv` 源文件（旧工具复制的是预处理后的 token 流）。
 - IB 解析只提取 module 端口/参数，不做 body-skip 优化（见 spec §4.4）。
 
 ## 测试
+
+测试树为本地目录 `<worktree>/tests/`（`.gitignore` 中的 `/tests/`，不入库）：
+
+- `tests/slang-mhdlc/`：Catch2 单测、fixtures、golden、DWC、driver/e2e。
+  测试二进制位于 `mhdlc/build/tests/slang-mhdlc/`。
+- `tests/slang-analysis/`：`analysis_dispatch_test.sh` 与
+  `run_python_tests.sh`（运行 vendored `slang_mhdlc_py` 的
+  `python-shell-tests`）。
 
 - Catch2 单测：`mhdlc_tests`，按 21 个过滤组注册（完整列表见
   `ctest --test-dir mhdlc/build -N`）：`options`、`input-resolver`、
@@ -78,8 +88,10 @@ M1 编译器模式限制：
   `driver`（SV/MHDL 编译、`-f`、`-l`、用法错误、M1 fail-closed 诊断）、
   `e2e-basic`（输出镜像、`-verilog`、`-CL/-L`、`-C`、`-f`、message/exit、
   循环/缺失依赖、`-mb`/`-ib` 子目录与 `METAHDL_SEARCH_PATH` include 搜索）、
-  `e2e-compile`（生成代码 slang parse+elaborate）、`golden`（14 个逐字节
-  快照，覆盖 ff/fsm/fsm_nc、预处理 `for/while/switch/let/::`、例化规则、
-  metahdl 变量、nonport/rawcode、package/import、初始化声明与 SV 直通）、
+  `e2e-compile`（生成代码 slang parse+elaborate）、`golden`（16 个逐字节
+  快照，全部带 `-CL` 并固定 `` `line `` 指令；覆盖 ff/fsm/fsm_nc、预处理
+  `for/while/switch/let/::`、例化规则、metahdl 变量、nonport/rawcode、
+  package/import、初始化声明、SV 直通、注释/缩进保真（`verbatim`）与
+  指令锚点（`line_directives`））、
   `dwc`（外部 DWC PCIe 集成，无源码时 SKIP）。
 

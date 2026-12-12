@@ -145,8 +145,7 @@ bool MetaHDLVariables::lintWarningIsFatal(slang::SourceLocation location) const 
 }
 
 bool MetaHDLVariables::isLintDiagnostic(std::string_view code) {
-  return code == "mhdl::infer.portchk" || code == "mhdl::infer.multi-driver" ||
-         code == "mhdl::infer.unused-output";
+  return code == "mhdl::infer.portchk" || code == "mhdl::infer.multi-driver";
 }
 
 MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,

@@ -18,7 +18,7 @@ struct Options {
   std::vector<std::string> defines; // -D
   std::string logFile;              // -l
   bool copySources = false;         // -C
-  bool codeLocation = false;        // -CL
+  bool lineDirective = false;       // -CL (opt-in)
   bool preserveIfdef = false;       // -E
   bool fastDepend = false;          // -F
   bool noLineDirective = false;     // -L
