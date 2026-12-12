@@ -2449,3 +2449,120 @@ regex connrule（95P 副本，外部 design root 仅用于 IB 解析）：
   unresolved 情况提升为 fatal，需要按 scope 区分 `u.sig` 层次引用。
 - `MHDLC_CONNECTION_RULE_STATS` 是 opt-in stderr 诊断；正常编译输出
   不变。统计为进程级单线程计数，不支持并发 inference。
+
+* 测试覆盖（2026-12-12）：95P missing-module 清理与 security/SMMU 真实项目语料
+
+六域测试目录（`preprocessor/ syntax/ parameter/ infer/ control/ realproj/`）
+落位后，本轮补齐两处：95P 语料中指向“design 树内无定义模块”的
+`mhdl::driver.missing-module` 噪声，以及安全/SMMU 真实项目语料的 manifest
+回归。`tests/` 整树在 `slang_mhdlc` worktree 中 git-ignored，本轮未提交任何
+测试文件，产品代码零改动。
+
+** 95P missing-module 清理
+
+- 来源：`tests/slang-mhdlc/infer/top_integration`，语料 `mhdl/95P`
+  （50 个 `.mhdl`），清理前基线 28 ok / 22 error / 0 skip。
+- 判定方法：从 manifest 与 `log/95P/*.stderr.log` 收集
+  `cannot find MetaHDL or SystemVerilog source for module '<name>'`，再到
+  `/Users/zh0019/works/h/naqu/src/naqu/design` 全树（`.sv/.v/.mhdl`）按
+  `module <name>` 检索定义。
+- 结论：31 个模块名里只有 `regdisp_io012_crg012` 有定义，且定义不在同名
+  文件，而在拼接寄存器 bundle `register/rtl/regslv_x4_pcs_reg.v` 的
+  `==ttar==` 段。resolver 以文件 stem 建索引，`register/rtl` 已经是 `-ib`
+  root，再加 root 也不会命中；按任务规则保留该实例，只报告 root 缺口。
+- 其余 30 个模块在 design 树内没有任何 `module` 定义（多为第三方 IP stub：
+  `pck600*`、`hj_gp_regslice`、`adb400_r3_bas_common`、`axi_pmu`、`Uart`、
+  `gic700_its_wrap_1_1`、`cse600_ela`、`coresight_*`、
+  `multi_stage_*`/`multi_bit_beat_set`/`crg_top*`、`io_group_*`、
+  `dft_naqu_wrap`、`regdisp_*`），删除整条实例化语句（含参数覆盖、多行
+  端口列表、regex 连接规则与结尾分号），注释与 org anchor 不动。
+- 删除统计：5 个文件、54 条语句、1643 行。
+
+| 文件 | 条数 | 行数 |
+|---|---|---|
+| `top_misc_north.mhdl` | 27 | 770 |
+| `top_misc_south.mhdl` | 10 | 347 |
+| `naqu.mhdl` | 5 | 180 |
+| `gic_ss.mhdl` | 5 | 125 |
+| `css.mhdl` | 7 | 221 |
+
+  其中 `css.mhdl` 的 7 条（`css600_atbupsizer_32to64`、
+  `coresight_atb_async_64bit`、`coresight_apb_async_32bit`）当前没有
+  missing-module 诊断：该文件先被 `` `pex16_CX_NFUNC `` 等 vendor 宏的
+  UnknownDirective 拦住，不进入依赖解析；它们同属“design 内无定义”的
+  实例，一并清理，避免留下同类潜伏噪声。
+
+- 复跑与逐行比对：`run_test.sh --build --update` 重录 manifest 后仅两行
+  变化，无 ok→error：
+  - `top_misc_north.mhdl`：首个缺失模块由 `css600_atbupsizer_32to64` 变为
+    唯一保留的 `regdisp_io012_crg012`（仍 error）。
+  - `top_misc_south.mhdl`：主码由 `mhdl::driver.missing-module` 变为
+    `mhdl::infer.unused-signal`；被删的 `crg_top` 实例原来驱动的
+    `crg_top*_epll_*` 等网变回无驱动，属删除实例的直接结果，按要求不再
+    删无关构造。
+- 新基线：50 files，28 ok / 22 error / 0 skip（与清理前相同）；带
+  missing-module 的记录由 5 个文件 / 31 个模块降为 4 个文件 / 1 个模块
+  （`regdisp_io012_crg012`，design 内有定义）。`--build` 复核
+  `manifest verification passed (50 source file(s))`。
+- 备注：`refresh_mhdl.sh` 会从外部设计树重拷贝语料，清理结果随之还原，
+  重录基线前需重做。曾验证把 bundle 文件作为显式输入可以解析到
+  `regdisp_io012_crg012`，但会让 3.7 MB 拼接寄存器文件进入每次编译，并
+  暴露删除实例后的约 70 条 undriven lint，收益不成立，故未改 runner。
+
+** security/SMMU 真实项目语料
+
+- 新目录 `tests/slang-mhdlc/realproj/security_smmu/`，仿 `dwc/real` 与
+  `top_integration`：
+  - `mhdl/security/`：`security/design/mhdl` 的 34 个 `.mhdl` + 5 个安全
+    头文件（`.vh`，仅供 include，不进 manifest）；
+  - `mhdl/smmu/`：`smmu/mhdl` 的 7 个 `.mhdl`；
+  - `refresh_mhdl.sh`（两个默认路径，只读源，`--refresh` 调用）、
+    `Makefile`（`HELPER_BINS := golden_elaborate` + `runner_build.mk`）、
+    `README.md`、`run_test.sh`、`manifest.tsv`。
+- runner 要点：`-mb mhdl` 使两个子树在语料内部互相解析；`-ib` 覆盖 security
+  rtl、`_sop` 常用 cell、`register/rtl`、`smmu/top` 与 `mmu_700` 逻辑树；
+  `-I` 覆盖安全头、`_sop` 头、`naqu_dft_macro.vh` 与 mmu_700 includes；
+  `-D CELL_WRAPPER_DEFAULT_VENDOR=0`；每文件 120 s 超时
+  （`SECURITY_SMMU_TIMEOUT`）；语料、security root、SMMU root 或 design
+  root 任一缺失时打印 SKIP 并 exit 0。
+- 生成 SV 自检：禁止出现本地 test 路径；绝对 `` `line `` anchor 只允许是
+  `.vh/.svh` 共享头（现仅 `_sop/rtl/common_funcs.vh`，其
+  localparam/function 会展开进模块体）。
+- 首次基线：41 files，14 ok / 27 error / 0 skip，无崩溃/超时。主码分布：
+  18 `mhdl::driver.missing-module`、4 `mhdl::infer.mda-shape-unresolved`、
+  2 `mhdl::infer.unresolved-width`、1 `mhdl::infer.unused-signal`、
+  1 `mhdl::infer.portchk`、1 `ExpectedExpression`。
+- 缺失模块分两类：第三方 IP stub（design 树无定义），以及 10 个
+  `regslv_regmap`/`regslv_{,sec_}smmu_{s,ns}_reg`/
+  `regslv_{mailbox_reg,da_flr_slv,q_allocation}` —— 它们定义在拼接 bundle
+  （`register/rtl/regslv_cmn_q_channel_ctrl.v`、
+  `security/design/rtl/rciep/rdl/rtl/regslv_irpt_src.v`）里，stem 索引同样
+  看不到；两目录均已是 `-ib` root。
+- ctest 注册：`add_test(NAME security-smmu ...)`，`TIMEOUT 1200`。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake -S mhdlc -B mhdlc/build` 重新生成：注册 `security-smmu`，共 38 个
+  测试。
+- `ctest --test-dir mhdlc/build --output-on-failure`：100% tests passed out
+  of 38（124.91 s），含新增 `security-smmu`（17.98 s）；golden 31 例、
+  `real-mhdl`、`top-integration` 均通过。
+- `real-mhdl`：75 files，37 ok / 38 error / 0 skip（不变），manifest 校验
+  通过。
+- `top-integration` 95P：50 files，28 ok / 22 error / 0 skip，manifest 校验
+  通过（missing-module 记录见上）。
+- `security-smmu`：41 files，14 ok / 27 error / 0 skip，manifest 校验通过；
+  `--refresh` 后重跑结果一致；`--clean` 静默通过；额外放入无关 `.mhdl`
+  时校验按预期失败（发现集与 manifest 不一致）。
+- 越界检查：未改产品源码、未改外部 design 树；测试目录不入库。
+
+** 风险与后续
+
+- 语料刷新（`--refresh`）会还原 95P 的手工清理，需要重做；长期做法是让
+  design 树提供对应 stub，或让 runner 只报送“定义存在”的缺失模块。
+- bundle 内定义的模块（`regdisp_io012_crg012` 与 10 个 `regslv_*`）需要
+  解析器对“一个文件多个 module”的 bundle 建索引，或 runner 增加显式输入；
+  两者都超出测试范围。
+- security/SMMU 语料的 27 个 error 里，`mda-shape-unresolved`/
+  `unresolved-width`/`portchk`/`ExpectedExpression` 是编译器后续工作项，
+  基线已如实记录，未做任何放宽。
