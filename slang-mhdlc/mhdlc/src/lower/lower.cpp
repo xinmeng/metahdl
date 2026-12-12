@@ -114,6 +114,12 @@ bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
       // Hoisted to the top of the module body so port widths that reference a
       // package localparam resolve (I3); never printed in source order.
       return true;
+    case SyntaxKind::TypedefDeclaration:
+    case SyntaxKind::ForwardTypedefDeclaration:
+      // Module-body typedefs are hoisted to the declaration section so ports
+      // and internal signals declare their types before use; never printed in
+      // source order.
+      return true;
     case SyntaxKind::DataDeclaration: {
       auto& declaration = member.as<slang::syntax::DataDeclarationSyntax>();
       if (isInstanceDeclaration(ir, declaration))

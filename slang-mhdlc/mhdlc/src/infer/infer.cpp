@@ -1186,8 +1186,15 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
     }
     return WidthExpr::unknown();
   }
-  if (decl.isTyped && !decl.typeName.empty())
+  if (decl.isTyped && !decl.typeName.empty()) {
+    // A module-body typedef is sized from the local type table (a bare local
+    // type has no database definition); a failed local definition stays
+    // unresolved instead of falling back to a same-named IB typedef.
+    if (decl.type && decl.typePackage.empty() &&
+        findLocalTypeInfo(scope, decl.typeName) != nullptr)
+      return typeWidth(*decl.type, scope, &diagnostics);
     return WidthExpr::unknown();
+  }
   return typeWidth(*decl.type, scope, &diagnostics);
 }
 
@@ -1796,6 +1803,52 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
 
   result.fsms = checkFsms(result.ir, result.diagnostics);
 
+  // Parameter environment and width lookup are installed before any typed
+  // declaration is resolved: module-body typedef dimensions fold through the
+  // same parameter bindings as every other width expression. The declared
+  // widths are filled after the instance/interface tables are complete.
+  const ParamEnv moduleParams = moduleParamEnv(result.ir);
+
+  // Phase A width table. Explicit declarations are fixed; implicit nets start
+  // unresolved and are widened by assignments.
+  std::map<std::string, WidthExpr> widths;
+  std::set<std::string> explicitWidths;
+
+  // Packed shapes inferred from select chains on undeclared nets. The width
+  // lookup sees the map by reference, so filling it later is visible to every
+  // later width query.
+  std::map<std::string, std::vector<WidthExpr>> inferredShapes;
+  std::map<std::string, std::string> inferredShapeTexts;
+
+  // Package constants of the same MetaHDL compilation unit answer `pkg::W`
+  // references in ranges and expressions. The lookup is installed before the
+  // declaration widths are computed so a scoped constant folds like an
+  // imported one; its scope is the whole width fixed point.
+  const PackageConstants scopedPackageConstants =
+      collectPackageConstants(*result.ir.syntax);
+  SignalWidthLookup lookup(widths, moduleParams, inferredShapes, db,
+                           scopedPackageConstants);
+  result.ir.moduleScope->setWidthLookup(&lookup);
+
+  // Module-body typedefs: resolve the local type table and fold its metadata
+  // into the declarations that name a local type. A local definition shadows an
+  // IB typedef with the same name; a definition that cannot be represented is
+  // reported by resolveLocalTypedefs and never falls back to a guessed width.
+  resolveLocalTypedefs(*result.ir.moduleScope, result.diagnostics);
+  for (auto& decl : result.ir.decls) {
+    if (!decl.isTyped || decl.typeResolved || decl.typeName.empty() ||
+        !decl.typePackage.empty())
+      continue;
+    const IbTypeInfo* local =
+        result.ir.moduleScope->findLocalTypeInfo(decl.typeName);
+    if (!local)
+      continue;
+    decl.typeResolved = true;
+    decl.typeKind = local->kind;
+    decl.typeWidthExpr = local->widthExpr;
+    decl.typeWidthUnknown = local->widthUnknown;
+  }
+
   const std::vector<ResolvedInstance> instances =
       resolveInstances(result.ir, db, result.diagnostics);
 
@@ -1806,10 +1859,13 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
 
   // A named type ModuleDB cannot resolve has no width and cannot be emitted.
   // Inline struct/union/enum declarations are self-contained and never reach
-  // this path.
+  // this path. Module-body typedefs are defined by this module and were
+  // resolved (or reported) above.
   std::set<std::string> reportedUnknownTypes;
   for (const auto& decl : result.ir.decls) {
     if (!decl.isTyped || decl.typeResolved || decl.typeName.empty())
+      continue;
+    if (result.ir.moduleScope->hasLocalTypedef(decl.typeName))
       continue;
     // Multi-dimensional packed types are reported as unsupported widths below;
     // they are not missing definitions.
@@ -1832,7 +1888,6 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // Parameter environments of every module instance. One environment per
   // resolved instance is built once and shared by interface array sizing and
   // port-width constraints, so override diagnostics are reported once.
-  const ParamEnv moduleParams = moduleParamEnv(result.ir);
   std::vector<ParamEnv> instanceEnvs;
   instanceEnvs.reserve(instances.size());
   for (const auto& resolved : instances) {
@@ -1905,27 +1960,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     result.instances.push_back(std::move(instance));
   }
 
-  // Phase A width table. Explicit declarations are fixed; implicit nets start
-  // unresolved and are widened by assignments.
-  std::map<std::string, WidthExpr> widths;
-  std::set<std::string> explicitWidths;
-
-  // Packed shapes inferred from select chains on undeclared nets. The width
-  // lookup sees the map by reference, so filling it later is visible to every
-  // later width query.
-  std::map<std::string, std::vector<WidthExpr>> inferredShapes;
-  std::map<std::string, std::string> inferredShapeTexts;
-
-  // Package constants of the same MetaHDL compilation unit answer `pkg::W`
-  // references in ranges and expressions. The lookup is installed before the
-  // declaration widths are computed so a scoped constant folds like an
-  // imported one; its scope is the whole width fixed point.
-  const PackageConstants scopedPackageConstants =
-      collectPackageConstants(*result.ir.syntax);
-  SignalWidthLookup lookup(widths, moduleParams, inferredShapes, db,
-                           scopedPackageConstants);
-  result.ir.moduleScope->setWidthLookup(&lookup);
-
+  // Phase A declaration widths, now that every declaration and local typedef
+  // is known.
   std::vector<Diagnostic> widthDiagnostics;
   for (const auto& decl : result.ir.decls) {
     const WidthExpr width =
@@ -2445,8 +2481,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     signal.isInterface = decl && decl->isInterface;
     signal.hasInitializer = decl && decl->hasInitializer;
     signal.inGenerate = decl && decl->inGenerate;
-    if (decl)
+    if (decl) {
+      signal.declKind = decl->kind;
       signal.unpackedDimsText = decl->unpackedDimsText;
+    }
     signal.location = signalLocation(decl, node);
     if (auto typeIt = typeResult.types.find(name); typeIt != typeResult.types.end()) {
       signal.isTyped = true;
@@ -2481,6 +2519,23 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       signal.sinks = locationList(node->sinks);
     }
     signal.driverKind = classifyDrivers(node);
+    // A typed internal signal driven through a net site (continuous assignment
+    // or an instance output/inout) must be declared as a net; a typed signal
+    // written only by procedural blocks stays a variable. A typed signal driven
+    // both ways has no single valid storage form, so it keeps the existing
+    // mixed-driver diagnostic instead of silently picking one.
+    signal.typedNet =
+        signal.isTyped && signal.direction == PortDir::NonPort &&
+        signal.driverKind == DriverKind::Continuous;
+    if (signal.isTyped && signal.direction == PortDir::NonPort &&
+        signal.driverKind == DriverKind::Mixed) {
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.mixed-driver",
+          "typed signal '" + name +
+              "' is driven both procedurally and continuously; it cannot be "
+              "declared as a net or a variable",
+          signal.location));
+    }
     result.signals.push_back(std::move(signal));
   }
 

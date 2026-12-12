@@ -78,8 +78,17 @@ struct InferredSignal {
   GenerateSubst generateSubst;
   bool explicitDirection = false;
   bool isInterface = false;
+  /// Declaration form the signal was introduced by (I1 `hasInitializer` and
+  /// typed declarations keep theirs). Implicit nets have no DeclIR and keep
+  /// @c DeclIR::Kind::Data.
+  DeclIR::Kind declKind = DeclIR::Kind::Data;
   /// True when the signal carries a named or inline struct/union/enum type.
   bool isTyped = false;
+  /// True when a typed internal signal must be declared as a net
+  /// (`wire <type> name;`): it is driven continuously or by an instance
+  /// output/inout connection. A typed signal assigned only procedurally stays a
+  /// variable. Explicit ports keep their own declaration form.
+  bool typedNet = false;
   std::string typeName;    // typedef name; empty for inline types
   std::string typePackage; // package owning typeName
   /// Source type text for lowering (`frame_s`, `struct packed { ... }`).

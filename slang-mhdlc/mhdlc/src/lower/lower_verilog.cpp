@@ -684,6 +684,14 @@ void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
       unsupported("a package import has no Verilog-2001 spelling",
                   member->getFirstToken().location());
     }
+    // A module-body typedef is hoisted into the SV declaration section; it has
+    // no Verilog-2001 spelling at all (the local type table is SV-only).
+    if (member->kind == SyntaxKind::TypedefDeclaration ||
+        member->kind == SyntaxKind::ForwardTypedefDeclaration) {
+      unsupported("typedef '" + describe(*member) +
+                      "' cannot be represented in Verilog-2001",
+                  member->getFirstToken().location());
+    }
     if (isSynthesizedMember(*member, inferred.ir) ||
         isInstanceMember(inferred, *member))
       continue;

@@ -259,6 +259,25 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   if (anyParameter)
     appendBlankLine(out);
 
+  // Module-body typedefs are hoisted before every declaration that names them:
+  // ports and internal signals are synthesized into this section, so a typedef
+  // printed at its source position in the body would be used before it is
+  // declared. The original text is preserved and re-indented. Verilog-2001
+  // rejects local typedefs before emission, so this block is SV-only.
+  if (!ctx.verilog()) {
+    bool anyTypedef = false;
+    if (inferred.ir.moduleScope) {
+      for (const auto& declaration : inferred.ir.moduleScope->localTypedefs()) {
+        if (!declaration.syntax)
+          continue;
+        appendReindented(out, kBodyIndent, syntaxText(*declaration.syntax));
+        anyTypedef = true;
+      }
+    }
+    if (anyTypedef)
+      appendBlankLine(out);
+  }
+
   // Port declarations: one global alphabetical list shared with the header.
   auto ports = orderedPorts(inferred);
   if (!ports.empty()) {
@@ -286,8 +305,13 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
     std::string text;
     if (signal.isTyped) {
       // A typed net keeps its type text; a packed range would declare a
-      // second dimension on the typedef (`frame_s [32:0]`).
+      // second dimension on the typedef (`frame_s [32:0]`). A typed signal
+      // driven through a net site (continuous assignment or instance
+      // output/inout) must be a net: `wire <type>` is the only declaration a
+      // procedural driver and an inout connection cannot both reject silently.
       text = signal.typeText.empty() ? "logic" : signal.typeText;
+      if (signal.typedNet)
+        text = "wire " + text;
       text += ' ';
       text += signal.name;
       if (!signal.unpackedDimsText.empty()) {

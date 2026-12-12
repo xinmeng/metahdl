@@ -2041,3 +2041,79 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
   28 ok / 22 error，manifest 未变；无 ok 回退。
 - `-verilog` 未放宽：带 selector 的 typed 声明、interface 数组等仍按既有
   fail-closed 诊断处理。
+
+* slang-mhdlc 编译器重写（M2）：R4c 局部 typedef 与 typed net/variable
+
+按 `docs/plans/2026-12-12-slang-mhdlc-m2-remaining.md` 的 R4c 实现。
+
+** 模块内类型表
+
+- `Scope` 增加 module-body typedef 表：`addTypedef`/`findLocalTypedef`/
+  `hasLocalTypedef`/`localTypedefs`，以及 width 引擎填写的
+  `findLocalTypeInfo`/`setLocalTypeInfo`。`buildModuleIR` 在解析任何声明
+  之前先扫描 `TypedefDeclaration` 成员（源码顺序，后定义覆盖前定义），
+  因此局部同名定义优先于 IB typedef；forward typedef 不是定义，不进入表。
+- `width.cpp` 的 `resolveLocalTypedefs` 在 width lookup 安装后一次性解析
+  全部局部 typedef，结果按 `IbTypeInfo` 缓存（含 struct/union 成员布局、
+  enum 基宽、alias 布局）。`lookupTypeInfo` 对未限定名先查局部表，再查
+  `ModuleDB`；显式 `pkg::T` 永远不落到局部类型。`typeWidth` 对裸局部
+  类型返回其宽度，带 packed selector 时沿用 R4b 的维度乘法。
+- 未知/递归（含互递归）/unpacked struct/union/unpacked typedef/非整数
+  keyword 一律报 `mhdl::infer.unknown-type`，失败定义以 `widthUnknown`
+  缓存，绝不回退到同名 IB typedef 或猜测同宽 logic。声明侧
+  `DeclIR.typeResolved/typeKind/typeWidthExpr` 在解析后被回填。
+- cast 支持解析器保留为名字的目标（`pair_t'(x)`、`pair_alias_t [1:0]'(x)`）：
+  名字是局部/IB typedef 时按类型宽度（含 selector 乘法）计算，参数/信号名
+  仍走尺寸 cast 路径。assignment pattern 的类型前缀沿用同一路径。
+
+** typed net / variable
+
+- `InferredSignal` 记录 `declKind`（来自 `DeclIR::Kind`）与 `typedNet`：
+  typed 内部信号由连续赋值或实例 output/inout 驱动（`DriverKind::
+  Continuous`）时 lowering 输出 `wire <type> ...`；仅过程赋值时保持
+  variable（只输出类型文本）。显式 `input/output/inout` 端口声明不变；
+  inout 端口仍按既有规则输出 `inout wire <type>`。
+- 同一 typed 内部信号既有过程又有连续驱动时新增
+  `mhdl::infer.mixed-driver` 错误（不静默选 net 或 variable）；既有
+  `mhdl::infer.multi-driver` 警告保持。
+- generate 迭代里的局部 typed 声明同步记录 `declKind`/`typedNet`，声明
+  合成规则与模块级一致。
+
+** lowering 与 `-verilog`
+
+- module-body typedef 从 body 原位置提升到声明段（参数之后、端口之前），
+  源码文本经 `appendReindented` 重排缩进后只输出一次；`isSynthesizedMember`
+  跳过原成员，避免端口/内部信号在类型声明之前使用它。
+- `-verilog` 未放宽：局部 typedef（即使未被使用）与 typed net/variable 仍
+  走 `mhdl::verilog-unsupported`；unpacked 数组不新增拒绝。
+
+** 边界
+
+- 局部 typedef 的总宽/成员宽若依赖模块参数（`logic [P-1:0]`）仍按 R4a
+  的符号宽度边界保持 unknown；声明类型文本照常输出，不做数值检查。
+- typedef 体上的 packed 维度按维度乘积支持；trailing（unpacked）维度整体
+  报 unknown-type，不折叠成标量。
+- 局部 typedef 只收录 module body 顶层成员：generate 构造内部的 typedef
+  仍按源码原地输出，不进入模块类型表。
+- 同名本地 typedef 重复定义时后定义优先；不做 IB 式的“冲突即歧义”诊断。
+- 名字同模块的声明仍按既有规则优先识别为实例（模块名优先于类型名）。
+
+** 验证数据（2026-12-12，本机）
+
+- `cmake --build mhdlc/build -j8`：通过，无新告警。
+- `ctest --test-dir mhdlc/build --output-on-failure`：34/34 通过（golden/
+  real/top runner 均带 `--build`）。
+- targeted：`[local-typedef]` 10 例/151 断言、`[infer][width]` 55 例/751
+  断言、`[infer][direction]` 49 例/471 断言、`[lower][skeleton]` 32 例/262
+  断言、`[lower][verilog]` 42 例/302 断言；`[infer][generate]` 与
+  `[lower][generate]` 未变。
+- 新增 git-ignored 用例：`infer_width_test.cpp`（struct/union/enum/alias
+  宽度、成员/嵌套成员、cast、typed pattern、selector 乘法、局部覆盖 IB、
+  未知/自引用/互引用/unpacked/keyword 负例）、`infer_direction_test.cpp`
+  （实例 inout typed net、纯过程 typed variable、mixed-driver 诊断、端口
+  声明不变）、`lower_skeleton_test.cpp`（typedef 提升顺序、`wire`/variable
+  文本、unpacked typed 数组、inout 的完整 elaborate，覆盖
+  `InOutVarPortConn`）、`lower_verilog_test.cpp`（局部 typedef 与 typed
+  net 的 fail-closed）；新增 fixture `fixtures/typed_io_ip.sv`。
+- real-mhdl：37 ok / 38 error，manifest 未变；top-integration 95P：
+  28 ok / 22 error，manifest 未变；无 ok 回退。

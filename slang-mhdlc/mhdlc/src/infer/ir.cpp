@@ -330,14 +330,15 @@ private:
 /// iteration's locals and genvars. Populating once per branch (not per
 /// iteration) keeps local names out of the module IR.
 void populateActiveGenerateScopes(GenerateNodeIR& node, const ModuleDB& db,
-                                  bool enclosingActive) {
+                                  bool enclosingActive, const Scope* localScope) {
   if (!enclosingActive && !node.containsMetaHDL)
     return;
   for (auto& branch : node.branches) {
-    populateGenerateScope(branch.scope, db);
+    populateGenerateScope(branch.scope, db, localScope);
     for (auto& nested : branch.scope.nodes) {
       if (nested)
-        populateActiveGenerateScopes(*nested, db, /* enclosingActive */ true);
+        populateActiveGenerateScopes(*nested, db, /* enclosingActive */ true,
+                                     localScope);
     }
   }
 }
@@ -463,7 +464,14 @@ struct DeclaredType {
 /// types are self-contained: they have no name/package but keep their source
 /// text for lowering. Every other type is a plain vector and leaves the typed
 /// fields empty.
-DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db) {
+///
+/// @a localScope is the module scope owning the module-body typedef table. A
+/// name declared there shadows an IB typedef: the declaration keeps the local
+/// name and is resolved by the width engine from the local definition instead of
+/// the module database (whose global table also contains other modules'
+/// same-named typedefs).
+DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db,
+                                 const Scope* localScope) {
   DeclaredType result;
   if (!type)
     return result;
@@ -479,6 +487,8 @@ DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db)
     // typedef; the definition still resolves, and width inference multiplies
     // the base width by every selector dimension.
     if (!parts.valid)
+      return result;
+    if (parts.package.empty() && localScope && localScope->hasLocalTypedef(parts.name))
       return result;
     const IbTypeInfo* info =
         parts.package.empty() ? db.findType(parts.name)
@@ -547,7 +557,8 @@ void appendDeclarators(std::vector<DeclIR>& out, DeclIR::Kind kind,
                        const MemberSyntax& member, const DataTypeSyntax* type,
                        const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
                        bool isPort, bool hasDirection, PortDir direction,
-                       const ModuleDB& db, bool inGenerate) {
+                       const ModuleDB& db, bool inGenerate,
+                       const Scope* localScope = nullptr) {
   // One initialized declarator makes the whole member a verbatim declaration:
   // lowering prints the member once, so every declarator of it is internal and
   // skipped by the declaration synthesizer.
@@ -558,7 +569,7 @@ void appendDeclarators(std::vector<DeclIR>& out, DeclIR::Kind kind,
       break;
     }
   }
-  const DeclaredType declaredType = resolveDeclaredType(type, db);
+  const DeclaredType declaredType = resolveDeclaredType(type, db, localScope);
   for (auto* declarator : declarators) {
     if (!declarator || declarator->name.isMissing())
       continue;
@@ -594,13 +605,14 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
                     const ModuleDB& db, bool inGenerate) {
   const size_t begin = ir.decls.size();
   appendDeclarators(ir.decls, kind, member, type, declarators, isPort, hasDirection,
-                    direction, db, inGenerate);
+                    direction, db, inGenerate, ir.moduleScope.get());
   for (size_t index = begin; index < ir.decls.size(); ++index)
     ir.moduleScope->addSignal(ir.decls[index].name, ir.decls[index].type);
 }
 
 void appendPortDeclarations(std::vector<DeclIR>& out, const PortDeclarationSyntax& decl,
-                            const ModuleDB& db, bool inGenerate) {
+                            const ModuleDB& db, bool inGenerate,
+                            const Scope* localScope) {
   bool hasDirection = false;
   const PortDir direction = headerDirection(*decl.header, hasDirection);
   const bool isInterface = decl.header->kind == SyntaxKind::InterfacePortHeader;
@@ -634,13 +646,13 @@ void appendPortDeclarations(std::vector<DeclIR>& out, const PortDeclarationSynta
   const DataTypeSyntax* type = headerDataType(*decl.header);
   appendDeclarators(out, DeclIR::Kind::Port, decl, type, decl.declarators,
                     /* isPort */ true, hasDirection || direction != PortDir::Input,
-                    direction, db, inGenerate);
+                    direction, db, inGenerate, localScope);
 }
 
 void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
                         const ModuleDB& db, bool inGenerate) {
   const size_t begin = ir.decls.size();
-  appendPortDeclarations(ir.decls, decl, db, inGenerate);
+  appendPortDeclarations(ir.decls, decl, db, inGenerate, ir.moduleScope.get());
   for (size_t index = begin; index < ir.decls.size(); ++index) {
     ir.moduleScope->addSignal(ir.decls[index].name,
                               ir.decls[index].isInterface ? nullptr
@@ -844,6 +856,63 @@ void Scope::addSubroutine(std::string_view name, const DataTypeSyntax* returnTyp
   subroutines_.emplace(std::string(name), returnType);
 }
 
+void Scope::addTypedef(std::string_view name, const TypedefDeclarationSyntax& syntax,
+                       size_t order) {
+  if (name.empty())
+    return;
+  LocalTypedefIR info;
+  info.name = std::string(name);
+  info.syntax = &syntax;
+  info.order = order;
+  info.location = syntax.name.location();
+  // A repeated local definition shadows the earlier one (last definition wins).
+  // It replaces the existing entry so lowering emits exactly one declaration
+  // per name instead of an illegal redefinition.
+  auto [it, inserted] = typedefIndex_.emplace(info.name, typedefs_.size());
+  if (!inserted) {
+    typedefs_[it->second] = std::move(info);
+    return;
+  }
+  typedefs_.push_back(std::move(info));
+}
+
+const LocalTypedefIR* Scope::findLocalTypedef(std::string_view name) const {
+  const std::string key(name);
+  for (const Scope* scope = this; scope; scope = scope->parent_) {
+    auto it = scope->typedefIndex_.find(key);
+    if (it != scope->typedefIndex_.end())
+      return &scope->typedefs_[it->second];
+  }
+  return nullptr;
+}
+
+bool Scope::hasLocalTypedef(std::string_view name) const {
+  return findLocalTypedef(name) != nullptr;
+}
+
+const std::vector<LocalTypedefIR>& Scope::localTypedefs() const {
+  for (const Scope* scope = this; scope; scope = scope->parent_) {
+    if (!scope->typedefs_.empty())
+      return scope->typedefs_;
+  }
+  static const std::vector<LocalTypedefIR> kEmpty;
+  return kEmpty;
+}
+
+const IbTypeInfo* Scope::findLocalTypeInfo(std::string_view name) const {
+  const std::string key(name);
+  for (const Scope* scope = this; scope; scope = scope->parent_) {
+    auto it = scope->typedefInfos_.find(key);
+    if (it != scope->typedefInfos_.end())
+      return &it->second;
+  }
+  return nullptr;
+}
+
+void Scope::setLocalTypeInfo(std::string name, IbTypeInfo info) {
+  typedefInfos_.insert_or_assign(std::move(name), std::move(info));
+}
+
 bool Scope::hasLocal(std::string_view name) const { return locals_.contains(std::string(name)); }
 bool Scope::hasSignal(std::string_view name) const {
   return signals_.contains(std::string(name));
@@ -1038,13 +1107,29 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
   ir.syntax = &unit;
   ir.moduleScope = std::make_unique<Scope>();
 
+  // Module-body typedefs form the local type table before any declaration is
+  // resolved: a local definition shadows an IB typedef with the same name, so
+  // the declaration resolver must know every local name (source order does not
+  // matter). Non-port forward typedefs are not definitions and are ignored.
+  size_t typedefOrder = 0;
+  for (auto* member : unit.members) {
+    if (!member)
+      continue;
+    const size_t order = typedefOrder++;
+    if (member->kind != SyntaxKind::TypedefDeclaration)
+      continue;
+    auto& declaration = member->as<TypedefDeclarationSyntax>();
+    ir.moduleScope->addTypedef(declaration.name.valueText(), declaration, order);
+  }
+
   // The generate tree mirrors the CST independently of the flattened
   // inference tables below; A2/A3 lower active constructs from it.
   GenerateTreeBuilder generateTree(db);
   generateTree.buildModuleBody(unit.members, ir.body, ir.generateNodes);
   for (auto& node : ir.generateNodes) {
     if (node)
-      populateActiveGenerateScopes(*node, db, /* enclosingActive */ false);
+      populateActiveGenerateScopes(*node, db, /* enclosingActive */ false,
+                                   ir.moduleScope.get());
   }
 
   // First pass: declarations, parameters and named blocks. Procedure scopes
@@ -1269,7 +1354,8 @@ std::unique_ptr<Scope> createSubroutineScope(const FunctionDeclarationSyntax& su
   return scope;
 }
 
-void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db) {
+void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db,
+                           const Scope* localScope) {
   scope.decls.clear();
   scope.blocks.clear();
   scope.instances.clear();
@@ -1282,13 +1368,13 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db) {
       case SyntaxKind::PortDeclaration:
         appendPortDeclarations(scope.decls,
                                member.syntax->as<PortDeclarationSyntax>(), db,
-                               /* inGenerate */ true);
+                               /* inGenerate */ true, localScope);
         break;
       case SyntaxKind::MetaHDLForcePortDeclaration:
         appendPortDeclarations(
             scope.decls,
             *member.syntax->as<MetaHDLForcePortDeclarationSyntax>().declaration, db,
-            /* inGenerate */ true);
+            /* inGenerate */ true, localScope);
         break;
       case SyntaxKind::DataDeclaration: {
         auto& decl = member.syntax->as<DataDeclarationSyntax>();
@@ -1313,7 +1399,7 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db) {
         appendDeclarators(scope.decls, DeclIR::Kind::Data, *member.syntax, decl.type,
                           decl.declarators, /* isPort */ false,
                           /* hasDirection */ false, PortDir::NonPort, db,
-                          /* inGenerate */ true);
+                          /* inGenerate */ true, localScope);
         break;
       }
       case SyntaxKind::NetDeclaration: {
@@ -1321,7 +1407,7 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db) {
         appendDeclarators(scope.decls, DeclIR::Kind::Net, *member.syntax, decl.type,
                           decl.declarators, /* isPort */ false,
                           /* hasDirection */ false, PortDir::NonPort, db,
-                          /* inGenerate */ true);
+                          /* inGenerate */ true, localScope);
         break;
       }
       case SyntaxKind::MetaHDLNonPortDeclaration: {

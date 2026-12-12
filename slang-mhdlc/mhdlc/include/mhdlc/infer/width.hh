@@ -193,6 +193,21 @@ WidthExpr typeWidth(const slang::syntax::DataTypeSyntax& type, const Scope& scop
 /// (`byte_t [3:0]` -> 1). Zero for every other data type.
 size_t namedTypeSelectorCount(const slang::syntax::DataTypeSyntax& type);
 
+/// Resolves every module-body typedef of @a moduleScope into its local type
+/// table and reports `mhdl::infer.unknown-type` for a definition that cannot be
+/// represented: an unknown or ambiguous base type, a recursive/self-referential
+/// definition, an unpacked struct/union or typedef, and a non-integer keyword
+/// type. A failed definition is recorded with @c widthUnknown so no consumer can
+/// fall back to a same-named IB typedef or guess a vector width.
+///
+/// The width engine needs the scope's WidthLookup installed so parameter-bound
+/// dimensions fold. Calling it again is a no-op for already resolved names.
+void resolveLocalTypedefs(Scope& moduleScope, std::vector<Diagnostic>& diagnostics);
+
+/// Resolved metadata of module-body typedef @a name visible from @a scope, or
+/// nullptr when @a name is not a local typedef.
+const IbTypeInfo* findLocalTypeInfo(const Scope& scope, std::string_view name);
+
 /// True when M1 cannot infer a width for @a type: struct/union/enum and
 /// non-integer keyword types without a packed layout, plus any type with a
 /// packed dimension form this engine cannot reduce to a width (all resolvable

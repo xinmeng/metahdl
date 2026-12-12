@@ -430,6 +430,7 @@ InferredSignal makeLocalSignal(const DeclIR& decl, GenerateIterationScope& state
   signal.explicitDirection = decl.hasExplicitDirection;
   signal.isInterface = decl.isInterface;
   signal.hasInitializer = decl.hasInitializer;
+  signal.declKind = decl.kind;
   signal.unpackedDimsText = decl.unpackedDimsText;
   signal.location = decl.location;
   signal.declaredRangeText = localRangeText(decl, scope);
@@ -448,6 +449,11 @@ InferredSignal makeLocalSignal(const DeclIR& decl, GenerateIterationScope& state
     signal.sinks = locationList(graphNode->sinks);
     signal.driverKind = classifyDrivers(graphNode, proceduralSites);
   }
+  // A generated typed declaration driven through a net site is emitted as a
+  // net; a procedurally assigned one stays a variable (module-level signals get
+  // the same classification, including the mixed-driver diagnostic there).
+  signal.typedNet =
+      signal.isTyped && signal.driverKind == DriverKind::Continuous;
   return signal;
 }
 

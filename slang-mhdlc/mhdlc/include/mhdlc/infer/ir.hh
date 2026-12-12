@@ -38,6 +38,20 @@ enum class NameClass {
   Unknown,
 };
 
+/// One module-body typedef declaration (`typedef ... name;`).
+///
+/// The declarations form the file/module-local type table: a local definition
+/// shadows a module database typedef with the same name. Widths and member
+/// layouts are resolved by the width engine (width.cpp), which stores the
+/// result in the owning module scope.
+struct LocalTypedefIR {
+  std::string name;
+  const slang::syntax::TypedefDeclarationSyntax* syntax = nullptr;
+  /// Position among the module-body members, in source order.
+  size_t order = 0;
+  slang::SourceLocation location;
+};
+
 /// Lexical scope used for name resolution and width lookup.
 ///
 /// A module owns one Scope of kind Module holding all module-level names.
@@ -87,6 +101,26 @@ public:
   void addSubroutine(std::string_view name,
                      const slang::syntax::DataTypeSyntax* returnType = nullptr);
 
+  /// Adds one module-body typedef declaration to the local type table.
+  void addTypedef(std::string_view name,
+                  const slang::syntax::TypedefDeclarationSyntax& syntax,
+                  size_t order);
+
+  /// True when @a name is a typedef declared in this scope or an enclosing one.
+  bool hasLocalTypedef(std::string_view name) const;
+  /// Module-body typedef @a name visible from this scope, or nullptr.
+  const LocalTypedefIR* findLocalTypedef(std::string_view name) const;
+  /// Module-body typedef declarations of the owning module scope, in source
+  /// order. Empty on a scope without local typedefs.
+  const std::vector<LocalTypedefIR>& localTypedefs() const;
+
+  /// Resolved metadata of module-body typedef @a name, or nullptr when the name
+  /// is not a local typedef. Filled by the width engine; a failed definition is
+  /// stored with @c widthUnknown so it never falls back to an IB typedef.
+  const IbTypeInfo* findLocalTypeInfo(std::string_view name) const;
+  /// Records the resolved metadata of module-body typedef @a name.
+  void setLocalTypeInfo(std::string name, IbTypeInfo info);
+
   bool hasLocal(std::string_view name) const;
   bool hasSignal(std::string_view name) const;
   bool hasParam(std::string_view name) const;
@@ -134,6 +168,13 @@ private:
   std::unordered_set<std::string> localParams_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> paramTypes_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> subroutines_;
+  /// Module-body typedef declarations in source order (module scope only).
+  std::vector<LocalTypedefIR> typedefs_;
+  /// Type name -> index in @c typedefs_. A later definition wins, matching the
+  /// "local definition shadows" rule.
+  std::unordered_map<std::string, size_t> typedefIndex_;
+  /// Resolved typedef metadata, filled by the width engine.
+  std::unordered_map<std::string, IbTypeInfo> typedefInfos_;
   const WidthLookup* widthLookup_ = nullptr;
 };
 
@@ -172,6 +213,10 @@ struct Scope::WidthLookup {
 struct DeclIR {
   enum class Kind { Port, Data, Net, NonPort };
 
+  /// Declaration form. A `Data`/`NonPort` declaration provides a variable; a
+  /// `Net` declaration provides a net. Lowering still decides the emitted
+  /// storage from the drivers (see InferredSignal::typedNet); the kind is kept
+  /// so the decision is visible and testable.
   Kind kind = Kind::Data;
   std::string name;
   bool isPort = false;
@@ -483,7 +528,10 @@ ModuleIR buildModuleIR(const slang::syntax::MetaHDLModuleSyntax& unit,
 /// per-iteration scopes are created during inference, so two iterations of the
 /// same loop can share the same source names without touching the module IR.
 /// Subroutine entries keep a null scope; the iteration owner creates it.
-void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db);
+/// @a localScope is the module scope that owns the module-body typedef table;
+/// named types declared there are never resolved through the module database.
+void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db,
+                           const Scope* localScope = nullptr);
 
 /// Collects fail-closed diagnostics for MetaHDL constructs nested inside a
 /// generate region (I2).

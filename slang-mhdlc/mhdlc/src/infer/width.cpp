@@ -5,6 +5,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <set>
 #include <utility>
 
 namespace mhdlc::infer {
@@ -564,8 +565,16 @@ std::optional<NamedTypeRef> namedTypeRefOf(const DataTypeSyntax& type) {
 
 const IbTypeInfo* lookupTypeInfo(std::string_view name, std::string_view package,
                                  EvalContext& context) {
+  if (name.empty())
+    return nullptr;
+  // A module-body typedef shadows an IB typedef with the same name. An explicit
+  // package qualifier never resolves to a local type.
+  if (package.empty()) {
+    if (const IbTypeInfo* local = context.scope.findLocalTypeInfo(name))
+      return local;
+  }
   const auto* lookup = context.scope.widthLookup();
-  if (!lookup || name.empty())
+  if (!lookup)
     return nullptr;
   return package.empty() ? lookup->findType(name, {})
                          : lookup->findType(name, package);
@@ -799,6 +808,97 @@ WidthExpr castTypeWidth(const DataTypeSyntax& type, const SyntaxNode& node,
   addM2Message(context.diagnostics, node,
                "cast to '" + printCompact(type) + "' has no resolvable width");
   return WidthExpr::unknown();
+}
+
+/// Packed width of a cast whose target the parser kept as a name.
+///
+/// `pair_t'(x)` is ambiguous at parse time: slang parses the target as an
+/// IdentifierName and only semantic analysis knows it names a type. A name that
+/// is a module-body typedef (or an IB typedef) is a type cast; a parameter,
+/// signal or local variable stays a size cast and returns nullopt so the
+/// existing size-expression path handles it.
+std::optional<WidthExpr> namedTypeCastWidth(const ExpressionSyntax& target,
+                                            const SyntaxNode& node,
+                                            EvalContext& context) {
+  std::string package;
+  std::string name;
+  const NameSyntax* nameSyntax = nullptr;
+  switch (target.kind) {
+    case SyntaxKind::IdentifierName:
+      name = std::string(target.as<IdentifierNameSyntax>().identifier.valueText());
+      nameSyntax = &target.as<IdentifierNameSyntax>();
+      break;
+    case SyntaxKind::IdentifierSelectName:
+      name = std::string(
+          target.as<IdentifierSelectNameSyntax>().identifier.valueText());
+      nameSyntax = &target.as<IdentifierSelectNameSyntax>();
+      break;
+    case SyntaxKind::ScopedName: {
+      auto& scoped = target.as<ScopedNameSyntax>();
+      if (scoped.separator.kind != parsing::TokenKind::DoubleColon ||
+          scoped.left->kind != SyntaxKind::IdentifierName)
+        return std::nullopt;
+      package =
+          std::string(scoped.left->as<IdentifierNameSyntax>().identifier.valueText());
+      if (package.empty())
+        return std::nullopt;
+      nameSyntax = scoped.right;
+      switch (scoped.right->kind) {
+        case SyntaxKind::IdentifierName:
+          name = std::string(
+              scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+          break;
+        case SyntaxKind::IdentifierSelectName:
+          name = std::string(scoped.right->as<IdentifierSelectNameSyntax>()
+                                 .identifier.valueText());
+          break;
+        default:
+          return std::nullopt;
+      }
+      break;
+    }
+    default:
+      return std::nullopt;
+  }
+  if (name.empty())
+    return std::nullopt;
+  // A parameter or a declared signal name is a value, not a type. An explicit
+  // package qualifier cannot name a module value.
+  if (package.empty() && context.scope.resolve(name) != NameClass::Unknown)
+    return std::nullopt;
+
+  const IbTypeInfo* info = nullptr;
+  if (package.empty()) {
+    info = context.scope.findLocalTypeInfo(name);
+    if (!info) {
+      const auto* lookup = context.scope.widthLookup();
+      if (lookup)
+        info = lookup->findType(name, {});
+    }
+  }
+  else {
+    const auto* lookup = context.scope.widthLookup();
+    if (lookup)
+      info = lookup->findType(name, package);
+  }
+  if (!info)
+    return std::nullopt;
+  if (info->widthUnknown || info->width <= 0) {
+    addM2Message(context.diagnostics, node,
+                 "cast to '" + printCompact(node) + "' has no resolvable width");
+    return WidthExpr::unknown();
+  }
+  if (!nameSyntax)
+    return WidthExpr::constant(info->width);
+  const WidthExpr selectors = namedSelectorWidth(*nameSyntax, context);
+  if (selectors.isUnknown()) {
+    addM2Message(context.diagnostics, node,
+                 "cast to '" + printCompact(node) + "' has no resolvable width");
+    return WidthExpr::unknown();
+  }
+  if (selectors.isConstant() && selectors.value == 1)
+    return WidthExpr::constant(info->width);
+  return WidthExpr::mul(WidthExpr::constant(info->width), selectors);
 }
 
 /// Sum of the element widths of an assignment pattern. Only a direct target
@@ -1190,6 +1290,11 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
       if (DataTypeSyntax::isKind(target.kind))
         return castTypeWidth(static_cast<const DataTypeSyntax&>(target), expr,
                              context);
+      // A cast target the parser kept as a name may be a named type
+      // (`pair_t'(x)`) rather than a size expression (`W'(x)`).
+      if (std::optional<WidthExpr> named =
+              namedTypeCastWidth(target, expr, context))
+        return *named;
       // Size cast: `8'(x)`, `W'(x)`; the constant expression is the bit width.
       // Evaluate the size without reporting its own nested diagnostics: an
       // unresolved size is reported once, as a cast.
@@ -1911,14 +2016,23 @@ WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
   }
   if (type.kind == SyntaxKind::NamedType) {
     // A bare typedef is resolved from its declaration IR metadata, which knows
-    // the definition. Only the packed selectors written here can be sized from
-    // syntax: they turn the declaration into a packed array of the typedef.
-    if (namedTypeSelectorCount(type) == 0)
-      return WidthExpr::unknown();
+    // the definition, or from the module-body type table for a local typedef.
+    // Only the packed selectors written here can be sized from syntax for a
+    // database typedef: they turn the declaration into a packed array.
     const std::optional<NamedTypeRef> ref = namedTypeRefOf(type);
     if (!ref || !ref->valid)
       return WidthExpr::unknown();
     EvalContext context{scope, diagnostics};
+    if (ref->selectorCount == 0) {
+      if (ref->package.empty()) {
+        if (const IbTypeInfo* local = findLocalTypeInfo(scope, ref->name)) {
+          if (local->widthUnknown || local->width <= 0)
+            return WidthExpr::unknown();
+          return WidthExpr::constant(local->width);
+        }
+      }
+      return WidthExpr::unknown();
+    }
     const IbTypeInfo* info = lookupTypeInfo(ref->name, ref->package, context);
     if (!info || info->widthUnknown || info->width <= 0)
       return WidthExpr::unknown();
@@ -2049,6 +2163,367 @@ std::string widthRangeText(const WidthExpr& widthBits) {
     return {};
   WidthExpr msb = WidthExpr::sub(widthBits, WidthExpr::constant(1));
   return msb.toString() + ":0";
+}
+
+namespace {
+
+/// Canonical range text of a constant packed width (`8` -> `7:0`).
+std::string canonicalRangeText(int64_t width) {
+  if (width <= 1)
+    return {};
+  return std::to_string(width - 1) + ":0";
+}
+
+/// Resolved shape of one module-body typedef definition or of a type reference
+/// inside one. The layout is recorded in the same form the IB type metadata
+/// uses, so `bus.field`, casts and patterns answer local types exactly like
+/// database typedefs.
+struct LocalTypeShape {
+  std::string typeName;
+  std::string typePackage;
+  IbTypeKind kind = IbTypeKind::Unknown;
+  int64_t width = 0;
+  bool widthUnknown = true;
+  int64_t baseWidth = 0;
+  std::vector<IbTypeMemberInfo> members;
+};
+
+constexpr int MaxLocalTypeDepth = 32;
+
+/// Resolves the module-body typedef table of one module into `IbTypeInfo`
+/// entries and reports every definition that cannot be represented.
+///
+/// Resolution is eager and cached on the module scope: every definition is
+/// checked once even when never used, and a failed definition is stored with
+/// `widthUnknown` so a same-named IB typedef can never be substituted for it.
+class LocalTypeResolver {
+public:
+  LocalTypeResolver(Scope& moduleScope, std::vector<Diagnostic>& diagnostics) :
+      scope_(moduleScope), diagnostics_(diagnostics) {}
+
+  void resolveAll() {
+    for (const auto& declaration : scope_.localTypedefs())
+      (void)resolve(declaration.name);
+  }
+
+private:
+  const IbTypeInfo* resolve(std::string_view name) {
+    if (const IbTypeInfo* cached = scope_.findLocalTypeInfo(name))
+      return cached;
+    const LocalTypedefIR* declaration = scope_.findLocalTypedef(name);
+    if (!declaration)
+      return nullptr;
+    if (!resolving_.insert(declaration->name).second) {
+      report(declaration->location,
+             "local typedef '" + declaration->name +
+                 "' is recursive or self-referential");
+      return store(declaration->name, LocalTypeShape{});
+    }
+    if (++depth_ > MaxLocalTypeDepth) {
+      report(declaration->location,
+             "local typedef '" + declaration->name +
+                 "' exceeds the maximum type nesting depth");
+      --depth_;
+      resolving_.erase(declaration->name);
+      return store(declaration->name, LocalTypeShape{});
+    }
+
+    LocalTypeShape shape = resolveType(*declaration->syntax->type, declaration->name);
+    // Trailing typedef dimensions declare an unpacked array, whose storage shape
+    // is not a packed width. The declaration IR keeps such dimensions verbatim;
+    // the type itself has no packed layout to answer member/width queries.
+    if (!declaration->syntax->dimensions.empty()) {
+      report(declaration->location,
+             "local typedef '" + declaration->name +
+                 "' declares an unpacked array; only packed types are supported");
+      shape = LocalTypeShape{};
+    }
+
+    --depth_;
+    resolving_.erase(declaration->name);
+    return store(declaration->name, std::move(shape));
+  }
+
+  const IbTypeInfo* store(std::string_view name, LocalTypeShape shape) {
+    IbTypeInfo info;
+    info.name = std::string(name);
+    info.kind = shape.kind;
+    info.width = shape.width;
+    info.widthUnknown = shape.widthUnknown;
+    if (!info.widthUnknown && info.width > 0)
+      info.widthExpr = canonicalRangeText(info.width);
+    info.baseWidth = shape.baseWidth;
+    info.members = std::move(shape.members);
+    scope_.setLocalTypeInfo(info.name, std::move(info));
+    return scope_.findLocalTypeInfo(name);
+  }
+
+  LocalTypeShape resolveType(const DataTypeSyntax& type, std::string_view owner) {
+    switch (type.kind) {
+      case SyntaxKind::StructType:
+        return resolveRecord(type.as<StructUnionTypeSyntax>(), IbTypeKind::Struct,
+                             owner);
+      case SyntaxKind::UnionType:
+        return resolveRecord(type.as<StructUnionTypeSyntax>(), IbTypeKind::Union,
+                             owner);
+      case SyntaxKind::EnumType:
+        return resolveEnum(type.as<EnumTypeSyntax>(), owner);
+      case SyntaxKind::NamedType:
+        return resolveNamed(type.as<NamedTypeSyntax>(), owner);
+      default:
+        break;
+    }
+    if (IntegerTypeSyntax::isKind(type.kind) ||
+        type.kind == SyntaxKind::ImplicitType) {
+      return resolveVector(type, owner);
+    }
+    report(type.getFirstToken().location(),
+           "local typedef '" + std::string(owner) + "' uses an unsupported type '" +
+               printCompact(type) + "'");
+    return LocalTypeShape{};
+  }
+
+  LocalTypeShape resolveVector(const DataTypeSyntax& type, std::string_view owner) {
+    LocalTypeShape result;
+    result.kind = IbTypeKind::Integer;
+    const WidthExpr width = typeWidth(type, scope_, nullptr);
+    const std::optional<int64_t> bits = width.constantValue();
+    if (!bits) {
+      // A dimension bound by a module parameter stays symbolic; the type keeps
+      // its name and text but cannot answer a numeric width (R4a boundary).
+      result.widthUnknown = true;
+      return result;
+    }
+    if (*bits <= 0) {
+      report(type.getFirstToken().location(),
+             "local typedef '" + std::string(owner) +
+                 "' has no resolvable packed width");
+      return LocalTypeShape{};
+    }
+    result.width = *bits;
+    result.widthUnknown = false;
+    return result;
+  }
+
+  LocalTypeShape resolveRecord(const StructUnionTypeSyntax& record,
+                               IbTypeKind kind, std::string_view owner) {
+    LocalTypeShape result;
+    result.kind = kind;
+    if (record.packed.kind == parsing::TokenKind::Unknown) {
+      report(record.getFirstToken().location(),
+             "local typedef '" + std::string(owner) +
+                 "' uses an unpacked struct/union type; only a packed type has a "
+                 "packed layout");
+      return LocalTypeShape{};
+    }
+
+    const bool isUnion = kind == IbTypeKind::Union;
+    int64_t total = 0;
+    bool allKnown = true;
+    for (const auto* member : record.members) {
+      if (!member || !member->type) {
+        allKnown = false;
+        continue;
+      }
+      const LocalTypeShape memberShape = resolveType(*member->type, owner);
+      const std::string rangeText = declaredRangeText(*member->type, scope_);
+      bool unpackedMember = false;
+      for (const auto* declarator : member->declarators) {
+        if (declarator && !declarator->dimensions.empty())
+          unpackedMember = true;
+      }
+      auto appendMember = [&](const DeclaratorSyntax* declarator) {
+        IbTypeMemberInfo info;
+        if (declarator)
+          info.name = std::string(declarator->name.valueText());
+        info.width = memberShape.width;
+        info.widthUnknown = memberShape.widthUnknown || unpackedMember;
+        info.widthExpr = rangeText;
+        if (info.widthExpr.empty() && !info.widthUnknown && info.width != 1)
+          info.widthExpr = canonicalRangeText(info.width);
+        info.typeName = memberShape.typeName;
+        info.typePackage = memberShape.typePackage;
+        info.typeKind = memberShape.kind;
+        info.members = memberShape.members;
+        result.members.push_back(std::move(info));
+      };
+      const size_t declaratorCount = member->declarators.size();
+      for (size_t index = 0; index < declaratorCount; ++index)
+        appendMember(member->declarators[index]);
+      if (declaratorCount == 0)
+        appendMember(nullptr);
+
+      if (memberShape.widthUnknown || unpackedMember) {
+        allKnown = false;
+        continue;
+      }
+      if (isUnion) {
+        total = std::max(total, memberShape.width);
+        continue;
+      }
+      const int64_t count =
+          declaratorCount == 0 ? 1 : static_cast<int64_t>(declaratorCount);
+      int64_t product = 0;
+      if (__builtin_mul_overflow(memberShape.width, count, &product) ||
+          __builtin_add_overflow(total, product, &total)) {
+        allKnown = false;
+      }
+    }
+
+    // Packed dimensions on the typedef body repeat the layout; member access no
+    // longer describes the whole type, so the layout is dropped.
+    if (!record.dimensions.empty()) {
+      result.members.clear();
+      WidthExpr width = WidthExpr::constant(total);
+      for (const auto* dimension : record.dimensions) {
+        if (!dimension) {
+          allKnown = false;
+          break;
+        }
+        const WidthExpr dimensionBits = dimensionWidth(*dimension, scope_, nullptr);
+        if (dimensionBits.isUnknown()) {
+          allKnown = false;
+          break;
+        }
+        width = WidthExpr::mul(std::move(width), dimensionBits);
+      }
+      const std::optional<int64_t> bits = width.constantValue();
+      if (allKnown && bits && *bits > 0) {
+        result.width = *bits;
+        result.widthUnknown = false;
+        return result;
+      }
+      result.widthUnknown = true;
+      return result;
+    }
+
+    if (!allKnown || total <= 0) {
+      result.widthUnknown = true;
+      return result;
+    }
+    result.width = total;
+    result.widthUnknown = false;
+    return result;
+  }
+
+  LocalTypeShape resolveEnum(const EnumTypeSyntax& type, std::string_view owner) {
+    LocalTypeShape result;
+    result.kind = IbTypeKind::Enum;
+    WidthExpr width = type.baseType ? typeWidth(*type.baseType, scope_, nullptr)
+                                    : WidthExpr::constant(32);
+    const std::optional<int64_t> baseBits = width.constantValue();
+    for (const auto* dimension : type.dimensions) {
+      if (!dimension) {
+        report(type.getFirstToken().location(),
+               "local typedef '" + std::string(owner) +
+                   "' has an unsupported enum dimension");
+        return result;
+      }
+      const WidthExpr dimensionBits = dimensionWidth(*dimension, scope_, nullptr);
+      if (dimensionBits.isUnknown())
+        return result;
+      width = WidthExpr::mul(std::move(width), dimensionBits);
+    }
+    const std::optional<int64_t> bits = width.constantValue();
+    if (!bits || !baseBits || *bits <= 0) {
+      // A parameter-bound enum base stays symbolic, like every other symbolic
+      // width (R4a boundary): the type keeps its name and text but no numeric
+      // width, and is not a definition error.
+      result.widthUnknown = true;
+      return result;
+    }
+    result.width = *bits;
+    result.baseWidth = *baseBits;
+    result.widthUnknown = false;
+    return result;
+  }
+
+  LocalTypeShape resolveNamed(const NamedTypeSyntax& named, std::string_view owner) {
+    const NamedTypeRef ref = splitNamedTypeRef(named);
+    if (!ref.valid) {
+      report(named.getFirstToken().location(),
+             "local typedef '" + std::string(owner) +
+                 "' uses an unsupported named type reference");
+      return LocalTypeShape{};
+    }
+
+    EvalContext context{scope_, nullptr};
+    const IbTypeInfo* base = nullptr;
+    if (ref.package.empty()) {
+      base = resolve(ref.name);
+      if (!base)
+        base = lookupTypeInfo(ref.name, {}, context);
+    }
+    else {
+      base = lookupTypeInfo(ref.name, ref.package, context);
+    }
+    if (!base) {
+      const std::string typeText =
+          ref.package.empty() ? ref.name : ref.package + "::" + ref.name;
+      report(named.getFirstToken().location(),
+             "local typedef '" + std::string(owner) + "' references unknown type '" +
+                 typeText + "'");
+      return LocalTypeShape{};
+    }
+
+    LocalTypeShape result;
+    result.typeName = base->name;
+    result.typePackage = base->package;
+    result.kind = base->kind;
+    result.width = base->width;
+    result.widthUnknown = base->widthUnknown;
+    result.baseWidth = base->baseWidth;
+    result.members = base->members;
+
+    if (ref.selectorCount > 0) {
+      // A packed selector declares a packed array of the typedef: every selector
+      // multiplies the base width and the element layout no longer describes the
+      // whole reference (same rule as IB metadata).
+      result.members.clear();
+      const WidthExpr selectors = namedSelectorWidth(*named.name, context);
+      if (selectors.isUnknown() || result.widthUnknown) {
+        result.widthUnknown = true;
+        return result;
+      }
+      const WidthExpr product = WidthExpr::mul(WidthExpr::constant(result.width),
+                                               selectors);
+      const std::optional<int64_t> bits = product.constantValue();
+      if (!bits || *bits <= 0) {
+        result.widthUnknown = true;
+        return result;
+      }
+      result.width = *bits;
+      result.widthUnknown = false;
+    }
+    return result;
+  }
+
+  void report(slang::SourceLocation location, std::string message) {
+    const std::string key =
+        std::to_string(location.valid() ? location.offset() : 0) + ":" + message;
+    if (!reported_.insert(key).second)
+      return;
+    diagnostics_.push_back(Diagnostic::error(
+        "mhdl::infer.unknown-type", std::move(message), location));
+  }
+
+  Scope& scope_;
+  std::vector<Diagnostic>& diagnostics_;
+  std::set<std::string> resolving_;
+  std::set<std::string> reported_;
+  int depth_ = 0;
+};
+
+} // namespace
+
+void resolveLocalTypedefs(Scope& moduleScope,
+                          std::vector<Diagnostic>& diagnostics) {
+  LocalTypeResolver resolver(moduleScope, diagnostics);
+  resolver.resolveAll();
+}
+
+const IbTypeInfo* findLocalTypeInfo(const Scope& scope, std::string_view name) {
+  return scope.findLocalTypeInfo(name);
 }
 
 } // namespace mhdlc::infer

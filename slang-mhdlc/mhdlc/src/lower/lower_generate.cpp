@@ -128,9 +128,11 @@ std::string localDeclarationText(const infer::InferredSignal& signal,
   std::string text;
   if (signal.isTyped) {
     // A typed declaration keeps its type text; a packed range would declare a
-    // second dimension on the named type.
+    // second dimension on the named type. A net-driven typed signal is a wire.
     text = signal.typeText.empty() ? "logic"
                                    : substituteIdentifierText(signal.typeText, ctx);
+    if (signal.typedNet)
+      text = "wire " + text;
     text += ' ';
     text += mapGeneratedName(ctx, signal.name);
     if (!signal.unpackedDimsText.empty()) {
