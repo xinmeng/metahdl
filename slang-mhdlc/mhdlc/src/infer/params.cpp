@@ -1,7 +1,9 @@
 #include "mhdlc/infer/params.hh"
 
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 
 #include "mhdlc/infer/type_oracle.hh"
@@ -224,6 +226,117 @@ void bindOverride(ParamEnv& params, const mhdlc::ModuleInterface& interface,
   params.bind(std::string(name), std::move(value));
 }
 
+/// Value parameters/localparams of every package declared in the same
+/// MetaHDL compilation unit, keyed by package name.
+using PackageConstants = std::map<std::string, ParamEnv>;
+
+/// Collects package constants in source order.
+///
+/// A package initializer is evaluated in an environment that already holds the
+/// package constants declared before it, so `localparam W = BASE * 2;` folds
+/// once `BASE` is known. Type parameters and parameters without initializers
+/// carry no value; an initializer that cannot fold to a constant leaves the
+/// name unbound so callers keep the honest unresolved diagnostic.
+PackageConstants collectPackageConstants(const MetaHDLModuleSyntax& unit) {
+  PackageConstants packages;
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::PackageDeclaration)
+      continue;
+    const auto& declaration = member->as<ModuleDeclarationSyntax>();
+    const std::string packageName(declaration.header->name.valueText());
+    if (packageName.empty())
+      continue;
+
+    ParamEnv constants;
+    for (auto* packageMember : declaration.members) {
+      if (!packageMember ||
+          packageMember->kind != SyntaxKind::ParameterDeclarationStatement)
+        continue;
+      const auto& statement =
+          packageMember->as<ParameterDeclarationStatementSyntax>();
+      if (!statement.parameter ||
+          statement.parameter->kind != SyntaxKind::ParameterDeclaration)
+        continue;
+      const auto& parameter = statement.parameter->as<ParameterDeclarationSyntax>();
+      for (auto* declarator : parameter.declarators) {
+        if (!declarator || !declarator->initializer)
+          continue;
+        const std::string name(declarator->name.valueText());
+        if (name.empty() || constants.find(name))
+          continue;
+        WidthExpr value = evalExpression(*declarator->initializer->expr, constants);
+        if (!value.constantValue())
+          continue;
+        constants.bind(name, std::move(value));
+      }
+    }
+    packages.insert_or_assign(packageName, std::move(constants));
+  }
+  return packages;
+}
+
+/// Applies module-level `import pkg::NAME;` and `import pkg::*;` items to
+/// @a params.
+///
+/// Module parameters/localparams are already bound and always shadow imports.
+/// Explicit item imports are applied before wildcard imports; a name declared
+/// in the module scope also shadows a wildcard import, and wildcard names
+/// provided by more than one package stay unbound instead of guessing.
+void applyPackageImports(const MetaHDLModuleSyntax& unit, const Scope& moduleScope,
+                         const PackageConstants& packages, ParamEnv& params) {
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::PackageImportDeclaration)
+      continue;
+    const auto& declaration = member->as<PackageImportDeclarationSyntax>();
+    for (auto* item : declaration.items) {
+      if (!item || item->item.kind == parsing::TokenKind::Star)
+        continue;
+      const std::string name(item->item.valueText());
+      if (name.empty() || params.find(name))
+        continue;
+      auto package = packages.find(std::string(item->package.valueText()));
+      if (package == packages.end())
+        continue;
+      if (const WidthExpr* value = package->second.find(name))
+        params.bind(name, *value);
+    }
+  }
+
+  struct Candidate {
+    std::string package;
+    const WidthExpr* value = nullptr;
+  };
+  std::map<std::string, Candidate> wildcards;
+  std::set<std::string> ambiguous;
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::PackageImportDeclaration)
+      continue;
+    const auto& declaration = member->as<PackageImportDeclarationSyntax>();
+    for (auto* item : declaration.items) {
+      if (!item || item->item.kind != parsing::TokenKind::Star)
+        continue;
+      const std::string packageName(item->package.valueText());
+      auto package = packages.find(packageName);
+      if (package == packages.end())
+        continue;
+      for (const auto& [name, value] : package->second.values()) {
+        if (params.find(name) ||
+            moduleScope.resolve(name) != NameClass::Unknown)
+          continue;
+        auto [candidate, inserted] =
+            wildcards.emplace(name, Candidate{packageName, &value});
+        if (!inserted && candidate->second.package != packageName)
+          ambiguous.insert(name);
+      }
+    }
+  }
+  for (const auto& [name, candidate] : wildcards) {
+    if (ambiguous.contains(name))
+      continue;
+    params.bind(name, *candidate.value);
+  }
+}
+
 } // namespace
 
 void ParamEnv::bind(std::string name, WidthExpr value) {
@@ -293,6 +406,13 @@ ParamEnv moduleParamEnv(const ModuleIR& ir) {
     // parameters instead of inlining defaults.
     result.bind(param.name, WidthExpr::symbol(param.name));
   }
+  if (!ir.syntax || !ir.moduleScope)
+    return result;
+
+  // Same-compilation-unit packages are elaboration-time constants; imported
+  // names fold numerically but never replace a module parameter binding.
+  const PackageConstants packages = collectPackageConstants(*ir.syntax);
+  applyPackageImports(*ir.syntax, *ir.moduleScope, packages, result);
   return result;
 }
 

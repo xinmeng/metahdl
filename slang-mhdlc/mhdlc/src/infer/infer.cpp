@@ -1045,10 +1045,10 @@ void resolveConstraintLhsWidths(std::vector<WidthConstraint>& constraints,
   }
 }
 
-/// True when @a width is unknown or mentions a name that is not a module
-/// parameter. Such a width (e.g. an imported package localparam) must resolve
-/// in the generated context; M1 preserves the declared range text and warns
-/// instead of substituting a guessed value.
+/// True when @a width is unknown or mentions a name @a params does not bind.
+/// Such a width (e.g. a constant imported from a package outside this
+/// compilation unit) must resolve in the generated context; M1 preserves the
+/// declared range text and warns instead of substituting a guessed value.
 bool hasUnresolvedSymbol(const WidthExpr& width, const ParamEnv& params) {
   if (width.isUnknown())
     return true;
@@ -1859,6 +1859,16 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       explicitWidths.insert(decl.name);
   }
 
+  // Imported package constants are constants in the module's parameter
+  // environment. Fold them into the declared widths so width checks use their
+  // numeric values; module parameters stay symbolic (they substitute to
+  // themselves). The declared range text is produced later without this
+  // lookup, so generated ranges keep their source spelling (`[AW - 1:0]`).
+  for (auto& [name, width] : widths) {
+    (void)name;
+    width = moduleParams.substitute(width);
+  }
+
   // Packed shapes inferred from select chains on undeclared nets. The width
   // lookup sees the map by reference, so filling it later is visible to every
   // later width query.
@@ -2093,9 +2103,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // Fail closed on declarations whose type M1 cannot resolve. A silent 1-bit
   // fallback would emit a wrong or unparseable net (an unsupported packed
   // dimension, struct/named/enum declarations are retyped). Unresolved
-  // expressions (an imported package localparam, for example) are kept
-  // symbolic: the declared range text is preserved and a warning asks the
-  // generated context to resolve it.
+  // expressions (a package constant imported from outside this compilation
+  // unit, for example) are kept symbolic: the declared range text is preserved
+  // and a warning asks the generated context to resolve it.
   std::set<std::string> reportedUnsupportedDecls;
   std::set<std::string> reportedUnresolvedDecls;
   for (const auto& decl : result.ir.decls) {
