@@ -1278,8 +1278,10 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
   for (const auto& decl : decls) {
     declared.emplace(decl.name, true);
     auto it = explicitInfo.find(decl.name);
-    if (it == explicitInfo.end() || (!it->second->hasExplicitDirection &&
-                                     decl.hasExplicitDirection)) {
+    if (it == explicitInfo.end() ||
+        (it->second->inGenerate && !decl.inGenerate) ||
+        (it->second->inGenerate == decl.inGenerate &&
+         !it->second->hasExplicitDirection && decl.hasExplicitDirection)) {
       explicitInfo[decl.name] = &decl;
     }
   }
@@ -1307,6 +1309,12 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
     if (decl && decl->hasInitializer) {
       // A declarator initializer gives the variable its own storage: it is
       // internal regardless of reads/drives and must never become a port.
+      direction = PortDir::NonPort;
+    }
+    else if (decl && decl->inGenerate) {
+      // A pass-through declaration inside a generate construct is local to
+      // that construct, which is printed verbatim: it never becomes a module
+      // port, whatever its driver/load pattern suggests.
       direction = PortDir::NonPort;
     }
     else if (decl && decl->hasExplicitDirection) {

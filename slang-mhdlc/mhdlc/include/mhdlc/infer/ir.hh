@@ -175,6 +175,12 @@ struct DeclIR {
   /// whole declaration then provides its own storage: it is never a port and
   /// is printed verbatim (I1).
   bool hasInitializer = false;
+  /// True for a declaration that lives inside a pass-through generate
+  /// construct. The construct is printed verbatim, so such a declaration is
+  /// never a module port and is never re-emitted in the module declaration
+  /// section. It still takes part in inference (net graph, widths), which is
+  /// how M1 derived the pass-through generate edges.
+  bool inGenerate = false;
   slang::SourceLocation location;
 };
 
@@ -220,12 +226,6 @@ struct InstanceIR {
   slang::SourceLocation location;
 };
 
-/// A generate region. M1 records the region and flattens its members into the
-/// module IR; genvar substitution is not performed yet (see spec 5.5).
-struct GenerateIR {
-  const slang::syntax::GenerateRegionSyntax* syntax = nullptr;
-};
-
 /// A function or task declaration.
 struct SubroutineIR {
   enum class Kind { Function, Task };
@@ -235,6 +235,108 @@ struct SubroutineIR {
   std::unique_ptr<Scope> scope;
   /// Declaration syntax; the body is walked as part of the net graph.
   const slang::syntax::FunctionDeclarationSyntax* syntax = nullptr;
+};
+
+/// Kind of a generate construct in the source tree.
+///
+/// Mirrors the four SystemVerilog generate forms. A standalone `begin ... end`
+/// generate block (accepted with a warning) is represented as a Region because
+/// it is also a plain, unconditional member scope.
+enum class GenerateKind {
+  Region,
+  Loop,
+  If,
+  Case,
+};
+
+struct GenerateNodeIR;
+
+/// One member of the module body or of a generate scope, in source order.
+struct GenerateMemberIR {
+  enum class Kind {
+    /// Printed as-is and not part of the inferred module (`genvar`, imports).
+    Verbatim,
+    /// A nested generate construct; @c node points at it.
+    Nested,
+    /// Data/net/non-port declaration.
+    Decl,
+    /// Continuous assign, always/initial/final, ff/fsm, rawcode or control.
+    Block,
+    /// Hierarchical or MetaHDL instance.
+    Instance,
+    /// Parameter or localparam declaration.
+    Parameter,
+    /// Function or task declaration.
+    Subroutine,
+  };
+
+  Kind kind = Kind::Verbatim;
+  const slang::syntax::MemberSyntax* syntax = nullptr;
+  /// Source-order position in the owning member list (module body or scope).
+  size_t index = 0;
+  /// Nested construct of a Nested member; owned by the enclosing scope (or by
+  /// ModuleIR::generateNodes for a module-body member). Null otherwise.
+  const GenerateNodeIR* node = nullptr;
+  /// True when this member is MetaHDL (ff/fsm/fsm_nc/nonport/MetaHDL or `moda`
+  /// instance) or nests a construct that is.
+  bool containsMetaHDL = false;
+};
+
+/// The members introduced by one generate branch, a generate region, or the
+/// module body itself.
+///
+/// Inference and lowering run per scope: the per-iteration signal/instance
+/// tables live here (wired up in M2 task A2) and @c members keeps the source
+/// order for lowering.
+struct GenerateScopeIR {
+  /// `begin ... end` block (or single generate item) owning the members; the
+  /// generate region itself for a Region node; null for the module body.
+  const slang::syntax::MemberSyntax* block = nullptr;
+  std::vector<DeclIR> decls;
+  std::vector<BlockIR> blocks;
+  std::vector<InstanceIR> instances;
+  std::vector<ParamIR> params;
+  std::vector<SubroutineIR> subroutines;
+  std::vector<GenerateMemberIR> members;
+  /// Nested generate constructs of this scope, in source order.
+  std::vector<std::unique_ptr<GenerateNodeIR>> nodes;
+  /// True when this scope or any nested construct contains MetaHDL.
+  bool containsMetaHDL = false;
+};
+
+/// One branch of a generate construct (`if`/`else`, one `case` item, or the
+/// single body of a loop/region).
+struct GenerateBranchIR {
+  /// Branch body: a generate block or a single generate item.
+  const slang::syntax::SyntaxNode* body = nullptr;
+  /// Owning `case` item; null for loops, regions and `if` branches.
+  const slang::syntax::CaseItemSyntax* item = nullptr;
+  GenerateScopeIR scope;
+};
+
+/// One generate construct, mirroring the CST.
+///
+/// The tree is built for every `generate ... endgenerate` region and every bare
+/// if/case/for generate at module level, including nested constructs. M2 task
+/// A1 only records it: pass-through constructs keep the historical verbatim
+/// output and flattened net-graph edges, MetaHDL constructs stay fail-closed.
+struct GenerateNodeIR {
+  GenerateKind kind = GenerateKind::Region;
+  const slang::syntax::MemberSyntax* syntax = nullptr;
+  /// Loop genvar name (`i` in `for (genvar i = ...)`); empty for other kinds.
+  std::string genvarName;
+  /// Loop bounds and step; null for other kinds.
+  const slang::syntax::ExpressionSyntax* initExpr = nullptr;
+  const slang::syntax::ExpressionSyntax* stopExpr = nullptr;
+  const slang::syntax::ExpressionSyntax* stepExpr = nullptr;
+  /// `if` predicate or `case` selector; null for loops and regions.
+  const slang::syntax::ExpressionSyntax* condition = nullptr;
+  std::vector<GenerateBranchIR> branches;
+  /// True when the subtree contains MetaHDL, i.e. the construct must be
+  /// inferred/lowered locally instead of being passed through.
+  bool containsMetaHDL = false;
+  /// Source-order position among all generate constructs of the module.
+  size_t order = 0;
 };
 
 /// A `metahdl` control statement (`metahdl portchk;`,
@@ -267,7 +369,13 @@ struct ModuleIR {
   std::vector<ParamIR> params;
   std::vector<BlockIR> blocks;
   std::vector<InstanceIR> instances;
-  std::vector<GenerateIR> generates;
+  /// Top-level generate constructs, in source order. Nested constructs are
+  /// owned by their enclosing GenerateScopeIR.
+  std::vector<std::unique_ptr<GenerateNodeIR>> generateNodes;
+  /// Module body members in source order; Nested entries point into
+  /// @c generateNodes. Lowering synthesizes active generate output at the
+  /// original member slot from this table.
+  std::vector<GenerateMemberIR> body;
   std::vector<SubroutineIR> subroutines;
   std::vector<ControlIR> controls;
 
@@ -319,6 +427,11 @@ ModuleIR buildModuleIR(const slang::syntax::MetaHDLModuleSyntax& unit,
 /// subtrees.
 std::vector<Diagnostic> collectGenerateDiagnostics(
     const slang::syntax::MetaHDLModuleSyntax& unit, const mhdlc::ModuleDB& db);
+
+/// Same diagnostics from an already built generate tree. Walks the IR tree
+/// built by buildModuleIR instead of the CST, so the reported nodes and their
+/// order match the tree lowering consumes.
+std::vector<Diagnostic> collectGenerateDiagnostics(const ModuleIR& ir);
 
 /// Creates a procedure scope for a statement that introduces one
 /// (begin/end block, for loop body), collecting its direct local declarations.

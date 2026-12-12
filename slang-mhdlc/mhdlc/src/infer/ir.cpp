@@ -72,6 +72,243 @@ bool isInstanceDeclaration(const DataDeclarationSyntax& decl, const ModuleDB& db
   return false;
 }
 
+const SyntaxNode* caseItemClause(const CaseItemSyntax& item) {
+  switch (item.kind) {
+    case SyntaxKind::StandardCaseItem:
+      return item.as<StandardCaseItemSyntax>().clause;
+    case SyntaxKind::DefaultCaseItem:
+      return item.as<DefaultCaseItemSyntax>().clause;
+    default:
+      return nullptr;
+  }
+}
+
+/// Builds the source-order generate tree that ModuleIR exposes.
+///
+/// Every `generate ... endgenerate` region and every bare if/case/for generate
+/// at module level becomes a GenerateNodeIR; nested constructs and
+/// `begin ... end` generate blocks become child scopes. Task A1 only records
+/// the tree, so the per-scope inference tables stay empty; the historical
+/// flattening of region members into the module IR is unchanged.
+class GenerateTreeBuilder {
+public:
+  explicit GenerateTreeBuilder(const ModuleDB& db) : db_(db) {}
+
+  /// Classifies every module member (ModuleIR::body) and builds the top-level
+  /// generate constructs. @a nodes owns constructs pointed to by Nested body
+  /// entries.
+  void buildModuleBody(const SyntaxList<MemberSyntax>& members,
+                       std::vector<GenerateMemberIR>& body,
+                       std::vector<std::unique_ptr<GenerateNodeIR>>& nodes) {
+    size_t index = 0;
+    for (const auto* member : members) {
+      if (member)
+        body.push_back(makeMember(*member, index, nodes, /* moduleLevel */ true));
+      ++index;
+    }
+  }
+
+private:
+  GenerateMemberIR makeMember(const MemberSyntax& member, size_t index,
+                              std::vector<std::unique_ptr<GenerateNodeIR>>& owner,
+                              bool moduleLevel) {
+    GenerateMemberIR result;
+    result.syntax = &member;
+    result.index = index;
+    switch (member.kind) {
+      case SyntaxKind::GenerateRegion:
+      case SyntaxKind::IfGenerate:
+      case SyntaxKind::CaseGenerate:
+      case SyntaxKind::LoopGenerate:
+        result.kind = GenerateMemberIR::Kind::Nested;
+        owner.push_back(buildNode(member));
+        result.node = owner.back().get();
+        result.containsMetaHDL = result.node->containsMetaHDL;
+        return result;
+      case SyntaxKind::GenerateBlock:
+        // A standalone generate block is not a generate root at module level
+        // (M1 only diagnoses constructs), but it is a member scope inside a
+        // construct and keeps its nested members visible to the tree walk.
+        if (!moduleLevel) {
+          result.kind = GenerateMemberIR::Kind::Nested;
+          owner.push_back(buildNode(member));
+          result.node = owner.back().get();
+          result.containsMetaHDL = result.node->containsMetaHDL;
+        }
+        return result;
+      case SyntaxKind::MetaHDLFFStatement:
+      case SyntaxKind::MetaHDLFSMStatement:
+      case SyntaxKind::MetaHDLFSMNCStatement:
+        result.kind = GenerateMemberIR::Kind::Block;
+        result.containsMetaHDL = true;
+        return result;
+      case SyntaxKind::MetaHDLNonPortDeclaration:
+        result.kind = GenerateMemberIR::Kind::Decl;
+        result.containsMetaHDL = true;
+        return result;
+      case SyntaxKind::MetaHDLInstance:
+        result.kind = GenerateMemberIR::Kind::Instance;
+        result.containsMetaHDL = true;
+        return result;
+      case SyntaxKind::DataDeclaration:
+        // `moda u;` only becomes an instance once ModuleDB resolves its type,
+        // exactly like the module-body flattening path.
+        if (isInstanceDeclaration(member.as<DataDeclarationSyntax>(), db_)) {
+          result.kind = GenerateMemberIR::Kind::Instance;
+          result.containsMetaHDL = true;
+          return result;
+        }
+        result.kind = GenerateMemberIR::Kind::Decl;
+        return result;
+      case SyntaxKind::NetDeclaration:
+      case SyntaxKind::PortDeclaration:
+      case SyntaxKind::MetaHDLForcePortDeclaration:
+        result.kind = GenerateMemberIR::Kind::Decl;
+        return result;
+      case SyntaxKind::ContinuousAssign:
+      case SyntaxKind::AlwaysBlock:
+      case SyntaxKind::AlwaysCombBlock:
+      case SyntaxKind::AlwaysFFBlock:
+      case SyntaxKind::AlwaysLatchBlock:
+      case SyntaxKind::InitialBlock:
+      case SyntaxKind::FinalBlock:
+      case SyntaxKind::MetaHDLControlStatement:
+      case SyntaxKind::MetaHDLMessageStatement:
+      case SyntaxKind::MetaHDLExitStatement:
+      case SyntaxKind::MetaHDLParseStatement:
+      case SyntaxKind::MetaHDLRawCode:
+        result.kind = GenerateMemberIR::Kind::Block;
+        return result;
+      case SyntaxKind::HierarchyInstantiation:
+        result.kind = GenerateMemberIR::Kind::Instance;
+        return result;
+      case SyntaxKind::ParameterDeclarationStatement:
+        result.kind = GenerateMemberIR::Kind::Parameter;
+        return result;
+      case SyntaxKind::FunctionDeclaration:
+      case SyntaxKind::TaskDeclaration:
+        result.kind = GenerateMemberIR::Kind::Subroutine;
+        return result;
+      default:
+        return result;
+    }
+  }
+
+  std::unique_ptr<GenerateNodeIR> buildNode(const MemberSyntax& construct) {
+    auto node = std::make_unique<GenerateNodeIR>();
+    node->syntax = &construct;
+    node->order = nextOrder_++;
+    switch (construct.kind) {
+      case SyntaxKind::GenerateRegion:
+        node->kind = GenerateKind::Region;
+        addMemberBranch(*node, construct,
+                        construct.as<GenerateRegionSyntax>().members);
+        break;
+      case SyntaxKind::GenerateBlock:
+        node->kind = GenerateKind::Region;
+        addMemberBranch(*node, construct,
+                        construct.as<GenerateBlockSyntax>().members);
+        break;
+      case SyntaxKind::LoopGenerate: {
+        auto& loop = construct.as<LoopGenerateSyntax>();
+        node->kind = GenerateKind::Loop;
+        node->genvarName = std::string(loop.identifier.valueText());
+        node->initExpr = loop.initialExpr;
+        node->stopExpr = loop.stopExpr;
+        node->stepExpr = loop.iterationExpr;
+        addBodyBranch(*node, *loop.block);
+        break;
+      }
+      case SyntaxKind::IfGenerate: {
+        auto& ifGenerate = construct.as<IfGenerateSyntax>();
+        node->kind = GenerateKind::If;
+        node->condition = ifGenerate.condition;
+        // Child order of IfGenerateSyntax is then-block, then else-clause.
+        addBodyBranch(*node, *ifGenerate.block);
+        if (ifGenerate.elseClause)
+          addBodyBranch(*node, *ifGenerate.elseClause->clause);
+        break;
+      }
+      case SyntaxKind::CaseGenerate: {
+        auto& caseGenerate = construct.as<CaseGenerateSyntax>();
+        node->kind = GenerateKind::Case;
+        node->condition = caseGenerate.condition;
+        for (const auto* item : caseGenerate.items) {
+          const SyntaxNode* clause = item ? caseItemClause(*item) : nullptr;
+          if (!clause)
+            continue;
+          node->branches.emplace_back();
+          GenerateBranchIR& branch = node->branches.back();
+          branch.item = item;
+          branch.body = clause;
+          buildBody(*clause, branch.scope);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    for (const auto& branch : node->branches) {
+      if (branch.scope.containsMetaHDL)
+        node->containsMetaHDL = true;
+    }
+    return node;
+  }
+
+  void addBodyBranch(GenerateNodeIR& node, const SyntaxNode& body) {
+    node.branches.emplace_back();
+    GenerateBranchIR& branch = node.branches.back();
+    branch.body = &body;
+    buildBody(body, branch.scope);
+  }
+
+  /// A region body is always a member list owned by the construct itself.
+  void addMemberBranch(GenerateNodeIR& node, const MemberSyntax& construct,
+                       const SyntaxList<MemberSyntax>& members) {
+    node.branches.emplace_back();
+    GenerateBranchIR& branch = node.branches.back();
+    branch.body = &construct;
+    branch.scope.block = &construct;
+    buildMembers(members, branch.scope);
+  }
+
+  /// Fills the scope of one branch body: a `begin ... end` block contributes
+  /// its member list, a single generate item is a one-member scope (this is
+  /// also how an `else if` chain is represented).
+  void buildBody(const SyntaxNode& body, GenerateScopeIR& scope) {
+    if (body.kind == SyntaxKind::GenerateBlock) {
+      auto& block = body.as<GenerateBlockSyntax>();
+      scope.block = &block;
+      buildMembers(block.members, scope);
+      return;
+    }
+    const auto* member = body.as_if<MemberSyntax>();
+    if (!member)
+      return;
+    scope.block = member;
+    scope.members.push_back(
+        makeMember(*member, /* index */ 0, scope.nodes, /* moduleLevel */ false));
+    if (scope.members.back().containsMetaHDL)
+      scope.containsMetaHDL = true;
+  }
+
+  void buildMembers(const SyntaxList<MemberSyntax>& members, GenerateScopeIR& scope) {
+    size_t index = 0;
+    for (const auto* member : members) {
+      if (member) {
+        scope.members.push_back(
+            makeMember(*member, index, scope.nodes, /* moduleLevel */ false));
+        if (scope.members.back().containsMetaHDL)
+          scope.containsMetaHDL = true;
+      }
+      ++index;
+    }
+  }
+
+  const ModuleDB& db_;
+  size_t nextOrder_ = 0;
+};
+
 /// The three components of a named type reference: `pkg::name` plus any packed
 /// selectors attached to the final identifier (`name [3:0]`).
 struct NamedTypeParts {
@@ -231,7 +468,7 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
                     const DataTypeSyntax* type,
                     const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
                     bool isPort, bool hasDirection, PortDir direction,
-                    const ModuleDB& db) {
+                    const ModuleDB& db, bool inGenerate) {
   // One initialized declarator makes the whole member a verbatim declaration:
   // lowering prints the member once, so every declarator of it is internal and
   // skipped by the declaration synthesizer.
@@ -264,6 +501,7 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
     decl.declarator = declarator;
     decl.member = &member;
     decl.hasInitializer = anyInitializer;
+    decl.inGenerate = inGenerate;
     decl.unpackedDimsText = unpackedDimensionText(*declarator);
     decl.location = declarator->name.location();
     const std::string name = decl.name;
@@ -273,7 +511,7 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
 }
 
 void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
-                        const ModuleDB& db) {
+                        const ModuleDB& db, bool inGenerate) {
   bool hasDirection = false;
   const PortDir direction = headerDirection(*decl.header, hasDirection);
   const bool isInterface = decl.header->kind == SyntaxKind::InterfacePortHeader;
@@ -297,6 +535,7 @@ void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
         info.typeText = std::string(header.nameOrKeyword.valueText());
       info.declarator = declarator;
       info.member = &decl;
+      info.inGenerate = inGenerate;
       info.location = declarator->name.location();
       ir.decls.push_back(std::move(info));
       ir.moduleScope->addSignal(std::string(declarator->name.valueText()), nullptr);
@@ -306,7 +545,7 @@ void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
 
   const DataTypeSyntax* type = headerDataType(*decl.header);
   addDeclarators(ir, DeclIR::Kind::Port, decl, type, decl.declarators, /* isPort */ true,
-                 hasDirection || direction != PortDir::Input, direction, db);
+                 hasDirection || direction != PortDir::Input, direction, db, inGenerate);
 }
 
 void addParameters(ModuleIR& ir, const ParameterDeclarationStatementSyntax& stmt) {
@@ -662,6 +901,11 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
   ir.syntax = &unit;
   ir.moduleScope = std::make_unique<Scope>();
 
+  // The generate tree mirrors the CST independently of the flattened
+  // inference tables below; A2/A3 lower active constructs from it.
+  GenerateTreeBuilder generateTree(db);
+  generateTree.buildModuleBody(unit.members, ir.body, ir.generateNodes);
+
   // First pass: declarations, parameters and named blocks. Procedure scopes
   // are built after the module scope knows every module-level name.
   struct PendingProcedure {
@@ -673,18 +917,20 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
   std::vector<PendingProcedure> pendingProcedures;
   size_t nextOrder = 0;
 
-  auto processMember = [&](auto&& self, const MemberSyntax& member) -> void {
+  auto processMember = [&](auto&& self, const MemberSyntax& member,
+                           bool inGenerate) -> void {
     const size_t order = nextOrder++;
     switch (member.kind) {
       case SyntaxKind::PortDeclaration:
-        addPortDeclaration(ir, member.as<PortDeclarationSyntax>(), db);
+        addPortDeclaration(ir, member.as<PortDeclarationSyntax>(), db, inGenerate);
         return;
       case SyntaxKind::MetaHDLForcePortDeclaration:
         // `force input|output|inout ...;` keeps the direction and range of the
         // wrapped port declaration; the enclosing module body gives it the same
         // port treatment as an unforced declaration.
         addPortDeclaration(
-            ir, *member.as<MetaHDLForcePortDeclarationSyntax>().declaration, db);
+            ir, *member.as<MetaHDLForcePortDeclarationSyntax>().declaration, db,
+            inGenerate);
         return;
       case SyntaxKind::DataDeclaration: {
         auto& decl = member.as<DataDeclarationSyntax>();
@@ -701,14 +947,14 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         }
         addDeclarators(ir, DeclIR::Kind::Data, member, decl.type, decl.declarators,
                        /* isPort */ false, /* hasDirection */ false, PortDir::NonPort,
-                       db);
+                       db, inGenerate);
         return;
       }
       case SyntaxKind::NetDeclaration: {
         auto& decl = member.as<NetDeclarationSyntax>();
         addDeclarators(ir, DeclIR::Kind::Net, member, decl.type, decl.declarators,
                        /* isPort */ false, /* hasDirection */ false, PortDir::NonPort,
-                       db);
+                       db, inGenerate);
         return;
       }
       case SyntaxKind::MetaHDLNonPortDeclaration: {
@@ -720,6 +966,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         info.name = std::string(decl.name.valueText());
         info.hasExplicitDirection = true;
         info.direction = PortDir::NonPort;
+        info.inGenerate = inGenerate;
         if (!decl.dimensions.empty())
           info.packedDimensions = &decl.dimensions;
         info.member = &member;
@@ -804,12 +1051,13 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         return;
       }
       case SyntaxKind::GenerateRegion: {
+        // M1 flattens region members into the module IR so their assignments
+        // keep contributing net-graph edges. The declarations they introduce
+        // are marked `inGenerate`: the region itself is printed verbatim, so
+        // they must not also become ports or module-level declarations.
         auto& region = member.as<GenerateRegionSyntax>();
-        GenerateIR generate;
-        generate.syntax = &region;
-        ir.generates.push_back(generate);
         for (auto* nested : region.members)
-          self(self, *nested);
+          self(self, *nested, /* inGenerate */ true);
         return;
       }
       case SyntaxKind::FunctionDeclaration:
@@ -823,7 +1071,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
 
   for (auto* member : unit.members) {
     if (member)
-      processMember(processMember, *member);
+      processMember(processMember, *member, /* inGenerate */ false);
   }
 
   // Second pass: procedure scopes, now that module names are known.
@@ -937,57 +1185,74 @@ std::string_view generateKindLabel(const SyntaxNode& node) {
   }
 }
 
-void walkGenerateNode(const SyntaxNode& node, const ModuleDB& db,
-                      std::vector<Diagnostic>& diagnostics) {
-  const std::string_view label = generateKindLabel(node);
-  if (!label.empty()) {
-    diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.generate-unsupported",
-        "MetaHDL '" + std::string(label) +
-            "' inside a generate region is not supported in M1; deferred to M2",
-        node.getFirstToken().location()));
-    return;
-  }
-  // `moda u;` is parsed as a declaration; ModuleIR resolves a declaration whose
-  // type names a known module as an instance. Inside a generate region lowering
-  // cannot expand it, so it must fail closed as well.
-  if (node.kind == SyntaxKind::DataDeclaration &&
-      isInstanceDeclaration(node.as<DataDeclarationSyntax>(), db)) {
-    diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.generate-unsupported",
-        "MetaHDL 'instance' inside a generate region is not supported in M1; "
-        "deferred to M2",
-        node.getFirstToken().location()));
-    return;
-  }
-  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
-    if (const SyntaxNode* child = node.childNode(i))
-      walkGenerateNode(*child, db, diagnostics);
+void appendGenerateUnsupported(const MemberSyntax& node, std::string_view label,
+                               std::vector<Diagnostic>& diagnostics) {
+  diagnostics.push_back(Diagnostic::error(
+      "mhdl::infer.generate-unsupported",
+      "MetaHDL '" + std::string(label) +
+          "' inside a generate region is not supported in M1; deferred to M2",
+      node.getFirstToken().location()));
+}
+
+void walkGenerateScope(const GenerateScopeIR& scope,
+                       std::vector<Diagnostic>& diagnostics);
+
+void walkGenerateNode(const GenerateNodeIR& node, std::vector<Diagnostic>& diagnostics) {
+  for (const auto& branch : node.branches)
+    walkGenerateScope(branch.scope, diagnostics);
+}
+
+/// Reports the MetaHDL members of one scope in source order.
+///
+/// The tree already classified `moda u;` declarations as MetaHDL instances, so
+/// the labels and locations are the same as the historical CST walk: every
+/// MetaHDL member is reported and its subtree is not entered, pass-through
+/// members contribute nothing, nested constructs are walked recursively.
+void walkGenerateScope(const GenerateScopeIR& scope,
+                       std::vector<Diagnostic>& diagnostics) {
+  for (const auto& member : scope.members) {
+    if (!member.syntax)
+      continue;
+    std::string_view label = generateKindLabel(*member.syntax);
+    if (label.empty() && member.kind == GenerateMemberIR::Kind::Instance &&
+        member.containsMetaHDL) {
+      // `moda u;` is a data declaration in the CST; ModuleIR resolved its type
+      // to a known module and lowering cannot expand it inside a generate.
+      label = "instance";
+    }
+    if (!label.empty()) {
+      appendGenerateUnsupported(*member.syntax, label, diagnostics);
+      continue;
+    }
+    if (member.node)
+      walkGenerateNode(*member.node, diagnostics);
   }
 }
 
 } // namespace
 
+std::vector<Diagnostic> collectGenerateDiagnostics(const ModuleIR& ir) {
+  std::vector<Diagnostic> result;
+  for (const auto& node : ir.generateNodes) {
+    if (node)
+      walkGenerateNode(*node, result);
+  }
+  return result;
+}
+
 std::vector<Diagnostic> collectGenerateDiagnostics(const MetaHDLModuleSyntax& unit,
                                                    const ModuleDB& db) {
+  // Build the tree exactly as buildModuleIR does, then report from it, so the
+  // two entry points can never disagree about which nodes exist.
+  std::vector<GenerateMemberIR> body;
+  std::vector<std::unique_ptr<GenerateNodeIR>> nodes;
+  GenerateTreeBuilder builder(db);
+  builder.buildModuleBody(unit.members, body, nodes);
+
   std::vector<Diagnostic> result;
-  for (const auto* member : unit.members) {
-    if (!member)
-      continue;
-    // Both `generate ... endgenerate` and the bare conditional/loop generate
-    // forms are module members whose bodies mhdlc prints verbatim. Bare
-    // procedural if/for statements live inside always/initial blocks, which
-    // are not module members, so they are not roots here.
-    switch (member->kind) {
-      case SyntaxKind::GenerateRegion:
-      case SyntaxKind::IfGenerate:
-      case SyntaxKind::CaseGenerate:
-      case SyntaxKind::LoopGenerate:
-        walkGenerateNode(*member, db, result);
-        break;
-      default:
-        break;
-    }
+  for (const auto& node : nodes) {
+    if (node)
+      walkGenerateNode(*node, result);
   }
   return result;
 }

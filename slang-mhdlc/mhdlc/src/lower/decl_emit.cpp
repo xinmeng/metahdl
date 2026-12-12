@@ -273,6 +273,11 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   for (const auto& signal : inferred.signals) {
     if (signal.direction != mhdlc::PortDir::NonPort)
       continue;
+    // A pass-through declaration stays inside its generate construct, which
+    // the body loop prints verbatim; synthesizing it here would duplicate it
+    // (and move it out of its generate scope).
+    if (signal.inGenerate)
+      continue;
     // Initialized declarations are printed verbatim as unmodified members:
     // synthesizing them here would duplicate the declaration and drop the
     // initializer.

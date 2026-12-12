@@ -60,6 +60,10 @@ struct InferredSignal {
   /// is printed verbatim instead of being synthesized in the declaration
   /// section (I1).
   bool hasInitializer = false;
+  /// True when the matching declaration lives inside a pass-through generate
+  /// construct. The construct is printed verbatim, so the signal is never a
+  /// port and is not emitted in the module declaration section.
+  bool inGenerate = false;
   bool explicitDirection = false;
   bool isInterface = false;
   /// True when the signal carries a named or inline struct/union/enum type.

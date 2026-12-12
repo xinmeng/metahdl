@@ -48,10 +48,22 @@ const DeclIR* directionDecl(const ModuleIR& ir, std::string_view name) {
   for (const auto& decl : ir.decls) {
     if (decl.name != name)
       continue;
-    if (!result)
+    if (!result) {
       result = &decl;
-    if (decl.hasExplicitDirection)
-      return &decl;
+      continue;
+    }
+    // A module-level declaration is the one lowering emits; a pass-through
+    // generate declaration only supplies inference data, so the module-level
+    // one wins when a name is declared at both places.
+    if (result->inGenerate && !decl.inGenerate) {
+      result = &decl;
+      continue;
+    }
+    if (result->inGenerate == decl.inGenerate &&
+        !result->hasExplicitDirection && decl.hasExplicitDirection) {
+      result = &decl;
+      continue;
+    }
   }
   return result;
 }
@@ -1749,8 +1761,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
 
   // Generate regions are printed verbatim in M1; a MetaHDL construct nested in
   // one would reach the output as unexpanded syntax. Fail closed before any
-  // lowering runs (I2).
-  appendDiagnostics(result.diagnostics, collectGenerateDiagnostics(unit, db));
+  // lowering runs (I2). The walk uses the IR generate tree, so it sees exactly
+  // the constructs that lowering will synthesize once they are supported.
+  appendDiagnostics(result.diagnostics, collectGenerateDiagnostics(result.ir));
 
   // `metahdl name;` is accepted by the parser but does nothing; report the
   // legacy warning once per statement. The statement itself is a no-op for
@@ -2313,6 +2326,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     signal.explicitDirection = decl && decl->hasExplicitDirection;
     signal.isInterface = decl && decl->isInterface;
     signal.hasInitializer = decl && decl->hasInitializer;
+    signal.inGenerate = decl && decl->inGenerate;
     if (decl)
       signal.unpackedDimsText = decl->unpackedDimsText;
     signal.location = signalLocation(decl, node);
