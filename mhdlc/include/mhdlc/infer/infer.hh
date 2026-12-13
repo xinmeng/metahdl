@@ -2,6 +2,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -190,6 +191,79 @@ struct InferredGenerate {
   std::vector<FsmInfo> fsms;
 };
 
+/// Array dimension state of one declared interface instance while module
+/// instances are resolved. An interface instance starts scalar and stays that
+/// way unless an arrayed interface port claims a dimension.
+struct InterfaceArrayState {
+  size_t instanceIndex = 0;
+  bool scalar = false;
+  bool array = false;
+  bool conflicted = false;
+  std::string range;
+};
+
+/// Records the array dimensions that interface ports impose on the interface
+/// instances declared in one module body (M2 Task 5).
+///
+/// The module port is the only source of an interface instance's dimension, so
+/// a later port can only agree or conflict: a different range, or a scalar use
+/// of an instance already used as an array (and vice versa), is fatal. Repeating
+/// the same claim is allowed: a generate iteration infers its instance connection
+/// once per construct, so the same module-level interface instance can be
+/// claimed again with an identical dimension.
+class InterfaceArrayRegistry {
+public:
+  explicit InterfaceArrayRegistry(std::vector<InferredInterfaceInstance>& instances) :
+      instances_(&instances) {
+    for (size_t i = 0; i < instances.size(); ++i)
+      states_.try_emplace(instances[i].instanceName, InterfaceArrayState{i});
+  }
+
+  InterfaceArrayRegistry(const InterfaceArrayRegistry&) = delete;
+  InterfaceArrayRegistry& operator=(const InterfaceArrayRegistry&) = delete;
+
+  void record(std::string_view instanceName, const std::optional<std::string>& range,
+              std::vector<Diagnostic>& diagnostics);
+
+private:
+  std::vector<InferredInterfaceInstance>* instances_;
+  std::map<std::string, InterfaceArrayState> states_;
+};
+
+/// One interface port inferred for the enclosing module from an interface
+/// connection whose name is not a declared interface instance. The generated
+/// module passes the child's interface (type and modport) upward, exactly like
+/// an undeclared net becomes an input/output port.
+struct InferredInterfacePortState {
+  std::string type;
+  std::string modport;
+  std::string arrayRange;
+  slang::SourceLocation location;
+};
+
+/// Resolves the interface connections of one module instance and tags the
+/// validated ones with @c isInterface / the instance name.
+///
+/// A connection name that is not a declared interface instance infers an
+/// interface port of the enclosing module (recorded in @a inferredPorts), so
+/// the interface is propagated upward instead of failing. A name the module
+/// already declares as a signal or parameter cannot become an interface port.
+///
+/// Arrayed interface ports are validated exactly like scalar ones and then
+/// claim an array range on the interface instance or the inferred port,
+/// derived from the module port's unpacked dimensions after substituting
+/// @a params. Every simple range is folded independently and the run is kept
+/// in source order. A dimension that does not fold to constants, or that the
+/// IB parser could not reduce to simple ranges, is fatal
+/// (`mhdl::infer.interface-array-unresolved`).
+void resolveInterfaceConnections(
+    const mhdlc::ModuleInterface& moduleInterface,
+    std::vector<InstanceConnection>& connections,
+    const std::map<std::string, std::string>& interfaceInstanceTypes,
+    const ParamEnv& params, InterfaceArrayRegistry& arrays, const Scope& scope,
+    std::map<std::string, InferredInterfacePortState>& inferredPorts,
+    const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics);
+
 /// Ownership of one generate iteration's inference environment.
 ///
 /// The module width fixed point evaluates right-hand sides of generated
@@ -216,6 +290,23 @@ struct GenerateInferenceContext {
   ModuleIR& module;
   const ParamEnv& params;
   const ModuleDB& db;
+  /// Module-level interface instance names and their interface types. A
+  /// generated interface connection may target one of these; declaring an
+  /// interface instance inside an active construct stays unsupported.
+  const std::map<std::string, std::string>& interfaceInstanceTypes;
+  /// Claims on declared interface instances, shared with the module-level
+  /// resolution so repeated identical claims are tolerated.
+  InterfaceArrayRegistry& interfaceArrays;
+  /// Module scope, used by the "name is already a signal" interface-port check.
+  /// A generate iteration's own scope must not make an interface port out of a
+  /// block-local net.
+  const Scope& moduleScope;
+  /// Enclosure interface ports inferred so far, shared with inferModule so a
+  /// generated connection is materialized exactly once.
+  std::map<std::string, InferredInterfacePortState>& inferredInterfacePorts;
+  /// Type states of promoted generate connection nets, shared with inferModule
+  /// so the materialized port keeps the child's typedef and package import.
+  std::map<std::string, TypeState>& promotedTypes;
   NetGraph& graph;
   std::vector<WidthConstraint>& constraints;
   const AssignmentCallback* onAssignment = nullptr;

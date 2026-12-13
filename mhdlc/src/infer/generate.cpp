@@ -41,6 +41,32 @@ std::string locationText(slang::SourceLocation location) {
   return std::to_string(location.offset());
 }
 
+/// Type spelling used in conflict diagnostics: the source type text, its named
+/// type, or the implicit logic fallback.
+std::string typeStateText(const TypeState& state) {
+  if (!state.typeText.empty())
+    return state.typeText;
+  if (!state.typeName.empty())
+    return state.typeName;
+  return "logic";
+}
+
+/// Name an interface connection points at before resolution: the explicit
+/// simple identifier or the default port name. Other expressions are left to
+/// resolveInterfaceConnections' own validation.
+std::optional<std::string> interfaceConnectionName(
+    const InstanceConnection& connection) {
+  if (!connection.expr) {
+    if (connection.portName.empty())
+      return std::nullopt;
+    return connection.portName;
+  }
+  const ExpressionSyntax& expr = *connection.expr;
+  if (expr.kind != SyntaxKind::IdentifierName)
+    return std::nullopt;
+  return std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
+}
+
 std::vector<std::string> locationList(
     const std::vector<slang::SourceLocation>& locations) {
   std::vector<std::string> result;
@@ -663,8 +689,60 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
 
   const size_t constraintBegin = context.constraints.size();
 
-  const std::vector<ResolvedInstance> resolved =
+  std::vector<ResolvedInstance> resolved =
       resolveInstances(local, context.db, context.diagnostics);
+
+  std::vector<ParamEnv> instanceEnvs;
+  instanceEnvs.reserve(resolved.size());
+  for (const ResolvedInstance& instance : resolved) {
+    if (instance.interface && instance.instance) {
+      instanceEnvs.push_back(buildInstanceEnv(*instance.interface, *instance.instance,
+                                              localParams, context.diagnostics));
+    }
+    else {
+      instanceEnvs.emplace_back();
+    }
+  }
+
+  // Interface connections are resolved before the net walk: a validated
+  // connection is tagged @c isInterface and never enters the data net graph. An
+  // undeclared name infers an enclosure interface port; a declared module-level
+  // interface instance keeps its identity and array claim. Declaring an
+  // interface instance inside the iteration stays unsupported (collectGenerateGaps
+  // owns that diagnostic), so only module instances with interface ports reach
+  // this call. A connection to such a block-local declaration must not invent an
+  // unrelated enclosure port.
+  std::set<std::string> localInterfaceInstances;
+  for (const ResolvedInstance& instance : resolved) {
+    if (!instance.instance || instance.interface ||
+        instance.instance->instanceName.empty())
+      continue;
+    if (context.db.findInterface(instance.instance->moduleName) != nullptr)
+      localInterfaceInstances.insert(instance.instance->instanceName);
+  }
+  const auto usesLocalInterface = [&](const ResolvedInstance& instance) {
+    for (const InstanceConnection& connection : instance.connections) {
+      if (connection.direction != mhdlc::PortDir::Interface)
+        continue;
+      const std::optional<std::string> name = interfaceConnectionName(connection);
+      if (name && localInterfaceInstances.contains(*name))
+        return true;
+    }
+    return false;
+  };
+  for (size_t instanceIndex = 0; instanceIndex < resolved.size(); ++instanceIndex) {
+    ResolvedInstance& instance = resolved[instanceIndex];
+    if (!instance.interface || !instance.instance ||
+        usesLocalInterface(instance))
+      continue;
+    resolveInterfaceConnections(*instance.interface, instance.connections,
+                                context.interfaceInstanceTypes,
+                                instanceEnvs[instanceIndex],
+                                context.interfaceArrays, context.moduleScope,
+                                context.inferredInterfacePorts,
+                                context.db, context.diagnostics);
+  }
+
   // A loop iteration owns a separate scope, so an undeclared connection net
   // starts out as iteration-local storage. It defaults to the enclosing
   // module once the local width solve below proves that its width can be
@@ -683,17 +761,6 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     }
   }
 
-  std::vector<ParamEnv> instanceEnvs;
-  instanceEnvs.reserve(resolved.size());
-  for (const ResolvedInstance& instance : resolved) {
-    if (instance.interface && instance.instance) {
-      instanceEnvs.push_back(buildInstanceEnv(*instance.interface, *instance.instance,
-                                              localParams, context.diagnostics));
-    }
-    else {
-      instanceEnvs.emplace_back();
-    }
-  }
   {
     std::vector<WidthConstraint> instanceConstraints = instanceWidthConstraints(
         resolved, instanceEnvs, localScope, context.diagnostics);
@@ -755,6 +822,26 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   // port by direction. A genvar-dependent width (`out_k` of a parameterized
   // instance) cannot be spelled outside the block, so that net keeps its
   // iteration-local declaration.
+  //
+  // The enclosure port keeps the child's type state, not only its width. Every
+  // iteration or branch exposing one net must agree: one port backs them all,
+  // so a differing type is reported instead of silently keeping one.
+  const auto recordPromotedType =
+      [&context](const std::string& name, const TypeState& typeState,
+                 slang::SourceLocation location) {
+        auto [promoted, inserted] =
+            context.promotedTypes.emplace(name, typeState);
+        if (inserted || identicalTypeState(promoted->second, typeState))
+          return;
+        context.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.type-conflict",
+            "net '" + name +
+                "' has conflicting types across generate iterations or "
+                "branches ('" +
+                typeStateText(promoted->second) + "' vs '" +
+                typeStateText(typeState) + "')",
+            location));
+      };
   for (const auto& name : connectionNets) {
     if (!implicitLocals.contains(name) || ffTargetNames.contains(name))
       continue;
@@ -778,8 +865,33 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     }
     if (genvarBound)
       continue;
+    const slang::SourceLocation location = implicitLocals.at(name);
     implicitLocals.erase(name);
     context.generatedNames.erase(name);
+    const auto typeIt = types.types.find(name);
+    if (typeIt != types.types.end())
+      recordPromotedType(name, typeIt->second, location);
+  }
+
+  // An if/case branch outside a loop is a single instance: an undeclared
+  // connection net is module-level without the promotion step above (there is
+  // no local width solve to lift). Carry its type state for the same reason;
+  // the shared map also enforces agreement when more than one branch is
+  // emitted (a parameter-dependent condition keeps both).
+  if (subst.empty()) {
+    for (const ResolvedInstance& instance : resolved) {
+      for (const InstanceConnection& connection : instance.connections) {
+        if (connection.isInterface || connection.netName.empty() ||
+            localNames.contains(connection.netName) ||
+            context.generatedNames.contains(connection.netName))
+          continue;
+        const auto typeIt = types.types.find(connection.netName);
+        if (typeIt == types.types.end())
+          continue;
+        recordPromotedType(connection.netName, typeIt->second,
+                           connection.location);
+      }
+    }
   }
 
   // Local names are per iteration and must not leak into the module graph;

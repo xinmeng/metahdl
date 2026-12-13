@@ -1184,6 +1184,60 @@ slang-mhdlc design-analysis-mode --attach /tmp/netlist.sock status
 7. File extension is ~.mhdl~, not ~.vp~ .
 
 
+* Known Limitations
+:PROPERTIES:
+:CUSTOM_ID: sec:known-limitations
+:END:
+The constructs below are outside the current support envelope.  Each
+item states whether the compiler rejects it with a diagnostic or lets
+it pass through without the usual inference and validation guarantees.
+
+** Port and Interface Inference
+- An interface connection must be a simple instance name.  An indexed
+  or compound connection, such as ~.bus(bus[k])~ inside a generate
+  loop, is rejected with ~mhdl::infer.unresolved-interface~
+  ("requires a simple interface instance name").
+- Interface array dimensions must fold to constants.  A dimension that
+  stays symbolic or only folds through a package localparam is
+  rejected with ~mhdl::infer.interface-array-unresolved~ instead of
+  being propagated symbolically.
+- An interface type is resolved only when its definition is reachable
+  through the normal module lookup (for example from an ~-ib~ root).
+  When the definition cannot be located, the port is reported and its
+  modport is not validated.
+- An interface port must name its interface type explicitly in the
+  source module; the type is never inferred from how the port is
+  connected.
+- An interface instance declared inside a generate block is passed
+  through verbatim without inference or validation: it does not create
+  an enclosure interface port, and its type, modport and array
+  dimension are not checked.  Declare interface instances at module
+  scope to get validated connections and upward propagation.
+
+** Typed Nets
+- A typed internal net is emitted as a variable rather than a net.
+  Connecting such a net to an instance ~inout~ port therefore fails
+  SystemVerilog elaboration (~InOutVarPortConn~).  An explicitly typed
+  top-level ~inout~ port is supported and emitted as
+  ~inout wire <type>~.
+
+** Output Modes
+- The Verilog-2001 output cannot represent interface ports.  A module
+  with interface ports fails compilation in that mode with
+  ~mhdl::verilog-unsupported~; use the SystemVerilog output instead.
+
+** IP Base Files
+- For files found through ~-ib~ the compiler parses module and
+  interface headers plus package/typedef/interface declarations only;
+  module bodies are skipped.  A port width that can only be computed
+  from a localparam declared in the module body cannot be resolved and
+  is reported.
+- A parameterized module whose header also contains an
+  ~import pkg::*;~ clause is rejected as a malformed header.  Put
+  package-qualified type names (for example ~pkg::frame_t~) on its
+  ports instead; the import form is accepted on non-parameterized
+  modules.
+
 * Formal Syntax
 :PROPERTIES:
 :ID:       c1506cb5-e57b-4141-99e0-7126132bca5d

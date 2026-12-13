@@ -130,6 +130,28 @@ std::string verilogSigning(const infer::InferredModule& inferred, std::string_vi
 std::string verilogPortDeclaration(const infer::InferredPort& port, const Options& opt,
                                    const infer::InferredModule& inferred) {
   const mhdlc::PortInfo& info = port.info;
+  if (info.dir == mhdlc::PortDir::Interface) {
+    // Verilog-2001 has no interfaces at all. The instance connection check
+    // reports the same limitation later; report the port itself first so the
+    // diagnostic names the unsupported declaration.
+    slang::SourceLocation location;
+    for (const auto& instance : inferred.instances) {
+      for (const auto& connection : instance.connections) {
+        if (connection.direction == mhdlc::PortDir::Interface &&
+            connection.netName == info.name && connection.location.valid()) {
+          location = connection.location;
+          break;
+        }
+      }
+      if (location.valid())
+        break;
+    }
+    throw LowerError(Diagnostic{
+        "mhdl::verilog-unsupported",
+        "interface port '" + info.name +
+            "' cannot be represented in Verilog-2001",
+        location});
+  }
   std::string text(directionKeyword(info.dir));
   text += ' ';
   const bool proceduralOutput =
@@ -162,6 +184,8 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
 
   const mhdlc::PortInfo& info = port.info;
   if (info.dir == mhdlc::PortDir::Interface) {
+    // An inferred interface port carries the child's interface type and
+    // modport; a packed range never applies, only an unpacked array shape.
     std::string text;
     text += info.typeText.empty() ? "interface" : info.typeText;
     if (!info.modport.empty()) {
@@ -170,6 +194,7 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
     }
     text += ' ';
     text += info.name;
+    appendPortDimensions(text, info);
     text += ';';
     return text;
   }

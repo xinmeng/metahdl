@@ -318,11 +318,11 @@ std::vector<const infer::InferredPort*> orderedPorts(const infer::InferredModule
   std::vector<const infer::InferredPort*> ports;
   ports.reserve(inferred.ports.size());
   for (const auto& port : inferred.ports) {
-    // Interface ports have no net in the generated module; they are declared
-    // as interface instances (Task 4) and never enter the synthesized port
-    // list.
-    if (port.info.dir == mhdlc::PortDir::NonPort ||
-        port.info.dir == mhdlc::PortDir::Interface)
+    // Internal declarations are never ports. Interface ports inferred from
+    // undeclared interface connections pass through the header like data
+    // ports; declared interface instances are emitted separately (Task 4)
+    // and have no InferredPort entry.
+    if (port.info.dir == mhdlc::PortDir::NonPort)
       continue;
     ports.push_back(&port);
   }

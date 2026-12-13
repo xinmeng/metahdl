@@ -75,6 +75,17 @@ struct TypeResult {
   std::vector<Diagnostic> diagnostics;
 };
 
+/// True when two type states agree on every field.
+///
+/// Generate iterations that promote the same connection net must agree: one
+/// enclosure port backs all of them. A differing state is reported instead of
+/// silently keeping the first one.
+inline bool identicalTypeState(const TypeState& lhs, const TypeState& rhs) {
+  return lhs.isTyped == rhs.isTyped && lhs.typeName == rhs.typeName &&
+         lhs.typePackage == rhs.typePackage && lhs.typeText == rhs.typeText &&
+         lhs.typeKind == rhs.typeKind;
+}
+
 /// Resolves every instance connection rule of @a ir into concrete net names.
 /// Emits `mhdl::infer.unknown-module` warnings for modules missing from the
 /// database and `mhdl::infer.unknown-port` errors for bad explicit ports.

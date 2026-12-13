@@ -811,9 +811,9 @@ python3 <repo>/scripts/gen_module_dep_pruned.py
 
 #+begin_src bash
 cmake --build build -j8
-ctest --test-dir build/tests/slang-mhdlc --output-on-failure   # 38 项，含 wx-compare
+ctest --test-dir build/tests/slang-mhdlc --output-on-failure   # 39 项，含 wx-compare
 ./build/tests/slang-mhdlc/mhdlc_tests "[infer][width]"         # 定向标签
-bash tests/slang-mhdlc/syntax/autogen/run_autogen.sh           # 87/0/1
+bash tests/slang-mhdlc/syntax/autogen/run_test.sh --build      # 94/0/1
 bash tests/slang-mhdlc/realproj/compare_wx/run_compare_regression.sh
 #+end_src
 
@@ -2053,6 +2053,38 @@ generate 构造从“整段原文透传”推进到“常量 for 在局部作用
 - 验证：`script -q /dev/null` 下警告显示 `1;38;5;214`、错误显示
   `1;38;5;203`；管道运行 `grep $'\e'` 计数为 0。
 
+** 端口提升的类型与 interface（2026-12-13）
+
+- generate 常量循环内的实例连接网仍默认提升到外壳模块；提升时把
+  `inferNetTypes` 得到的 `TypeState` 随网带到模块级
+  （`GenerateInferenceContext::promotedTypes`），因此
+  `for (...) typed_bus u_k ();` 生成 `import typed_bus_pkg::*;` 与
+  `output frame_t out_frame;`，不再压平成 `[20:0]` logic。不同迭代/分支
+  对同名网推断出不同 TypeState 时给 `mhdl::infer.type-conflict`；模块级
+  显式声明的类型不被覆盖。
+- generate 内的 interface 连接在 `collectNetGraph` 之前调用
+  `resolveInterfaceConnections`（与模块级共享 `interfaceInstanceTypes`、
+  `InterfaceArrayRegistry`、模块 scope 与 `inferredInterfacePorts`），
+  连接被标记 `isInterface`、不进入数据网图。`inferredInterfacePorts` 的
+  物化与“interface 端口 vs 数据网”冲突检查移到 `inferGenerateLoops`
+  之后，因此 `.bus(bus)` 生成外壳 `bus_if.slave_mp bus;` 端口且只物化
+  一次。同名连接跨迭代类型/modport/数组维度不一致继续走
+  `mhdl::infer.interface-port-conflict`；`InterfaceArrayRegistry` 对相同
+  声明的重复 claim 保持容忍。generate 内声明 interface 实例不在本次范围：
+  `bus_if bus();` 这类 MetaHDL 实例形态目前不会触发
+  `collectGenerateGaps` 的 `generate-unsupported`（既有检测缺口，本次未扩大
+  支持）；推断侧只加守卫，不把对块内局部 interface 名字的连接误推断成外壳
+  interface 端口。
+- 参数覆盖沿用模块级路径：`#(.N(4))` 折叠数组维度
+  （`bus_if.slave_mp bus [3:0];`），`#(.W(24))` 折叠普通端口位宽，同时
+  类型化端口保留 package typedef。
+- 定向用例：autogen `k_typed_inst`、`k_gen_typed`、`k_gen_iface`、
+  `k_param_typed`、`k_param_iface_array`、`k_gen_param_iface`；单元测试
+  `[infer][generate][types|interface]` 新增 7 例（含两个冲突负例和一个
+  “generate 内声明 interface 实例不得臆造外壳端口”的守卫）。
+- 注：两迭代循环 + 同名 output 连接会按既有常量循环重复驱动语义报
+  `mhdl::infer.multi-driver` warning，生成结果 elaborate 0 error。
+
 ** 边界与后续（M2-D）
 
 - pattern/`matches` 形式的 case generate 仍 fail-closed；普通常量/符号
@@ -2714,7 +2746,10 @@ regex connrule（95P 副本，外部 design root 仅用于 IB 解析）：
 - `tests/slang-mhdlc/syntax/autogen/`（git-ignored）：`mhdl/` 按语法类别
   生成合法 MetaHDL 源（含所支持的 SV 语法），`inc/` 提供宏头，
   `coverage_audit.md` 记录与 slang 语法种类的覆盖对照。
-- `run_autogen.sh` 逐文件编译并核对生成 SV：当前
+- 测试环境与其它套件统一：`run_test.sh` + `Makefile`（经 `runner_build.mk`
+  把主构建产物拷到本地 `build/`），生成结果与日志落在 `sv/`、`log/`，
+  ctest 名称 `autogen`。
+- `run_test.sh` 逐文件编译并核对生成 SV：当前
   `87 passed, 0 failed, 1 skipped`（Verilog 子集 8 passed / 0 failed）。
 - 用途：语法相关改动先跑 autogen 暴露 parse/lower 回归，再跑 ctest 的
   golden 与 realproj。

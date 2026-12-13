@@ -1761,8 +1761,13 @@ bool isInstanceDataDeclaration(const ModuleIR& ir, const DataDeclarationSyntax& 
   return false;
 }
 
-const mhdlc::PortInfo* findInstancePort(const mhdlc::ModuleInterface& interface,
-                                        std::string_view name) {
+} // namespace
+
+// Interface inference is shared with generate.cpp, so the registry and the
+// resolver live at namespace scope (declared in infer.hh). Their helpers stay
+// internal to this translation unit.
+static const mhdlc::PortInfo* findInstancePort(const mhdlc::ModuleInterface& interface,
+                                               std::string_view name) {
   for (const auto& port : interface.ports) {
     if (port.name == name)
       return &port;
@@ -1772,12 +1777,12 @@ const mhdlc::PortInfo* findInstancePort(const mhdlc::ModuleInterface& interface,
 
 /// The declared interface name of an interface port. @c typeName is set by the
 /// IB parser; @c typeText is the fallback for older metadata.
-std::string interfacePortType(const mhdlc::PortInfo& port) {
+static std::string interfacePortType(const mhdlc::PortInfo& port) {
   return port.typeName.empty() ? port.typeText : port.typeName;
 }
 
-bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
-                         std::string_view modport) {
+static bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
+                                std::string_view modport) {
   for (const auto& candidate : interface.modports) {
     if (candidate.name == modport)
       return true;
@@ -1787,108 +1792,83 @@ bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
 
 /// Returns the identifier text of a simple `name` connection expression.
 /// MetaHDL interface ports accept no concatenation, select or literal.
-std::optional<std::string> simpleIdentifier(const ExpressionSyntax& expr) {
+static std::optional<std::string> simpleIdentifier(const ExpressionSyntax& expr) {
   if (expr.kind != SyntaxKind::IdentifierName)
     return std::nullopt;
   return std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
 }
 
-/// Array dimension state of one declared interface instance while module
-/// instances are resolved. An interface instance starts scalar and stays that
-/// way unless an arrayed interface port claims a dimension.
-struct InterfaceArrayState {
-  size_t instanceIndex = 0;
-  bool scalar = false;
-  bool array = false;
-  bool conflicted = false;
-  std::string range;
-};
+void InterfaceArrayRegistry::record(
+    std::string_view instanceName, const std::optional<std::string>& range,
+    std::vector<Diagnostic>& diagnostics) {
+  auto it = states_.find(std::string(instanceName));
+  if (it == states_.end() || it->second.conflicted)
+    return;
+  InterfaceArrayState& state = it->second;
+  InferredInterfaceInstance& instance = (*instances_)[state.instanceIndex];
 
-/// Records the array dimensions that interface ports impose on the interface
-/// instances declared in one module body (M2 Task 5).
-///
-/// The module port is the only source of an interface instance's dimension, so
-/// a later port can only agree or conflict: a different range, or a scalar use
-/// of an instance already used as an array (and vice versa), is fatal.
-class InterfaceArrayRegistry {
-public:
-  explicit InterfaceArrayRegistry(std::vector<InferredInterfaceInstance>& instances) :
-      instances_(&instances) {
-    for (size_t i = 0; i < instances.size(); ++i)
-      states_.try_emplace(instances[i].instanceName, InterfaceArrayState{i});
+  if (!range) {
+    if (!state.array) {
+      state.scalar = true;
+      return;
+    }
+    state.conflicted = true;
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.interface-array-unresolved",
+        "interface instance '" + instance.instanceName +
+            "' is connected to both an arrayed interface port ('" + state.range +
+            "') and a scalar interface port",
+        instance.location));
+    return;
   }
 
-  InterfaceArrayRegistry(const InterfaceArrayRegistry&) = delete;
-  InterfaceArrayRegistry& operator=(const InterfaceArrayRegistry&) = delete;
-
-  void record(std::string_view instanceName, const std::optional<std::string>& range,
-              std::vector<Diagnostic>& diagnostics) {
-    auto it = states_.find(std::string(instanceName));
-    if (it == states_.end() || it->second.conflicted)
-      return;
-    InterfaceArrayState& state = it->second;
-    InferredInterfaceInstance& instance = (*instances_)[state.instanceIndex];
-
-    if (!range) {
-      if (!state.array) {
-        state.scalar = true;
-        return;
-      }
-      state.conflicted = true;
-      diagnostics.push_back(Diagnostic::error(
-          "mhdl::infer.interface-array-unresolved",
-          "interface instance '" + instance.instanceName +
-              "' is connected to both an arrayed interface port ('" + state.range +
-              "') and a scalar interface port",
-          instance.location));
-      return;
-    }
-
-    if (state.scalar) {
-      state.conflicted = true;
-      diagnostics.push_back(Diagnostic::error(
-          "mhdl::infer.interface-array-unresolved",
-          "interface instance '" + instance.instanceName +
-              "' is connected to both a scalar interface port and an arrayed "
-              "interface port ('" + *range + "')",
-          instance.location));
-      return;
-    }
-    if (state.array && state.range != *range) {
-      state.conflicted = true;
-      diagnostics.push_back(Diagnostic::error(
-          "mhdl::infer.interface-array-unresolved",
-          "interface instance '" + instance.instanceName +
-              "' is connected to interface ports with conflicting array dimensions '" +
-              state.range + "' and '" + *range + "'",
-          instance.location));
-      return;
-    }
-
-    state.array = true;
-    state.range = *range;
-    instance.arrayRange = *range;
+  if (state.scalar) {
+    state.conflicted = true;
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.interface-array-unresolved",
+        "interface instance '" + instance.instanceName +
+            "' is connected to both a scalar interface port and an arrayed "
+            "interface port ('" + *range + "')",
+        instance.location));
+    return;
+  }
+  if (state.array && state.range != *range) {
+    state.conflicted = true;
+    diagnostics.push_back(Diagnostic::error(
+        "mhdl::infer.interface-array-unresolved",
+        "interface instance '" + instance.instanceName +
+            "' is connected to interface ports with conflicting array dimensions '" +
+            state.range + "' and '" + *range + "'",
+        instance.location));
+    return;
   }
 
-private:
-  std::vector<InferredInterfaceInstance>* instances_;
-  std::map<std::string, InterfaceArrayState> states_;
-};
+  state.array = true;
+  state.range = *range;
+  instance.arrayRange = *range;
+}
 
 /// Resolves the interface connections of one module instance and tags the
 /// validated ones with @c isInterface / the instance name.
 ///
+/// A connection name that is not a declared interface instance infers an
+/// interface port of the enclosing module (recorded in @a inferredPorts), so
+/// the interface is propagated upward instead of failing. A name the module
+/// already declares as a signal or parameter cannot become an interface port.
+///
 /// Arrayed interface ports are validated exactly like scalar ones and then
-/// claim an array range on the interface instance, derived from the module
-/// port's unpacked dimensions after substituting @a params. Every simple range
-/// is folded independently and the run is kept in source order. A dimension
-/// that does not fold to constants, or that the IB parser could not reduce to
-/// simple ranges, is fatal (`mhdl::infer.interface-array-unresolved`).
+/// claim an array range on the interface instance or the inferred port,
+/// derived from the module port's unpacked dimensions after substituting
+/// @a params. Every simple range is folded independently and the run is kept
+/// in source order. A dimension that does not fold to constants, or that the
+/// IB parser could not reduce to simple ranges, is fatal
+/// (`mhdl::infer.interface-array-unresolved`).
 void resolveInterfaceConnections(
     const mhdlc::ModuleInterface& moduleInterface,
     std::vector<InstanceConnection>& connections,
     const std::map<std::string, std::string>& interfaceInstanceTypes,
-    const ParamEnv& params, InterfaceArrayRegistry& arrays,
+    const ParamEnv& params, InterfaceArrayRegistry& arrays, const Scope& scope,
+    std::map<std::string, InferredInterfacePortState>& inferredPorts,
     const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics) {
   for (auto& connection : connections) {
     if (connection.direction != mhdlc::PortDir::Interface)
@@ -1920,19 +1900,8 @@ void resolveInterfaceConnections(
     }
 
     const auto instance = interfaceInstanceTypes.find(instanceName);
-    if (instance == interfaceInstanceTypes.end()) {
-      const std::string declaredType = portType.empty() ? "interface" : portType;
-      diagnostics.push_back(Diagnostic::error(
-          "mhdl::infer.unresolved-interface",
-          "interface port '" + connection.portName + "' of module '" +
-              moduleInterface.name +
-              "' is not connected to a declared interface instance; declare `" +
-              declaredType + " " + instanceName + "();` in this .mhdl file",
-          connection.location));
-      continue;
-    }
-
-    if (instance->second != portType) {
+    const bool declaredInstance = instance != interfaceInstanceTypes.end();
+    if (declaredInstance && instance->second != portType) {
       diagnostics.push_back(Diagnostic::error(
           "mhdl::infer.interface-type-mismatch",
           "interface instance '" + instanceName + "' has type '" + instance->second +
@@ -1942,8 +1911,30 @@ void resolveInterfaceConnections(
       continue;
     }
 
+    // An undeclared name becomes an interface port of the enclosing module,
+    // but only when it is genuinely new: a module signal or parameter of the
+    // same name must not be reused as an interface.
+    if (!declaredInstance && scope.resolve(instanceName) != NameClass::Unknown) {
+      const std::string declaredType = portType.empty() ? "interface" : portType;
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.unresolved-interface",
+          "interface port '" + connection.portName + "' of module '" +
+              moduleInterface.name + "' is connected to '" + instanceName +
+              "', which is declared as a signal; declare `" + declaredType + " " +
+              instanceName + "();` instead",
+          connection.location));
+      continue;
+    }
+
     if (!port->modport.empty()) {
       const mhdlc::IbInterfaceInfo* definition = db.findInterface(portType);
+      if (!definition && !portType.empty()) {
+        // Interface definitions load lazily through the module lookup (the
+        // source index is keyed by file stem); force the load before
+        // validating a modport that only an inferred port references.
+        const_cast<mhdlc::ModuleDB&>(db).find(portType);
+        definition = db.findInterface(portType);
+      }
       if (!definition || !interfaceHasModport(*definition, port->modport)) {
         diagnostics.push_back(Diagnostic::error(
             "mhdl::infer.modport-mismatch",
@@ -1985,6 +1976,28 @@ void resolveInterfaceConnections(
       }
     }
 
+    // An undeclared connection name infers (or agrees with) an interface port
+    // of the enclosing module. Every use must ask for the same type, modport
+    // and array dimension, because one SV port declaration backs them all.
+    if (!declaredInstance) {
+      const std::string range = arrayRange.value_or(std::string());
+      auto [it, inserted] = inferredPorts.emplace(
+          instanceName,
+          InferredInterfacePortState{portType, port->modport, range,
+                                     connection.location});
+      if (!inserted && (it->second.type != portType ||
+                        it->second.modport != port->modport ||
+                        it->second.arrayRange != range)) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-port-conflict",
+            "interface port '" + instanceName +
+                "' is inferred with conflicting types, modports or array "
+                "dimensions by multiple instance connections",
+            connection.location));
+        continue;
+      }
+    }
+
     connection.isInterface = true;
     connection.netName = instanceName;
     connection.expr = nullptr;
@@ -1992,9 +2005,12 @@ void resolveInterfaceConnections(
     connection.plainNet = false;
     connection.explicitSlice = false;
     connection.unconnected = false;
-    arrays.record(instanceName, arrayRange, diagnostics);
+    if (declaredInstance)
+      arrays.record(instanceName, arrayRange, diagnostics);
   }
 }
+
+namespace {
 
 /// Assembles a SystemVerilog module body for the oracle. MetaHDL-only
 /// constructs (ff/fsm/control/raw code/instances) are skipped; packages are
@@ -2366,7 +2382,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
 
   // Type awareness: typed instance ports constrain the nets they connect to,
   // and typed declarations seed the net type table.
-  const TypeResult typeResult = inferNetTypes(result.ir.decls, instances);
+  TypeResult typeResult = inferNetTypes(result.ir.decls, instances);
   appendDiagnostics(result.diagnostics, typeResult.diagnostics);
 
   // A named type ModuleDB cannot resolve has no width and cannot be emitted.
@@ -2451,6 +2467,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // parameter substitution must not be re-derived there (Task 30). Interface
   // instances are excluded here; lowering prints them from
   // @c interfaceInstances instead.
+  std::map<std::string, InferredInterfacePortState> inferredInterfacePorts;
   for (size_t instanceIndex = 0; instanceIndex < instances.size(); ++instanceIndex) {
     const ResolvedInstance& resolved = instances[instanceIndex];
     if (!resolved.instance || interfaceInstanceIRs.contains(resolved.instance))
@@ -2467,7 +2484,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     if (resolved.interface) {
       resolveInterfaceConnections(*resolved.interface, instance.connections,
                                   interfaceInstanceTypes, instanceEnvs[instanceIndex],
-                                  interfaceArrays, db, result.diagnostics);
+                                  interfaceArrays, *result.ir.moduleScope,
+                                  inferredInterfacePorts, db, result.diagnostics);
     }
     result.instances.push_back(std::move(instance));
   }
@@ -2564,17 +2582,83 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // generate iteration gets a module width entry. The iteration scopes stay
   // alive until the width fixed point below finishes, because generated
   // constraints evaluate their right-hand sides in those scopes.
+  //
+  // Interface inference shares the module-level state: a generated interface
+  // connection either targets a declared interface instance or infers an
+  // enclosure interface port, and a promoted connection net carries the child's
+  // TypeState so its port keeps the typedef.
   std::vector<std::unique_ptr<GenerateIterationScope>> generateScopes;
   std::set<std::string> generateLocalNames;
   std::vector<const void*> generateProceduralSites;
+  std::map<std::string, TypeState> promotedTypes;
   GenerateInferenceContext generateContext{
-      result.ir,          moduleParams,
-      db,                 graph,
-      constraints,        &recordConstraint,
-      &recordSelectChain, generateScopes,
-      generateLocalNames, generateProceduralSites,
+      result.ir,
+      moduleParams,
+      db,
+      interfaceInstanceTypes,
+      interfaceArrays,
+      *result.ir.moduleScope,
+      inferredInterfacePorts,
+      promotedTypes,
+      graph,
+      constraints,
+      &recordConstraint,
+      &recordSelectChain,
+      generateScopes,
+      generateLocalNames,
+      generateProceduralSites,
       result.diagnostics};
   result.generates = inferGenerateLoops(result.ir, generateContext);
+
+  // A promoted generate connection net is a module net: its type state must
+  // follow it, otherwise the enclosure port would be flattened to a bit vector
+  // and lose the package import. Only names that stayed module-level are
+  // merged; a name that is still generate-local has no enclosure port. A
+  // module-level declaration keeps its own type: the merge never overwrites,
+  // and a generated different type is reported instead.
+  for (const auto& [name, state] : generateContext.promotedTypes) {
+    if (generateLocalNames.contains(name))
+      continue;
+    auto [it, inserted] = typeResult.types.emplace(name, state);
+    if (!inserted && !identicalTypeState(it->second, state)) {
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.type-conflict",
+          "generate iterations promote net '" + name +
+              "' with a type that conflicts with the module-level declaration",
+          slang::SourceLocation()));
+    }
+  }
+
+  // Undeclared interface connections propagate upward: the enclosing module
+  // exposes one interface port per inferred name, carrying the child's
+  // interface type, modport and (folded) array dimension. An upper level can
+  // connect the port explicitly or leave it undeclared and propagate it
+  // further, exactly like an input/output net. This runs after generate
+  // inference so ports inferred inside an active iteration are materialized
+  // too; the shared map keeps every name in one place and materializes it once.
+  for (const auto& [name, state] : inferredInterfacePorts) {
+    if (graph.find(name) != nullptr) {
+      // One identifier cannot be both an inferred interface port and a data
+      // net: the generated module would declare two ports under the same name.
+      result.diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.interface-port-conflict",
+          "interface port '" + name +
+              "' is also used as a signal; an inferred interface connection "
+              "name must not carry data connections",
+          state.location));
+      continue;
+    }
+    InferredPort port;
+    port.name = name;
+    port.info.name = name;
+    port.info.dir = mhdlc::PortDir::Interface;
+    port.info.typeText = state.type;
+    port.info.typeName = state.type;
+    port.info.modport = state.modport;
+    port.info.arrayDimExpr = state.arrayRange;
+    result.iface.ports.push_back(port.info);
+    result.ports.push_back(std::move(port));
+  }
 
   // A generate-local net has no module-level storage: referencing it from
   // outside its block would silently create an unrelated implicit net (or
