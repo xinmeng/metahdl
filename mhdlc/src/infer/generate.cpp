@@ -248,6 +248,16 @@ public:
     return parent_ ? parent_->findScopedParamValue(package, name) : nullptr;
   }
 
+  const InterfaceReference* findInterfaceReference(
+      std::string_view name) const override {
+    return parent_ ? parent_->findInterfaceReference(name) : nullptr;
+  }
+
+  const IbInterfaceInfo* findInterfaceDefinition(
+      std::string_view type) const override {
+    return parent_ ? parent_->findInterfaceDefinition(type) : nullptr;
+  }
+
 private:
   const std::map<std::string, WidthExpr>& widths_;
   const std::map<std::string, WidthExpr>& params_;
@@ -801,9 +811,19 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     }
   }
 
+  // Module-level interface instances and enclosure ports inferred above stay
+  // visible inside the iteration; an interface connection resolved in this
+  // iteration may have added a new enclosure port, so refresh the shared table
+  // before the walk.
+  for (const auto& [name, type] : context.interfaceInstanceTypes)
+    context.interfaceAccess.addInstance(name, type);
+  for (const auto& [name, interfacePort] : context.inferredInterfacePorts)
+    context.interfaceAccess.addPort(name, interfacePort.type,
+                                    interfacePort.modport);
+
   NetGraph localGraph;
   collectNetGraph(local, resolved, localGraph, context.onAssignment,
-                  context.onSelectChain);
+                  context.onSelectChain, &context.interfaceAccess);
   const size_t constraintEnd = context.constraints.size();
 
   solveLocalWidths(*state, context.constraints, constraintBegin, constraintEnd,

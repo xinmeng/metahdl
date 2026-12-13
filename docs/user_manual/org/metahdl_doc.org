@@ -1208,11 +1208,26 @@ it pass through without the usual inference and validation guarantees.
 - An interface port must name its interface type explicitly in the
   source module; the type is never inferred from how the port is
   connected.
-- An interface instance declared inside a generate block is passed
-  through verbatim without inference or validation: it does not create
-  an enclosure interface port, and its type, modport and array
-  dimension are not checked.  Declare interface instances at module
-  scope to get validated connections and upward propagation.
+- An interface instance declared inside a generate block with the
+  parenthesized form (~iface inst();~) is passed through verbatim
+  without inference or validation: it does not create an enclosure
+  interface port, and its type, modport and array dimension are not
+  checked.  The parenless declaration form (~iface inst;~) inside a
+  generate block is rejected with
+  ~mhdl::infer.generate-unsupported~.  Declare interface instances at
+  module scope to get validated connections and upward propagation.
+- Interface member access (~bus.req~) resolves against the interface
+  definition.  Writing a member that the modport of an inferred
+  interface port declares ~input~ is rejected with
+  ~mhdl::infer.interface-member-direction~, and a member not listed in
+  that modport is rejected with
+  ~mhdl::infer.interface-member-not-accessible~.  Access through a
+  declared interface instance is hierarchical and is not restricted by
+  modports (IEEE Std 1800-2017, 25.10).  Only one member level is
+  resolved: a deeper chain such as ~bus.frame.sub~ contributes no
+  width evidence and is not checked, and interfaces whose bodies the
+  header parser cannot model (no recorded signal table) skip the
+  member and direction checks.
 
 ** Typed Nets
 - A typed internal net is emitted as a variable rather than a net.

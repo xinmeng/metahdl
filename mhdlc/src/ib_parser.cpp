@@ -1181,10 +1181,77 @@ void appendParams(const SourceManager& sourceManager,
                   const ParameterDeclarationBaseSyntax& parameter,
                   std::vector<ParamInfo>& params);
 
+/// Declared data type of a data/net port header; null for an interface port.
+const DataTypeSyntax* portHeaderDataType(const PortHeaderSyntax& header) {
+  switch (header.kind) {
+    case SyntaxKind::NetPortHeader:
+      return header.as<NetPortHeaderSyntax>().dataType;
+    case SyntaxKind::VariablePortHeader:
+      return header.as<VariablePortHeaderSyntax>().dataType;
+    default:
+      return nullptr;
+  }
+}
+
+/// Records the interface signals of one data/net/port declaration. The packed
+/// width is resolved through the same type table as module ports; a type this
+/// parser cannot reduce keeps @c widthUnknown so inference never invents a
+/// width for `iface.member`.
+void appendInterfaceSignals(const TypeTable& table, const ResolveScope& scope,
+                            const DataTypeSyntax& type,
+                            const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
+                            std::vector<IbInterfaceSignal>& signals) {
+  const ResolvedWidth resolved = resolveDataType(type, table, scope, 0);
+  for (const auto* declarator : declarators) {
+    if (!declarator)
+      continue;
+    const std::string name(declarator->name.valueText());
+    if (name.empty())
+      continue;
+    IbInterfaceSignal signal;
+    signal.name = name;
+    signal.width = resolved.unknown ? 0 : resolved.width;
+    signal.widthUnknown = resolved.unknown || signal.width <= 0;
+    if (!signal.widthUnknown)
+      signal.widthExpr = resolved.expr;
+    signals.push_back(std::move(signal));
+  }
+}
+
+/// Records the simple ports of one modport item. Clocking and import/export
+/// subroutine lists are not signal accesses and are ignored.
+IbModportInfo collectModport(const ModportItemSyntax& item) {
+  IbModportInfo modport;
+  modport.name = std::string(item.name.valueText());
+  if (!item.ports)
+    return modport;
+  for (const auto* member : item.ports->ports) {
+    if (!member || member->kind != SyntaxKind::ModportSimplePortList)
+      continue;
+    auto& list = member->as<ModportSimplePortListSyntax>();
+    const PortDir dir = directionOf(list.direction);
+    for (const auto* port : list.ports) {
+      if (!port)
+        continue;
+      std::string name;
+      if (port->kind == SyntaxKind::ModportNamedPort)
+        name = std::string(port->as<ModportNamedPortSyntax>().name.valueText());
+      else if (port->kind == SyntaxKind::ModportExplicitPort)
+        name = std::string(port->as<ModportExplicitPortSyntax>().name.valueText());
+      else
+        continue;
+      if (name.empty())
+        continue;
+      modport.ports.push_back(IbModportPortInfo{std::move(name), dir});
+    }
+  }
+  return modport;
+}
+
 std::vector<IbInterfaceInfo> collectInterfaceInfos(
     const SourceManager& sourceManager,
     const std::vector<const ModuleDeclarationSyntax*>& declarations,
-    const std::string& path) {
+    const TypeTable& table, const std::string& path) {
   std::vector<IbInterfaceInfo> result;
   for (const auto* declaration : declarations) {
     IbInterfaceInfo info;
@@ -1194,17 +1261,44 @@ std::vector<IbInterfaceInfo> collectInterfaceInfos(
       for (auto parameter : declaration->header->parameters->declarations)
         appendParams(sourceManager, *parameter, info.params);
     }
+    const ResolveScope scope = moduleScope(*declaration);
     for (auto member : declaration->members) {
-      if (member->kind == SyntaxKind::ParameterDeclarationStatement) {
-        appendParams(
-            sourceManager,
-            *member->as<ParameterDeclarationStatementSyntax>().parameter,
-            info.params);
-      }
-      else if (member->kind == SyntaxKind::ModportDeclaration) {
-        for (auto item : member->as<ModportDeclarationSyntax>().items)
-          info.modports.push_back(
-              IbModportInfo{std::string(item->name.valueText())});
+      switch (member->kind) {
+        case SyntaxKind::ParameterDeclarationStatement:
+          appendParams(
+              sourceManager,
+              *member->as<ParameterDeclarationStatementSyntax>().parameter,
+              info.params);
+          break;
+        case SyntaxKind::DataDeclaration: {
+          auto& decl = member->as<DataDeclarationSyntax>();
+          if (decl.type)
+            appendInterfaceSignals(table, scope, *decl.type, decl.declarators,
+                                   info.signals);
+          break;
+        }
+        case SyntaxKind::NetDeclaration: {
+          auto& decl = member->as<NetDeclarationSyntax>();
+          if (decl.type)
+            appendInterfaceSignals(table, scope, *decl.type, decl.declarators,
+                                   info.signals);
+          break;
+        }
+        case SyntaxKind::PortDeclaration: {
+          auto& decl = member->as<PortDeclarationSyntax>();
+          if (const DataTypeSyntax* type = portHeaderDataType(*decl.header))
+            appendInterfaceSignals(table, scope, *type, decl.declarators,
+                                   info.signals);
+          break;
+        }
+        case SyntaxKind::ModportDeclaration:
+          for (auto item : member->as<ModportDeclarationSyntax>().items) {
+            if (item)
+              info.modports.push_back(collectModport(*item));
+          }
+          break;
+        default:
+          break;
       }
     }
     result.push_back(std::move(info));
@@ -1646,9 +1740,13 @@ IbFileContents parseIbFile(const std::string& path,
   }
   for (const auto* module : modules)
     addModuleTypes(table, *module);
+  // Interface-local typedefs resolve like module-local ones; the entries stay
+  // scoped to the interface name and never leak into a module.
+  for (const auto* interfaceDecl : interfaceDecls)
+    addModuleTypes(table, *interfaceDecl);
 
   const std::vector<IbInterfaceInfo> interfaceDefs =
-      collectInterfaceInfos(sourceManager, interfaceDecls, path);
+      collectInterfaceInfos(sourceManager, interfaceDecls, table, path);
 
   IbFileContents result;
   result.interfaces = interfaceDefs;

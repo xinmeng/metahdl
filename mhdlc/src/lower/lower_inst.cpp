@@ -153,7 +153,9 @@ std::string parameterOverrides(
 bool isInterfaceInstanceMember(const infer::InferredModule& inferred,
                                const slang::syntax::MemberSyntax& member) {
   for (const auto& instance : inferred.interfaceInstances) {
-    if (instance.syntax == &member)
+    // The parenthesized MetaHDL form owns a MetaHDLInstanceSyntax; the
+    // brace-less `iface inst;` sugar owns the original data declaration.
+    if (instance.syntax == &member || instance.declaration == &member)
       return true;
   }
   return false;

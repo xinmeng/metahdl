@@ -162,6 +162,10 @@ struct InferredInterfaceInstance {
   /// Declaration CST. Lowering uses it for leading comment trivia; null for a
   /// declaration without a MetaHDL instance node.
   const slang::syntax::MetaHDLInstanceSyntax* syntax = nullptr;
+  /// Data declaration the instance came from, for the brace-less
+  /// `iface inst;` form. Lowering uses it to consume the original member;
+  /// null for the MetaHDL instance form (`iface inst();`).
+  const slang::syntax::DataDeclarationSyntax* declaration = nullptr;
 };
 
 /// Inference result of one constant generate-loop iteration (M2 A2).
@@ -304,6 +308,11 @@ struct GenerateInferenceContext {
   /// Enclosure interface ports inferred so far, shared with inferModule so a
   /// generated connection is materialized exactly once.
   std::map<std::string, InferredInterfacePortState>& inferredInterfacePorts;
+  /// Interface references visible to a generated body walk, shared with
+  /// inferModule. Iterations add their newly inferred enclosure ports before
+  /// walking, so a module-level instance or inferred port stays visible inside
+  /// a generate construct.
+  InterfaceAccessContext& interfaceAccess;
   /// Type states of promoted generate connection nets, shared with inferModule
   /// so the materialized port keeps the child's typedef and package import.
   std::map<std::string, TypeState>& promotedTypes;

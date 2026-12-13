@@ -2866,3 +2866,87 @@ regex connrule（95P 副本，外部 design root 仅用于 IB 解析）：
   assertion/unpacked 工作的提醒。
 - NEW_ONLY 7 个文件是 wx 拒绝、本版接受（DWC 缺模块等环境差异），
   不计入对等性断言。
+
+** interface 成员访问与无括号实例声明（2026-12-13）
+
+用户用例 `f_iface_3.mhdl`（`bus_if xx;` + `.bus(xx)` + `xx.req`/`xx.ack`）
+此前失败：`xx` 落入数据类型声明（unknown-type），interface 端口连接被拒绝，
+成员访问按 struct 处理并触发 oracle 失败。现按以下语义实现：
+
+*** 语义
+
+- D1：`iface inst;` 当且仅当类型名能解析为 interface 定义、且不是已知
+  module/typedef 时，等价于 `iface inst();`（interface 实例声明糖）。
+  lowering 统一输出 `iface inst();`。实现在
+  `mhdlc/src/infer/ir.cpp` 的 `classifyNamedDeclaration`：module → type →
+  interface 依次判定；interface 未加载时用 `ModuleDB::find` 触发惰性加载
+  （interface-only 源按文件 stem 索引），因此 `-ib`-only 变体也成立。
+- D2：成员访问按基名解析。
+  - 已声明 interface 实例（`bus_if xx;`/`bus_if xx();`）→ 层次访问，只校验
+    成员存在（SV 25.10；modport 不限制层次访问）。
+  - 推断 enclosure interface 端口（`dma;` → `bus bus_if.slave_mp`）→ 成员必须
+    属于该 modport，写方向为 input 的成员报错，读一律允许（读 output 合法）。
+  - 端口无 modport 时只校验成员存在；成员不在接口定义中报 unknown。
+  - continuous assign 与过程块共用同一 walker 路径；generate 迭代通过共享的
+    接口表看到模块级实例与本迭代新推断的端口。
+- D3：宽度分析把成员访问当接口引用，不再报 struct/`m2-unsupported`；接口信号
+  有可折叠位宽时作为表达式宽度证据，未知时安静返回 unknown（方向/存在性由
+  D2 负责）。
+- D4：oracle 合成模块时跳过提及 interface 引用名的语句，避免
+  `UndeclaredIdentifier`/`oracle-failed`。
+
+*** 数据与实现
+
+- `IbInterfaceInfo` 增加 `signals`（名字、packed 位宽文本、可折叠宽度），
+  来源为 interface 体内的 DataDeclaration/NetDeclaration/PortDeclaration；
+  `IbModportInfo` 增加简单/显式端口的方向表（clocking 与 subroutine 端口忽略，
+  显式端口取左侧名字）。`sameInterface` 比较新字段，重复定义的去重/歧义语义
+  不变。interface 体内的 typedef 也加入 IB TypeTable（限定在 interface 作用域）。
+- 保守策略：接口 `signals` 为空（IB 解析未覆盖的复杂接口）时跳过存在性/方向
+  校验，避免对真实 IP 误报；宽度未知同样静默。
+- `InterfaceAccessContext`（`net_graph.hh`）承载“名字 → 接口类型 + modport”、
+  ModuleDB 与诊断；`collectNetGraph` 的 `writeTarget`/`readExpression` 在
+  `MemberAccessExpression`/`ScopedName(dot)` 上识别接口基名，校验后不再把基名
+  加入数据网图；数组 interface 实例的下标表达式仍按读处理。
+- `recordConstraint` 从 LHS 目标中剔除接口基名，接口成员赋值不产生模块宽度
+  约束；`Scope::WidthLookup` 新增 `findInterfaceReference`/
+  `findInterfaceDefinition`，signal/generate 两种 lookup 均接入共享上下文。
+- `InferredInterfaceInstance` 增加 `declaration`；lowering 用
+  `syntax == member || declaration == member` 消费原成员并输出 `();`。
+- oracle：`buildOracleBody` 跳过提及实例名/推断端口名的语句；`iface inst;`
+  本身已按实例从 oracle body 排除。
+
+*** 新诊断（infer）
+
+| 诊断码 | 含义 |
+|---|---|
+| `mhdl::infer.interface-member-unknown` | 接口定义中没有该成员 |
+| `mhdl::infer.interface-member-not-accessible` | 成员不在推断端口的 modport 中 |
+| `mhdl::infer.interface-member-direction` | 通过推断端口写 modport input 成员 |
+
+*** 验证
+
+- 用户命令（autogen 目录）：`./build/slang-mhdlc -ib ip -mb mhdl -o . ip/bus_if.sv mhdl/f_iface_3.mhdl`
+  exit 0、stderr 空；生成 `bus_if xx();`、`.bus(xx)`、两条成员访问、
+  `input logic if_req`/`output logic if_ack`；`golden_elaborate` 0 error。
+  `-ib`-only（不显式传 `ip/bus_if.sv`）同样成功。
+- autogen：新增 `f_iface_4.mhdl`（`dma;` + `bus.req` 只读）后
+  96 passed / 0 failed / 1 skipped（97 个 `.mhdl`），Verilog 子集 8/0；
+  `f_iface_3`/`f_iface_4` 生成结果 elaborate 0 error。
+- 单测：557 用例 / 5,123 断言；新增 interface 实例分类、层次访问、
+  modport 成员/方向、过程块写、generate 内可见性、IB 元数据与 lowering 用例。
+- golden 36/36；ctest 全量 40/40（dwc、real-mhdl、top-integration、
+  security-smmu、wx-compare 均通过）。
+
+*** 残留限制
+
+- `.mhdl` 模块自身声明 interface 端口仍不支持成员访问解析：
+  `bus_if.slave_mp bus;` 能生成端口声明，但 `bus.req` 仍按数据网处理
+  （`m2-unsupported` + oracle），`input bus_if bus;` 仍报 unknown-type；
+  `skip_iface_port.mhdl` 保持 SKIP（X4）。
+- generate 内声明 interface 实例：括号形式 `bus_if bus();` 仍按原有透传
+  （不推断、不校验）；无括号形式 `bus_if bus;` 现按接口实例分类并
+  fail-closed（`generate-unsupported`）。
+- 成员访问只解析一级（`bus.req`）；多级链（`bus.frame.sub`）不校验、
+  不提供宽度证据，静默返回 unknown。接口信号表为空（IB 解析未覆盖的复杂
+  接口体）时跳过成员存在性/modport 方向校验。

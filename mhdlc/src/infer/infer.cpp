@@ -109,9 +109,11 @@ public:
   SignalWidthLookup(
       const std::map<std::string, WidthExpr>& widths, const ParamEnv& params,
       const std::map<std::string, std::vector<WidthExpr>>& shapes,
-      const mhdlc::ModuleDB& db, const PackageConstants& packages) :
+      const mhdlc::ModuleDB& db, const PackageConstants& packages,
+      const InterfaceAccessContext* interfaces) :
       widths_(widths),
-      params_(params), shapes_(shapes), db_(db), packages_(packages) {}
+      params_(params), shapes_(shapes), db_(db), packages_(packages),
+      interfaces_(interfaces) {}
 
   const WidthExpr* findSignalWidth(std::string_view name) const override {
     auto it = widths_.find(std::string(name));
@@ -138,12 +140,23 @@ public:
     return it == packages_.end() ? nullptr : it->second.find(name);
   }
 
+  const InterfaceReference* findInterfaceReference(
+      std::string_view name) const override {
+    return interfaces_ ? interfaces_->find(name) : nullptr;
+  }
+
+  const IbInterfaceInfo* findInterfaceDefinition(
+      std::string_view type) const override {
+    return db_.findInterface(type);
+  }
+
 private:
   const std::map<std::string, WidthExpr>& widths_;
   const ParamEnv& params_;
   const std::map<std::string, std::vector<WidthExpr>>& shapes_;
   const mhdlc::ModuleDB& db_;
   const PackageConstants& packages_;
+  const InterfaceAccessContext* interfaces_ = nullptr;
 };
 
 /// Nearest scope that outlives the width fixed point.
@@ -2012,11 +2025,38 @@ void resolveInterfaceConnections(
 
 namespace {
 
+/// True when @a node mentions one of @a names as an identifier. Used to keep
+/// interface references (`bus.req`) out of the oracle module, where the
+/// interface instance/port is not declared and slang would report
+/// UndeclaredIdentifier for the whole query.
+bool mentionsName(const SyntaxNode& node, const std::set<std::string>& names) {
+  switch (node.kind) {
+    case SyntaxKind::IdentifierName:
+      return names.contains(std::string(
+          node.as<IdentifierNameSyntax>().identifier.valueText()));
+    case SyntaxKind::IdentifierSelectName:
+      return names.contains(std::string(
+          node.as<IdentifierSelectNameSyntax>().identifier.valueText()));
+    default:
+      break;
+  }
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const SyntaxNode* child = node.childNode(i)) {
+      if (mentionsName(*child, names))
+        return true;
+    }
+  }
+  return false;
+}
+
 /// Assembles a SystemVerilog module body for the oracle. MetaHDL-only
 /// constructs (ff/fsm/control/raw code/instances) are skipped; packages are
 /// hoisted out of the module and ports/nonports become internal declarations.
+/// Statements mentioning an interface reference are skipped too: the oracle
+/// module has no interface instance or port declaration to resolve them.
 /// Returns an empty body when there is nothing slang can elaborate.
-std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir) {
+std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
+                            const std::set<std::string>& interfaceNames) {
   std::string preamble;
   std::string body;
   for (auto* member : unit.members) {
@@ -2038,7 +2078,8 @@ std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir)
       case SyntaxKind::FinalBlock:
       case SyntaxKind::FunctionDeclaration:
       case SyntaxKind::TaskDeclaration:
-        if (!containsMetaHDL(*member))
+        if (!containsMetaHDL(*member) &&
+            !mentionsName(*member, interfaceNames))
           body += printCompact(*member) + "\n";
         break;
       case SyntaxKind::DataDeclaration:
@@ -2354,8 +2395,15 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       externalPackages ? *externalPackages : PackageConstants{};
   for (auto& [name, constants] : collectPackageConstants(*result.ir.syntax))
     scopedPackageConstants.insert_or_assign(std::move(name), std::move(constants));
+  // Interface references are shared by the width engine and the net-graph
+  // walk: `bus.req` is never a data net, and its member width comes from the
+  // interface definition. The table is filled once the instance/port tables
+  // below are complete; the lookups hold a pointer, not a copy.
+  InterfaceAccessContext interfaceAccess;
+  interfaceAccess.db = &db;
+  interfaceAccess.diagnostics = &result.diagnostics;
   SignalWidthLookup lookup(widths, moduleParams, inferredShapes, db,
-                           scopedPackageConstants);
+                           scopedPackageConstants, &interfaceAccess);
   result.ir.moduleScope->setWidthLookup(&lookup);
 
   // Module-body typedefs: resolve the local type table and fold its metadata
@@ -2456,6 +2504,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     interfaceInstance.parameters = instance->parameters;
     interfaceInstance.location = instance->location;
     interfaceInstance.syntax = instance->syntax;
+    interfaceInstance.declaration = instance->declaration;
     result.interfaceInstances.push_back(std::move(interfaceInstance));
   }
 
@@ -2489,6 +2538,14 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     }
     result.instances.push_back(std::move(instance));
   }
+
+  // Interface member accesses resolve through the declared instances and the
+  // enclosure ports inferred above. The table is shared with the width engine
+  // (installed before it) and with the net-graph walk below.
+  for (const auto& [name, type] : interfaceInstanceTypes)
+    interfaceAccess.addInstance(name, type);
+  for (const auto& [name, state] : inferredInterfacePorts)
+    interfaceAccess.addPort(name, state.type, state.modport);
 
   // Phase A declaration widths, now that every declaration and local typedef
   // is known.
@@ -2539,8 +2596,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   std::set<std::string> concatTargets;
   const AssignmentCallback recordConstraint =
       [&constraints, &selectEvidence, &concatTargets, &moduleValues,
-       &widthDiagnostics](const ExpressionSyntax& lhs, const ExpressionSyntax& rhs,
-                          const Scope& scope) {
+       &widthDiagnostics,
+       &interfaceAccess](const ExpressionSyntax& lhs, const ExpressionSyntax& rhs,
+                         const Scope& scope) {
         WidthConstraint constraint;
         constraint.rhs = &rhs;
         constraint.lhs = &lhs;
@@ -2549,6 +2607,16 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
             lhs.kind == SyntaxKind::ConcatenationExpression ||
             lhs.kind == SyntaxKind::StreamingConcatenationExpression;
         collectLValueNames(lhs, scope, constraint.targets);
+        // An interface member (`bus.req`) is not a net: writing it constrains
+        // no module width. Mixed concatenation targets keep their data nets.
+        constraint.targets.erase(
+            std::remove_if(constraint.targets.begin(), constraint.targets.end(),
+                           [&interfaceAccess](const std::string& name) {
+                             return interfaceAccess.find(name) != nullptr;
+                           }),
+            constraint.targets.end());
+        if (constraint.targets.empty())
+          return;
         if (constraint.concatTarget)
           concatTargets.insert(constraint.targets.begin(),
                                constraint.targets.end());
@@ -2572,7 +2640,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
 
   NetGraph graph;
   collectNetGraph(result.ir, instances, graph, &recordConstraint,
-                  &recordSelectChain);
+                  &recordSelectChain, &interfaceAccess);
   appendDiagnostics(result.diagnostics, widthDiagnostics);
 
   // M2 A2: infer the active constant generate loops in their own scopes. Outer
@@ -2599,6 +2667,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       interfaceArrays,
       *result.ir.moduleScope,
       inferredInterfacePorts,
+      interfaceAccess,
       promotedTypes,
       graph,
       constraints,
@@ -2893,7 +2962,17 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                     return diagnostic.code ==
                            "mhdl::infer.select-after-range-select";
                   });
-  const std::string oracleBody = buildOracleBody(unit, result.ir);
+  std::set<std::string> oracleInterfaceNames;
+  for (const auto& [name, type] : interfaceInstanceTypes) {
+    (void)type;
+    oracleInterfaceNames.insert(name);
+  }
+  for (const auto& [name, state] : inferredInterfacePorts) {
+    (void)state;
+    oracleInterfaceNames.insert(name);
+  }
+  const std::string oracleBody =
+      buildOracleBody(unit, result.ir, oracleInterfaceNames);
   for (int round = 0; round < 8 && hasUnknownWidth() && !illegalMdaSelect; ++round) {
     const std::vector<TentativeDecl> tentative = tentativeDeclarations(
         widths, explicitWidths, graph, inferredShapeTexts);

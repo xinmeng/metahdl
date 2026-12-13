@@ -52,38 +52,50 @@ PortDir headerDirection(const PortHeaderSyntax& header, bool& hasDirection) {
   }
 }
 
-bool isInstanceDeclaration(const DataDeclarationSyntax& decl, const ModuleDB& db) {
+/// How a `Type name;` data declaration is interpreted. A module or interface
+/// wins over a type of the same name; an unknown name stays a declaration,
+/// preserving the M1 fallback for `Type var;`.
+enum class NamedDeclarationKind {
+  /// A data declaration: a known typedef or an unresolved type name.
+  Data,
+  /// A module instance; the enclosing module body infers its connections.
+  ModuleInstance,
+  /// An interface instance declared without parentheses (`bus_if bus;`),
+  /// MetaHDL sugar for `bus_if bus();` (D1). Lowering always emits the
+  /// parenthesized form.
+  InterfaceInstance,
+};
+
+NamedDeclarationKind classifyNamedDeclaration(const DataDeclarationSyntax& decl,
+                                               const ModuleDB& db) {
   if (!decl.modifiers.empty() || decl.declarators.size() != 1)
-    return false;
+    return NamedDeclarationKind::Data;
   if (decl.type->kind != SyntaxKind::NamedType)
-    return false;
+    return NamedDeclarationKind::Data;
   auto& named = decl.type->as<NamedTypeSyntax>();
   if (named.name->kind != SyntaxKind::IdentifierName)
-    return false;
+    return NamedDeclarationKind::Data;
   if (decl.declarators[0]->initializer)
-    return false;
+    return NamedDeclarationKind::Data;
   auto name = named.name->as<IdentifierNameSyntax>().identifier.valueText();
-  // A module wins over a type of the same name; a name that is only a type is
-  // a declaration (M2 type-aware declarations). Unknown names stay
-  // declarations, preserving the M1 fallback for `Type var;`.
   if (lookupModule(db, name) != nullptr)
-    return true;
+    return NamedDeclarationKind::ModuleInstance;
   if (db.findType(name) != nullptr)
-    return false;
-  return false;
+    return NamedDeclarationKind::Data;
+  if (db.findInterface(name) != nullptr)
+    return NamedDeclarationKind::InterfaceInstance;
+  // Interface-only sources are indexed by their file stem, so a module that
+  // never instantiates a module of this name has not loaded the definition
+  // yet. The lazy lookup registers an interface-only source; `find` throws for
+  // a located file that declares neither, matching the module lookup above.
+  const_cast<ModuleDB&>(db).find(name);
+  if (db.findInterface(name) != nullptr)
+    return NamedDeclarationKind::InterfaceInstance;
+  return NamedDeclarationKind::Data;
 }
 
-/// Type name of a single-declarator `Type name;` declaration, or an empty view
-/// for every other declaration form.
-std::string_view namedTypeName(const DataDeclarationSyntax& decl) {
-  if (!decl.modifiers.empty() || decl.declarators.size() != 1)
-    return {};
-  if (!decl.type || decl.type->kind != SyntaxKind::NamedType)
-    return {};
-  auto& named = decl.type->as<NamedTypeSyntax>();
-  if (named.name->kind != SyntaxKind::IdentifierName)
-    return {};
-  return named.name->as<IdentifierNameSyntax>().identifier.valueText();
+bool isInstanceDeclaration(const DataDeclarationSyntax& decl, const ModuleDB& db) {
+  return classifyNamedDeclaration(decl, db) != NamedDeclarationKind::Data;
 }
 
 const SyntaxNode* caseItemClause(const CaseItemSyntax& item) {
@@ -1469,7 +1481,18 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db,
         break;
       case SyntaxKind::DataDeclaration: {
         auto& decl = member.syntax->as<DataDeclarationSyntax>();
-        if (isInstanceDeclaration(decl, db)) {
+        const NamedDeclarationKind kind = classifyNamedDeclaration(decl, db);
+        // Inference has no model for an interface instance inside a generate
+        // iteration; remember the first one so lowering can fail closed with a
+        // precise diagnostic instead of emitting a plain net declaration. Both
+        // `bus_if bus;` and `bus_if bus();` are covered: the latter is a
+        // MetaHDL instance and is reported by lowerGapLabel instead.
+        if (kind == NamedDeclarationKind::InterfaceInstance) {
+          if (scope.interfaceInstance == nullptr)
+            scope.interfaceInstance = member.syntax;
+          break;
+        }
+        if (kind == NamedDeclarationKind::ModuleInstance) {
           InstanceIR instance;
           instance.moduleName = std::string(
               decl.type->as<NamedTypeSyntax>().name->as<IdentifierNameSyntax>()
@@ -1480,13 +1503,6 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db,
           scope.instances.push_back(std::move(instance));
           break;
         }
-        // Inference has no model for an interface instance inside a generate
-        // iteration; remember the first one so lowering can fail closed with a
-        // precise diagnostic instead of emitting a plain net declaration.
-        const std::string_view typeName = namedTypeName(decl);
-        if (!typeName.empty() && scope.interfaceInstance == nullptr &&
-            db.findInterface(typeName) != nullptr)
-          scope.interfaceInstance = member.syntax;
         appendDeclarators(scope.decls, DeclIR::Kind::Data, *member.syntax, decl.type,
                           decl.declarators, /* isPort */ false,
                           /* hasDirection */ false, PortDir::NonPort, db,

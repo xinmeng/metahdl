@@ -163,6 +163,36 @@ private:
   std::map<std::string, Node> nodes_;
 };
 
+/// Interface references visible to one body walk (module body or generate
+/// iteration).
+///
+/// `bus.req` names an interface member, not a data net, when `bus` is declared
+/// as an interface instance or inferred as an enclosure interface port. The
+/// walker validates the member against the interface definition (and the
+/// modport of an inferred port) and keeps the base name out of the graph.
+struct InterfaceAccessContext {
+  /// Module database used to resolve interface definitions; never null when
+  /// any reference is recorded.
+  const mhdlc::ModuleDB* db = nullptr;
+  /// Every visible reference by base name.
+  std::map<std::string, InterfaceReference> references;
+  /// Receives the member-access diagnostics. Null suppresses them (used by
+  /// walks that only measure widths).
+  std::vector<Diagnostic>* diagnostics = nullptr;
+
+  bool empty() const { return references.empty(); }
+  const InterfaceReference* find(std::string_view name) const;
+  /// Records a declared interface instance; its accesses are hierarchical and
+  /// are never restricted by a modport (SV 25.10).
+  void addInstance(std::string_view name, std::string_view interfaceType);
+  /// Records an inferred enclosure interface port with its modport.
+  void addPort(std::string_view name, std::string_view interfaceType,
+               std::string_view modport);
+  /// Interface definition of @a interfaceType, forcing the ModuleDB lazy load
+  /// once. Null when unknown or ambiguous.
+  const IbInterfaceInfo* definition(std::string_view interfaceType) const;
+};
+
 /// Callback invoked for every assignment discovered by the body walker.
 /// Used by width inference; the scope is the lexical scope of the assignment.
 using AssignmentCallback =
@@ -179,8 +209,11 @@ using SelectChainCallback =
 /// nonblocking and compound assignment (including ff item targets).
 /// When @a onSelectChain is provided it is invoked for every element/part
 /// select expression (including the inner links of a chain).
+/// When @a interfaces is provided, member accesses on a recorded interface
+/// reference are validated and never enter @a graph.
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
                      NetGraph& graph, const AssignmentCallback* onAssignment = nullptr,
-                     const SelectChainCallback* onSelectChain = nullptr);
+                     const SelectChainCallback* onSelectChain = nullptr,
+                     const InterfaceAccessContext* interfaces = nullptr);
 
 } // namespace mhdlc::infer

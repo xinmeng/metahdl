@@ -22,7 +22,8 @@ bool sameType(const IbTypeInfo& a, const IbTypeInfo& b) {
 }
 
 bool sameInterface(const IbInterfaceInfo& a, const IbInterfaceInfo& b) {
-  if (a.params.size() != b.params.size() || a.modports.size() != b.modports.size())
+  if (a.params.size() != b.params.size() || a.modports.size() != b.modports.size() ||
+      a.signals.size() != b.signals.size())
     return false;
   for (size_t i = 0; i < a.params.size(); ++i) {
     if (a.params[i].name != b.params[i].name ||
@@ -30,7 +31,11 @@ bool sameInterface(const IbInterfaceInfo& a, const IbInterfaceInfo& b) {
       return false;
   }
   for (size_t i = 0; i < a.modports.size(); ++i) {
-    if (a.modports[i].name != b.modports[i].name)
+    if (!(a.modports[i] == b.modports[i]))
+      return false;
+  }
+  for (size_t i = 0; i < a.signals.size(); ++i) {
+    if (!(a.signals[i] == b.signals[i]))
       return false;
   }
   return true;

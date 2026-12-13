@@ -178,6 +178,19 @@ private:
   const WidthLookup* widthLookup_ = nullptr;
 };
 
+/// One interface reference visible to inference: a declared interface instance
+/// (`bus_if bus;` / `bus_if bus();`) or an inferred enclosure interface port
+/// (`bus_if.slave_mp bus`). Member accesses (`bus.req`) are resolved through
+/// this table instead of the data net graph.
+struct InterfaceReference {
+  /// Interface definition name (`bus_if`).
+  std::string interfaceType;
+  /// Modport selected by an inferred enclosure port. Empty for a declared
+  /// interface instance: SV 25.10 makes hierarchical access independent of the
+  /// modport, so only existence is checked for such an access.
+  std::string modport;
+};
+
 /// Width environment attached to a module scope by the width engine.
 /// Implementations live in width.cpp / infer.cpp.
 struct Scope::WidthLookup {
@@ -205,6 +218,20 @@ struct Scope::WidthLookup {
                                                 std::string_view name) const {
     (void)package;
     (void)name;
+    return nullptr;
+  }
+  /// Interface reference @a name (declared instance or inferred enclosure
+  /// port), or nullptr when the name is not an interface reference. The width
+  /// engine uses the definition's signal table for `iface.member` widths and
+  /// stays silent for a reference it cannot resolve.
+  virtual const InterfaceReference* findInterfaceReference(std::string_view name) const {
+    (void)name;
+    return nullptr;
+  }
+  /// Interface definition @a type, or nullptr when the module database does not
+  /// know it (or knows it ambiguously).
+  virtual const IbInterfaceInfo* findInterfaceDefinition(std::string_view type) const {
+    (void)type;
     return nullptr;
   }
 };

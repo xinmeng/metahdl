@@ -361,6 +361,42 @@ ConnectionRuleStats connectionRuleStats() { return gConnectionRuleStats; }
 
 void resetConnectionRuleStats() { gConnectionRuleStats = {}; }
 
+const InterfaceReference* InterfaceAccessContext::find(std::string_view name) const {
+  auto it = references.find(std::string(name));
+  return it == references.end() ? nullptr : &it->second;
+}
+
+void InterfaceAccessContext::addInstance(std::string_view name,
+                                         std::string_view interfaceType) {
+  if (name.empty() || interfaceType.empty())
+    return;
+  references[std::string(name)] =
+      InterfaceReference{std::string(interfaceType), std::string()};
+}
+
+void InterfaceAccessContext::addPort(std::string_view name,
+                                     std::string_view interfaceType,
+                                     std::string_view modport) {
+  if (name.empty() || interfaceType.empty())
+    return;
+  references[std::string(name)] =
+      InterfaceReference{std::string(interfaceType), std::string(modport)};
+}
+
+const IbInterfaceInfo* InterfaceAccessContext::definition(
+    std::string_view interfaceType) const {
+  if (!db || interfaceType.empty())
+    return nullptr;
+  const IbInterfaceInfo* found = db->findInterface(interfaceType);
+  if (!found) {
+    // Interface-only sources are indexed by their file stem; load the
+    // definition on first use instead of guessing the member set.
+    const_cast<ModuleDB&>(*db).find(interfaceType);
+    found = db->findInterface(interfaceType);
+  }
+  return found;
+}
+
 void NetGraph::addDriver(std::string_view name, SourceLocation location,
                          const void* site) {
   Node& node = nodes_[std::string(name)];
@@ -654,9 +690,10 @@ namespace {
 class Walker {
 public:
   Walker(const ModuleIR& ir, NetGraph& graph, const AssignmentCallback* onAssignment,
-         const SelectChainCallback* onSelectChain) :
+         const SelectChainCallback* onSelectChain,
+         const InterfaceAccessContext* interfaces) :
       ir_(ir), graph_(graph), onAssignment_(onAssignment),
-      onSelectChain_(onSelectChain) {}
+      onSelectChain_(onSelectChain), interfaces_(interfaces) {}
 
   void run() {
     // A net declaration initializer (`wire w = a & b;`) is a continuous net
@@ -1060,6 +1097,132 @@ private:
     }
   }
 
+  /// Handles `base.member` when @a base names an interface reference. Returns
+  /// true (and keeps the base out of the data net graph) after validating the
+  /// access; selectors on an array interface reference are still read.
+  bool interfaceMember(const ExpressionSyntax& base, std::string_view member,
+                       slang::SourceLocation location, bool write,
+                       const Scope& scope) {
+    if (!interfaces_ || interfaces_->empty() || member.empty())
+      return false;
+    std::string_view baseName;
+    switch (base.kind) {
+      case SyntaxKind::IdentifierName:
+        baseName = base.as<IdentifierNameSyntax>().identifier.valueText();
+        break;
+      case SyntaxKind::IdentifierSelectName: {
+        // `bus[0].req` on an arrayed interface instance: the index is an
+        // ordinary read, the member is still an interface member.
+        auto& selectName = base.as<IdentifierSelectNameSyntax>();
+        baseName = selectName.identifier.valueText();
+        for (auto* select : selectName.selectors) {
+          if (select)
+            readSelector(*select, scope);
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+    const InterfaceReference* reference = interfaces_->find(baseName);
+    if (!reference)
+      return false;
+    validateInterfaceMember(*reference, baseName, member, location, write);
+    return true;
+  }
+
+  /// Reports one interface-member diagnostic once per access location. A
+  /// compound assignment walks its target as both write and read; the same
+  /// invalid member access must not be reported twice.
+  void reportInterfaceAccess(std::string_view code, std::string message,
+                             slang::SourceLocation location,
+                             std::string_view baseName, std::string_view member) {
+    std::string key(code);
+    key += '\n';
+    key += baseName;
+    key += '\n';
+    key += member;
+    key += '\n';
+    key += std::to_string(location.valid() ? location.offset() : 0);
+    if (!reportedInterfaceAccess_.insert(std::move(key)).second)
+      return;
+    interfaces_->diagnostics->push_back(
+        Diagnostic::error(std::string(code), std::move(message), location));
+  }
+
+  void validateInterfaceMember(const InterfaceReference& reference,
+                               std::string_view baseName, std::string_view member,
+                               slang::SourceLocation location, bool write) {
+    if (!interfaces_->diagnostics)
+      return;
+    const IbInterfaceInfo* definition =
+        interfaces_->definition(reference.interfaceType);
+    // An interface whose signal table the IB parser could not model stays
+    // unchecked: guessing would reject valid accesses in real IP.
+    if (!definition || definition->signals.empty())
+      return;
+
+    const IbInterfaceSignal* signal = nullptr;
+    for (const auto& candidate : definition->signals) {
+      if (candidate.name == member) {
+        signal = &candidate;
+        break;
+      }
+    }
+    if (!signal) {
+      reportInterfaceAccess(
+          "mhdl::infer.interface-member-unknown",
+          "interface '" + reference.interfaceType + "' has no member '" +
+              std::string(member) + "' (accessed through '" +
+              std::string(baseName) + "')",
+          location, baseName, member);
+      return;
+    }
+
+    // A declared interface instance is a hierarchical reference: SV 25.10
+    // makes the modport irrelevant, so only existence is checked.
+    if (reference.modport.empty())
+      return;
+
+    const IbModportInfo* modport = nullptr;
+    for (const auto& candidate : definition->modports) {
+      if (candidate.name == reference.modport) {
+        modport = &candidate;
+        break;
+      }
+    }
+    // A missing modport is reported while the interface connection is
+    // resolved; do not report every member access on top of it.
+    if (!modport)
+      return;
+
+    const IbModportPortInfo* port = nullptr;
+    for (const auto& candidate : modport->ports) {
+      if (candidate.name == member) {
+        port = &candidate;
+        break;
+      }
+    }
+    const std::string qualified =
+        std::string(baseName) + "." + std::string(member);
+    if (!port) {
+      reportInterfaceAccess(
+          "mhdl::infer.interface-member-not-accessible",
+          "member '" + qualified + "' is not accessible through modport '" +
+              modport->name + "' of interface '" + reference.interfaceType + "'",
+          location, baseName, member);
+      return;
+    }
+    if (write && port->dir == PortDir::Input) {
+      reportInterfaceAccess(
+          "mhdl::infer.interface-member-direction",
+          "write to interface member '" + qualified +
+              "' is not allowed: modport '" + modport->name +
+              "' declares it as input",
+          location, baseName, member);
+    }
+  }
+
   void writeTarget(const ExpressionSyntax& expr, const Scope& scope, const void* site) {
     switch (expr.kind) {
       case SyntaxKind::IdentifierName: {
@@ -1085,8 +1248,15 @@ private:
       }
       case SyntaxKind::ScopedName: {
         auto& scoped = expr.as<ScopedNameSyntax>();
-        if (scoped.separator.kind == parsing::TokenKind::Dot)
+        if (scoped.separator.kind == parsing::TokenKind::Dot) {
+          if (scoped.right->kind == SyntaxKind::IdentifierName) {
+            auto& member = scoped.right->as<IdentifierNameSyntax>();
+            if (interfaceMember(*scoped.left, member.identifier.valueText(),
+                                member.identifier.location(), /*write=*/true, scope))
+              return;
+          }
           writeTarget(*scoped.left, scope, site);
+        }
         return;
       }
       case SyntaxKind::ElementSelectExpression: {
@@ -1106,9 +1276,14 @@ private:
         }
         return;
       }
-      case SyntaxKind::MemberAccessExpression:
-        writeTarget(*expr.as<MemberAccessExpressionSyntax>().left, scope, site);
+      case SyntaxKind::MemberAccessExpression: {
+        auto& access = expr.as<MemberAccessExpressionSyntax>();
+        if (interfaceMember(*access.left, access.name.valueText(),
+                            access.name.location(), /*write=*/true, scope))
+          return;
+        writeTarget(*access.left, scope, site);
         return;
+      }
       case SyntaxKind::ParenthesizedExpression:
         writeTarget(*expr.as<ParenthesizedExpressionSyntax>().expression, scope, site);
         return;
@@ -1225,8 +1400,16 @@ private:
       case SyntaxKind::ScopedName: {
         auto& scoped = expr.as<ScopedNameSyntax>();
         // `struct.field` reads the base; `pkg::name` is not a signal read.
-        if (scoped.separator.kind == parsing::TokenKind::Dot)
+        if (scoped.separator.kind == parsing::TokenKind::Dot) {
+          if (scoped.right->kind == SyntaxKind::IdentifierName) {
+            auto& member = scoped.right->as<IdentifierNameSyntax>();
+            if (interfaceMember(*scoped.left, member.identifier.valueText(),
+                                member.identifier.location(), /*write=*/false,
+                                scope))
+              return;
+          }
           readExpression(*scoped.left, scope);
+        }
         return;
       }
       case SyntaxKind::ParenthesizedExpression:
@@ -1249,9 +1432,14 @@ private:
         }
         return;
       }
-      case SyntaxKind::MemberAccessExpression:
-        readExpression(*expr.as<MemberAccessExpressionSyntax>().left, scope);
+      case SyntaxKind::MemberAccessExpression: {
+        auto& access = expr.as<MemberAccessExpressionSyntax>();
+        if (interfaceMember(*access.left, access.name.valueText(),
+                            access.name.location(), /*write=*/false, scope))
+          return;
+        readExpression(*access.left, scope);
         return;
+      }
       case SyntaxKind::InvocationExpression: {
         auto& invocation = expr.as<InvocationExpressionSyntax>();
         // Do not treat the callee name as a signal; function/task names are
@@ -1448,7 +1636,10 @@ private:
   NetGraph& graph_;
   const AssignmentCallback* onAssignment_ = nullptr;
   const SelectChainCallback* onSelectChain_ = nullptr;
+  const InterfaceAccessContext* interfaces_ = nullptr;
   const std::vector<ResolvedInstance>* instances_ = nullptr;
+  /// Diagnostics already reported for each interface member access location.
+  std::set<std::string> reportedInterfaceAccess_;
   /// Driver site of the currently walked block; used by call-argument writes.
   const void* statementSite_ = nullptr;
 };
@@ -1457,8 +1648,9 @@ private:
 
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
                      NetGraph& graph, const AssignmentCallback* onAssignment,
-                     const SelectChainCallback* onSelectChain) {
-  Walker walker(ir, graph, onAssignment, onSelectChain);
+                     const SelectChainCallback* onSelectChain,
+                     const InterfaceAccessContext* interfaces) {
+  Walker walker(ir, graph, onAssignment, onSelectChain, interfaces);
   walker.setInstances(&instances);
   walker.run();
 }

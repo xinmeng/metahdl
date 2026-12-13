@@ -59,14 +59,49 @@ struct ParamInfo {
   std::string defaultExpr;
 };
 
+/// One interface signal visible to a member access (`bus.req`).
+///
+/// Only the packed shape is recorded: inference needs it as width evidence for
+/// an interface member expression, while existence and direction checks come
+/// from the interface definition and its modports.
+struct IbInterfaceSignal {
+  std::string name;
+  /// Packed range text without brackets, e.g. "7:0"; empty for a scalar.
+  std::string widthExpr;
+  /// Packed bit width; 0 when @c widthUnknown is set.
+  int64_t width = 0;
+  /// True when the packed width cannot be reduced (parameterized or complex
+  /// type). Such a member is still a known signal for existence checks.
+  bool widthUnknown = true;
+
+  bool operator==(const IbInterfaceSignal&) const = default;
+};
+
+/// One signal listed by an interface modport.
+struct IbModportPortInfo {
+  std::string name;
+  PortDir dir = PortDir::Input;
+
+  bool operator==(const IbModportPortInfo&) const = default;
+};
+
 struct IbModportInfo {
   std::string name;
+  /// Simple (`input req`) and explicit (`input .a(b)`) modport ports. Clocking
+  /// and import/export subroutine entries are not recorded.
+  std::vector<IbModportPortInfo> ports;
+
+  bool operator==(const IbModportInfo&) const = default;
 };
 
 struct IbInterfaceInfo {
   std::string name;
   std::vector<ParamInfo> params;
   std::vector<IbModportInfo> modports;
+  /// Declared interface signals in source order. An empty table means the
+  /// parser could not model the interface body (e.g. an unsupported construct),
+  /// so member-access validation must stay conservative and skip it.
+  std::vector<IbInterfaceSignal> signals;
   std::string sourcePath;
 };
 

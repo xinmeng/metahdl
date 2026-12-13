@@ -701,8 +701,41 @@ const std::vector<IbTypeMemberInfo>* nestedMemberLayout(const IbTypeMemberInfo& 
   return &info->members;
 }
 
+/// Width of `base.field` when @a chain is an interface member access, or
+/// nullopt when @a chain does not start at an interface reference.
+///
+/// A known packed signal width is returned as expression evidence. An unknown
+/// width, an unresolvable definition or a deeper chain stays Unknown without a
+/// diagnostic: existence and modport direction are validated by the net-graph
+/// walk, so this function never repeats an error.
+std::optional<WidthExpr> interfaceMemberWidth(const MemberChain& chain,
+                                              EvalContext& context) {
+  const auto* lookup = context.scope.widthLookup();
+  if (!lookup)
+    return std::nullopt;
+  const InterfaceReference* reference = lookup->findInterfaceReference(chain.base);
+  if (!reference)
+    return std::nullopt;
+  if (chain.fields.size() != 1)
+    return WidthExpr::unknown();
+  const IbInterfaceInfo* definition =
+      lookup->findInterfaceDefinition(reference->interfaceType);
+  if (!definition)
+    return WidthExpr::unknown();
+  for (const auto& signal : definition->signals) {
+    if (signal.name != chain.fields.front())
+      continue;
+    if (signal.widthUnknown || signal.width <= 0)
+      return WidthExpr::unknown();
+    return WidthExpr::constant(signal.width);
+  }
+  return WidthExpr::unknown();
+}
+
 WidthExpr memberWidthOfChain(const ExpressionSyntax& node, const MemberChain& chain,
                              EvalContext& context) {
+  if (const std::optional<WidthExpr> width = interfaceMemberWidth(chain, context))
+    return *width;
   std::string full = chain.base;
   for (const auto& field : chain.fields)
     full += (full.empty() ? "" : ".") + field;
