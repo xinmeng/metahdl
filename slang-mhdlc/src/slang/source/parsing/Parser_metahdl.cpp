@@ -386,12 +386,17 @@ MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
                                                      closeParen);
         }
 
-        // Bare connection item: `port;` is the statement form of the implicit
-        // same-name connection `.port(port)`. The dot and the parentheses are
-        // synthesized, and the connected expression is an identifier naming
-        // the port itself, so inference and lowering see the same node shape
-        // as an explicitly written `.port(port)`.
-        if (peek(1).kind == TokenKind::Semicolon) {
+        // Bare connection item: `port` is the statement form of the implicit
+        // same-name connection `.port(port)`. The list separator is `,` or
+        // `;` and the trailing separator is optional, so a bare item may also
+        // directly precede the next separator or the closing parenthesis.
+        // The dot and the parentheses are synthesized, and the connected
+        // expression is an identifier naming the port itself, so inference and
+        // lowering see the same node shape as an explicitly written
+        // `.port(port)`.
+        if (peek(1).kind == TokenKind::Semicolon ||
+            peek(1).kind == TokenKind::Comma ||
+            peek(1).kind == TokenKind::CloseParenthesis) {
             auto portName = consume();
             auto dot = missingToken(TokenKind::Dot, portName.location());
             auto openParen = missingToken(TokenKind::OpenParenthesis, portName.location());

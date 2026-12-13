@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,6 +40,46 @@ std::string_view directionKeyword(mhdlc::PortDir dir) {
       break;
   }
   return "";
+}
+
+/// True for the predefined integer atom types. SystemVerilog forbids a packed
+/// dimension on these (`int [31:0]` is illegal); the type already fixes the
+/// width, so the numeric range must not be appended.
+bool isPredefinedIntegerType(std::string_view typeText) {
+  const size_t space = typeText.find(' ');
+  const std::string_view keyword =
+      space == std::string_view::npos ? typeText : typeText.substr(0, space);
+  return keyword == "int" || keyword == "integer" || keyword == "byte" ||
+         keyword == "shortint" || keyword == "longint" || keyword == "time";
+}
+
+/// ` = <expr>` when the port declaration carries a default value, else empty.
+/// The default belongs to the port declaration, so it is re-emitted from the
+/// declarator after the synthesized direction/type. Its absence for the other
+/// declarators of a multi-declarator declaration is intentional: each port is
+/// printed as its own declaration.
+std::string portDefaultValue(const infer::InferredModule& inferred,
+                             std::string_view name) {
+  const infer::DeclIR* decl = inferred.ir.findDecl(name);
+  if (!decl || !decl->declarator || !decl->declarator->initializer)
+    return {};
+  std::string value = expressionText(*decl->declarator->initializer->expr);
+  if (value.empty())
+    return {};
+  return " = " + value;
+}
+
+/// Trims surrounding whitespace from synthesized type text.
+std::string_view trimTypeText(std::string_view text) {
+  size_t begin = 0;
+  while (begin < text.size() &&
+         std::isspace(static_cast<unsigned char>(text[begin])))
+    ++begin;
+  size_t end = text.size();
+  while (end > begin &&
+         std::isspace(static_cast<unsigned char>(text[end - 1])))
+    --end;
+  return text.substr(begin, end - begin);
 }
 
 /// Appends a data port's unpacked dimensions after the port name. PortInfo
@@ -159,13 +200,16 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
     text += ' ';
     text += info.name;
     appendPortDimensions(text, info);
+    text += portDefaultValue(inferred, info.name);
     text += ';';
     return text;
   }
   std::string range = info.widthExpr;
   if (range.empty() && opt.forceWidthOutput)
     range = "0:0";
-  if (!range.empty()) {
+  // A predefined integer atom type (`int`, `integer`, `byte`, ...) already
+  // fixes the width; SystemVerilog rejects a packed dimension on it.
+  if (!isPredefinedIntegerType(info.typeText) && !range.empty()) {
     text += " [";
     text += range;
     text += ']';
@@ -173,6 +217,7 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
   text += ' ';
   text += info.name;
   appendPortDimensions(text, info);
+  text += portDefaultValue(inferred, info.name);
   text += ';';
   return text;
 }
@@ -249,7 +294,24 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
         handledParams.end())
       continue;
     std::string text = param.local ? "localparam " : "parameter ";
+    // SystemVerilog keeps the declared type and the declarator (unpacked)
+    // dimensions: dropping a type or an unpacked dimension loses the context
+    // an assignment pattern needs (`parameter logic [3:0] T [0:1] = '{...}`).
+    // Verilog-2001 has no `logic`/unpacked-parameter spelling; the validator
+    // rejects what it cannot represent and the historical name-only form is
+    // kept there.
+    if (!ctx.verilog() && param.type) {
+      const std::string_view typeText = trimTypeText(syntaxText(*param.type));
+      if (!typeText.empty()) {
+        text += typeText;
+        text += ' ';
+      }
+    }
     text += param.name;
+    if (!ctx.verilog() && !param.unpackedDimsText.empty()) {
+      text += ' ';
+      text += param.unpackedDimsText;
+    }
     text += " = ";
     text += expressionText(*param.defaultValue);
     text += ';';

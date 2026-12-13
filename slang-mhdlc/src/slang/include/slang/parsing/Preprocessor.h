@@ -221,6 +221,10 @@ private:
     bool isMetaHDLIfDirective(Token token) const;
     bool handleMetaHDLDirective(Token token, SmallVectorBase<Trivia>& trivia);
     bool expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia);
+    /// Expands one MetaHDL variable reference (`` `NAME ``) into its tokens.
+    /// Returns false when @a token is not a defined MetaHDL variable or when a
+    /// regular `define macro wins the name.
+    bool metaHDLVariableExpansion(Token token, SmallVector<Token, 4>& out);
     bool handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLIf(Token token, SmallVectorBase<Trivia>& trivia);
     bool handleMetaHDLFor(Token token, SmallVectorBase<Trivia>& trivia);
@@ -243,6 +247,9 @@ private:
     bool nextMetaHDLToken(Token& token);
     bool nextMetaHDLPushedToken(Token& token);
     Token nextMetaProcessed();
+    /// Applies the MetaHDL implicit paste rule to a token list collected outside
+    /// the normal processed stream (macro actual arguments).
+    void spliceMetaHDLPastedTokens(SmallVector<Token, 16>& tokens);
 
     // directive handling methods
     Token handleDirectives(Token token);
@@ -452,7 +459,12 @@ private:
 
         syntax::MacroActualArgumentSyntax* parseActualArgument();
         syntax::MacroFormalArgumentSyntax* parseFormalArgument();
-        syntax::TokenList parseTokenList(bool allowNewlines);
+        // MetaHDL variables in a macro actual argument are expanded and
+        // pasted here, because the argument is captured through the raw
+        // peek/consume stream (see spliceMetaHDLPastedTokens). A formal
+        // argument default keeps its tokens unexpanded until the macro is used.
+        syntax::TokenList parseTokenList(bool allowNewlines,
+                                         bool expandMetaHDLVariables = false);
 
         Token peek();
         Token consume();

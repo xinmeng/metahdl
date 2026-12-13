@@ -905,7 +905,7 @@ void Preprocessor::MacroParser::parseArgumentList(SmallVectorBase<TokenOrSyntax>
 }
 
 MacroActualArgumentSyntax* Preprocessor::MacroParser::parseActualArgument() {
-    return pp.alloc.emplace<MacroActualArgumentSyntax>(parseTokenList(true));
+    return pp.alloc.emplace<MacroActualArgumentSyntax>(parseTokenList(true, true));
 }
 
 MacroFormalArgumentSyntax* Preprocessor::MacroParser::parseFormalArgument() {
@@ -924,7 +924,8 @@ MacroFormalArgumentSyntax* Preprocessor::MacroParser::parseFormalArgument() {
     return pp.alloc.emplace<MacroFormalArgumentSyntax>(arg, argDef);
 }
 
-syntax::TokenList Preprocessor::MacroParser::parseTokenList(bool allowNewlines) {
+syntax::TokenList Preprocessor::MacroParser::parseTokenList(bool allowNewlines,
+                                                            bool expandMetaHDLVariables) {
     SmallVector<Token, 16> tokens;
     SmallVector<TokenKind> delimPairStack;
 
@@ -955,6 +956,8 @@ syntax::TokenList Preprocessor::MacroParser::parseTokenList(bool allowNewlines) 
         if (closeKind != TokenKind::Unknown)
             delimPairStack.push_back(closeKind);
     }
+    if (expandMetaHDLVariables)
+        pp.spliceMetaHDLPastedTokens(tokens);
     return syntax::TokenList(pp.alloc, tokens);
 }
 

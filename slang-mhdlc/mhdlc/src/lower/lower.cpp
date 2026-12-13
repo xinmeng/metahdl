@@ -97,13 +97,24 @@ bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
   switch (member.kind) {
     case SyntaxKind::PortDeclaration:
     case SyntaxKind::MetaHDLForcePortDeclaration:
-    case SyntaxKind::NetDeclaration:
     case SyntaxKind::ParameterDeclarationStatement:
     case SyntaxKind::MetaHDLNonPortDeclaration:
     case SyntaxKind::MetaHDLControlStatement:
     case SyntaxKind::MetaHDLMessageStatement:
     case SyntaxKind::MetaHDLParseStatement:
       return true;
+    case SyntaxKind::NetDeclaration: {
+      auto& declaration = member.as<slang::syntax::NetDeclarationSyntax>();
+      for (const auto* declarator : declaration.declarators) {
+        if (declarator && declarator->initializer) {
+          // A net declaration assignment (`wire w = a & b;`) carries its own
+          // driver; lowering prints the original member verbatim so the
+          // initializer survives, and the declaration synthesizer skips it.
+          return false;
+        }
+      }
+      return true;
+    }
     case SyntaxKind::MetaHDLExitStatement:
       // `metahdl exit;` terminates the compiler run; it is never emitted.
       return true;
@@ -113,6 +124,11 @@ bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
     case SyntaxKind::PackageImportDeclaration:
       // Hoisted to the top of the module body so port widths that reference a
       // package localparam resolve (I3); never printed in source order.
+      return true;
+    case SyntaxKind::TimeUnitsDeclaration:
+      // Hoisted to the top of the module body: SystemVerilog requires the time
+      // scale declaration to precede every other item in the scope, while an
+      // ANSI port list is part of the module header.
       return true;
     case SyntaxKind::TypedefDeclaration:
     case SyntaxKind::ForwardTypedefDeclaration:
@@ -545,7 +561,31 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     fileScope += '\n';
     out += fileScope;
   }
+
+  // timeunit/timeprecision must precede every other item in their scope. They
+  // belong inside the module (the source construct is a module item), ahead of
+  // imports and declarations; the ANSI port list is part of the header and
+  // does not count as an item. Emitting them above the header would instead
+  // declare them for the whole compilation unit, which is illegal once a
+  // package was hoisted there.
+  std::string timeUnits;
+  for (const auto* member : unit.members) {
+    if (!member || member->kind != slang::syntax::SyntaxKind::TimeUnitsDeclaration)
+      continue;
+    std::string chunk = dialectText(*member, ctx);
+    if (timeUnits.empty())
+      chunk = std::string(stripLeadingNewlines(chunk));
+    appendChunk(timeUnits, chunk, timeUnits.empty());
+    if (timeUnits.empty() || timeUnits.back() != '\n')
+      timeUnits += '\n';
+  }
+
   appendModuleHeader(out, inferred);
+
+  if (!timeUnits.empty()) {
+    timeUnits += '\n';
+    out += timeUnits;
+  }
 
   // Imports stay inside the module but move above the synthesized declaration
   // section: a port width that references a package localparam must see the

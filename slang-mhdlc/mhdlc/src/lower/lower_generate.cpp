@@ -86,6 +86,14 @@ bool hasDeclaratorInitializer(const DataDeclarationSyntax& declaration) {
   return false;
 }
 
+bool hasDeclaratorInitializer(const NetDeclarationSyntax& declaration) {
+  for (const auto* declarator : declaration.declarators) {
+    if (declarator && declarator->initializer)
+      return true;
+  }
+  return false;
+}
+
 /// Label of a generate block body (`begin : name`), or empty for an unnamed
 /// block or a single generate item.
 std::string bodyLabel(const SyntaxNode* body) {
@@ -710,6 +718,12 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
       // pass-through.
       if (member.syntax->kind == SyntaxKind::DataDeclaration) {
         auto& declaration = member.syntax->as<DataDeclarationSyntax>();
+        if (entry == nullptr || hasDeclaratorInitializer(declaration))
+          appendMember(out, *member.syntax, indent, ctx);
+        return;
+      }
+      if (member.syntax->kind == SyntaxKind::NetDeclaration) {
+        auto& declaration = member.syntax->as<NetDeclarationSyntax>();
         if (entry == nullptr || hasDeclaratorInitializer(declaration))
           appendMember(out, *member.syntax, indent, ctx);
         return;

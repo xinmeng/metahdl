@@ -674,6 +674,7 @@ void appendParameters(std::vector<ParamIR>& out,
       info.type = decl.type;
       info.local = local;
       info.location = declarator->name.location();
+      info.unpackedDimsText = unpackedDimensionText(*declarator);
       if (declarator->initializer)
         info.defaultValue = declarator->initializer->expr;
       out.push_back(std::move(info));

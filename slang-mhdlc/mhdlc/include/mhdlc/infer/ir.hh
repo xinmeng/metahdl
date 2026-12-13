@@ -271,6 +271,11 @@ struct ParamIR {
   std::string name;
   const slang::syntax::ExpressionSyntax* defaultValue = nullptr;
   const slang::syntax::DataTypeSyntax* type = nullptr;
+  /// Declarator (unpacked/storage) dimension text in source order,
+  /// bracket-inclusive and concatenated (`[0:1]`, `[3:0][7:0]`). Empty when the
+  /// declarator has none. Lowering emits it after the parameter name so an
+  /// unpacked parameter array keeps its shape.
+  std::string unpackedDimsText;
   bool local = false;
   slang::SourceLocation location;
 };

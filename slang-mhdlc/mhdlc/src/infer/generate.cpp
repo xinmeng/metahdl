@@ -293,24 +293,9 @@ std::string lvalueBaseName(const ExpressionSyntax& expr) {
   }
 }
 
-/// A local-generated name (a synthesized `nonport` or a MetaHDL instance) must
-/// be parameterized by the loops enclosing it; A2 never invents an implicit
-/// subscript.
-void checkGeneratedName(std::string_view name, std::string_view genvar,
-                        slang::SourceLocation location, const GenerateSubst& subst,
-                        std::vector<Diagnostic>& diagnostics) {
-  if (name.empty() || subst.owns(name))
-    return;
-  diagnostics.push_back(Diagnostic::error(
-      "mhdl::infer.generate-name-not-parameterized",
-      "generated name '" + std::string(name) + "' has no '" +
-          std::string(genvar) +
-          "' segment in its constant generate loop; rename it (for example '" +
-          std::string(name) + "_" + std::string(genvar) +
-          "') or move it out of the loop",
-      location));
-}
-
+/// A generated loop is emitted verbatim with its own block scope. Local names
+/// keep their source spelling, so no `_<genvar>` naming convention is checked
+/// or enforced here.
 void reportUnresolvedBound(const GenerateNodeIR& node, const ExpressionSyntax* expr,
                            std::string_view what,
                            std::vector<Diagnostic>& diagnostics) {
@@ -539,28 +524,10 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
       state->explicitWidths.insert(decl.name);
   }
 
-  // A top-level selected if/case has no genvar chain: its names are ordinary
-  // module-level identities and need no parameterization. The same construct
-  // nested in a loop inherits the enclosing chain and must obey its rules.
-  if (!subst.empty()) {
-    const std::string genvar = subst.genvar();
-    for (const DeclIR& decl : branch.decls) {
-      if (decl.kind == DeclIR::Kind::NonPort)
-        checkGeneratedName(decl.name, genvar, decl.location, subst,
-                           context.diagnostics);
-    }
-    for (const InstanceIR& instance : branch.instances) {
-      checkGeneratedName(instance.instanceName, genvar, instance.location, subst,
-                         context.diagnostics);
-    }
-    for (const BlockIR& block : branch.blocks) {
-      if (block.kind != BlockIR::Kind::FSM || !block.syntax)
-        continue;
-      const auto& fsm = block.syntax->as<MetaHDLFSMStatementSyntax>();
-      checkGeneratedName(fsm.name.valueText(), genvar, fsm.name.location(), subst,
-                         context.diagnostics);
-    }
-  }
+  // A generated loop is emitted verbatim with its own block scope, so a local
+  // name keeps its source spelling: `lane_bus` stays `lane_bus` and each
+  // iteration owns a separate declaration. No genvar naming convention is
+  // imposed on declarations, instances or FSM names.
 
   // A name written by an ff target or an instance connection that is neither
   // declared in this iteration nor known at module level gets no module-level
@@ -597,7 +564,12 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
 
   const auto addImplicitLocal = [&](const std::string& name,
                                     slang::SourceLocation location) {
-    if (name.empty() || localNames.contains(name) || outerName(name))
+    // A name that already resolves in the iteration scope (a declaration, a
+    // genvar or a local parameter) or in an enclosing scope is not storage of
+    // this iteration: an instance connection to a genvar is a constant, not a
+    // net to declare.
+    if (name.empty() || localNames.contains(name) || outerName(name) ||
+        localScope.resolve(name) != NameClass::Unknown)
       return;
     if (!state->widths.contains(name)) {
       localScope.addSignal(name, nullptr);
@@ -619,12 +591,8 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
         const std::string base = lvalueBaseName(*item->target);
         if (base.empty() || localNames.contains(base) || outerName(base))
           continue;
-        if (!subst.owns(base)) {
-          checkGeneratedName(base, subst.genvar(),
-                             item->target->getFirstToken().location(), subst,
-                             context.diagnostics);
-          continue;
-        }
+        // An ff target that is neither declared in the block nor visible in an
+        // enclosing scope is iteration-local storage, whatever its spelling.
         addImplicitLocal(base, item->target->getFirstToken().location());
       }
     }
@@ -676,16 +644,17 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
 
   const std::vector<ResolvedInstance> resolved =
       resolveInstances(local, context.db, context.diagnostics);
-  // Instance connection nets parameterized by the enclosing loop are implicit
-  // locals as well; an unparameterized connection keeps the historical outer
-  // net behavior (for example an explicit `.o1(gen_out)`).
-  for (const ResolvedInstance& instance : resolved) {
-    for (const InstanceConnection& connection : instance.connections) {
-      if (connection.netName.empty() || connection.isInterface)
-        continue;
-      if (!subst.owns(connection.netName))
-        continue;
-      addImplicitLocal(connection.netName, connection.location);
+  // A loop iteration owns a separate scope, so an undeclared connection net
+  // belongs to that iteration and must not become a module-level net. A
+  // selected if/case outside a loop is a single instance: keep the historical
+  // behavior where its undeclared connections infer enclosing module ports.
+  if (!subst.empty()) {
+    for (const ResolvedInstance& instance : resolved) {
+      for (const InstanceConnection& connection : instance.connections) {
+        if (connection.netName.empty() || connection.isInterface)
+          continue;
+        addImplicitLocal(connection.netName, connection.location);
+      }
     }
   }
 

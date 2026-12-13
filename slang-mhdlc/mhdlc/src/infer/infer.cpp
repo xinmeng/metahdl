@@ -1061,7 +1061,12 @@ bool isMultiDimensionalSelect(const ExpressionSyntax& expr, const Scope& scope) 
     return false;
   const std::optional<std::vector<WidthExpr>> shape =
       packedTypeShape(*type, scope, nullptr);
-  return shape && shape->size() > 1;
+  // packedTypeShape appends the innermost element width, so a declared type
+  // with one packed dimension (`logic [7:0]`) has two entries. Only two or
+  // more packed dimensions make a single select an MDA slice; otherwise a
+  // select on an unpacked array (`arr[0]`) would be mistaken for a 1-bit
+  // packed slice and report a bogus width conflict.
+  return shape && shape->size() > 2;
 }
 
 /// Records the effective selected width of MDA lvalues. The comparison then
@@ -1274,8 +1279,15 @@ std::string portTypeText(const DataTypeSyntax& type) {
           name.as<IdentifierSelectNameSyntax>().identifier.valueText());
     return printCompact(name);
   }
-  if (IntegerTypeSyntax::isKind(type.kind))
-    return std::string(type.as<IntegerTypeSyntax>().keyword.valueText());
+  if (IntegerTypeSyntax::isKind(type.kind)) {
+    // Keep the signing: `input logic signed [3:0] a;` and
+    // `input int unsigned u;` change meaning without it.
+    const auto& integer = type.as<IntegerTypeSyntax>();
+    std::string text(integer.keyword.valueText());
+    if (integer.signing)
+      text += " " + std::string(integer.signing.valueText());
+    return text;
+  }
   if (KeywordTypeSyntax::isKind(type.kind))
     return std::string(type.as<KeywordTypeSyntax>().keyword.valueText());
 
@@ -1702,6 +1714,10 @@ std::vector<WidthConstraint> instanceWidthConstraints(
       if (connection.unconnected || connection.netName.empty() ||
           connection.direction == mhdlc::PortDir::Interface)
         continue;
+      // A parameter/localparam/genvar actual is a constant expression, not a
+      // net; it must not constrain (or invent) a module signal width.
+      if (scope.resolve(connection.netName) == NameClass::Param)
+        continue;
 
       WidthExpr width;
       if (connection.explicitSlice) {
@@ -1809,6 +1825,22 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // same parameter bindings as every other width expression. The declared
   // widths are filled after the instance/interface tables are complete.
   const ParamEnv moduleParams = moduleParamEnv(result.ir, externalPackages);
+
+  // Imported package constants are constants, not implicit nets. Registering
+  // them in the module scope makes name resolution classify `ONE` as a
+  // parameter, so the net graph never invents an input port for it. Qualified
+  // references (`pkg::ONE`) already never reach the net graph.
+  //
+  // They are registered as localparams: a package constant is fixed and must
+  // keep folding in constant generate conditions and bounds. A module
+  // parameter stays overridable and symbolic; with the local flag the
+  // generate-scope lookup falls through to the folded ParamEnv value instead
+  // of treating the name as symbolic.
+  for (const auto& [name, value] : moduleParams.values()) {
+    (void)value;
+    if (!result.ir.moduleScope->hasParam(name))
+      result.ir.moduleScope->addParam(name, nullptr, nullptr, /* local */ true);
+  }
 
   // Phase A width table. Explicit declarations are fixed; implicit nets start
   // unresolved and are widened by assignments.

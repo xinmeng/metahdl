@@ -679,6 +679,11 @@ public:
     // MetaHDL numeric variables (`let and loop induction variables).
     flat_hash_map<std::string, Variable> variables;
 
+    // MetaHDL token variables: a `foreach variable keeps its last value after
+    // the loop. A value is a token sequence, so it is stored as tokens and
+    // expanded back into the stream instead of being folded into a number.
+    flat_hash_map<std::string, SmallVector<Token>> tokenVariables;
+
     // Guard against recursive entry into nextMetaProcessed(); directive
     // parsing pulls tokens through peek()/consume(), which must see the raw
     // stream rather than the paste lookahead.
@@ -1060,6 +1065,87 @@ Token Preprocessor::nextMetaProcessed() {
 // Helpers for directive implementations
 //------------------------------------------------------------------------------
 
+void Preprocessor::spliceMetaHDLPastedTokens(SmallVector<Token, 16>& tokens) {
+    // Macro actual arguments are collected through peek()/consume() while the
+    // preprocessor treats the usage as a macro body, so MetaHDL variables are
+    // still unexpanded and the paste lookahead in nextMetaProcessed() never
+    // sees them. Expand the variable references here and apply the same
+    // implicit concatenation rule to the finished argument list, so `x_`i`
+    // becomes one token exactly as it does in ordinary source text.
+    if (!isMetaHDLBuffer() || tokens.empty())
+        return;
+
+    SmallVector<Token, 16> expanded;
+    expanded.reserve(tokens.size());
+    for (Token token : tokens) {
+        SmallVector<Token, 4> replacement;
+        if (token.kind == TokenKind::Directive &&
+            token.directiveKind() == SyntaxKind::MacroUsage &&
+            metaHDLVariableExpansion(token, replacement)) {
+            expanded.append_range(replacement);
+            continue;
+        }
+        expanded.push_back(token);
+    }
+
+    if (expanded.size() < 2) {
+        tokens = std::move(expanded);
+        return;
+    }
+
+    auto extentOf = [&](Token token) -> FileExtent {
+        FileExtent extent;
+        if (sourceManager.isMacroLoc(token.location())) {
+            SourceRange range = sourceManager.getExpansionRange(token.location());
+            int depth = 0;
+            while (range.start().valid() && sourceManager.isMacroLoc(range.start()) &&
+                   depth++ < MaxExpansionDepth) {
+                range = sourceManager.getExpansionRange(range.start());
+            }
+            extent.start = range.start();
+            extent.end = range.end();
+            extent.fromMacro = true;
+            extent.valid = true;
+            return extent;
+        }
+
+        if (sourceManager.isFileLoc(token.location())) {
+            extent.start = token.location();
+            extent.end = token.location() + token.rawText().size();
+            extent.fromMacro = false;
+            extent.valid = true;
+        }
+        return extent;
+    };
+
+    SmallVector<Token> result;
+    result.reserve(expanded.size());
+    for (Token token : expanded) {
+        if (!result.empty()) {
+            const FileExtent left = extentOf(result.back());
+            const FileExtent right = extentOf(token);
+            if (left.valid && right.valid && left.end == right.start &&
+                (left.fromMacro || right.fromMacro) && isPasteCandidate(result.back()) &&
+                isPasteCandidate(token)) {
+                SmallVector<Token> pasted;
+                if (Lexer::concatenateTokens(alloc, sourceManager, lexerOptions, result.back(),
+                                             token, pasted) &&
+                    !pasted.empty()) {
+                    result.pop_back();
+                    result.append_range(pasted);
+                    continue;
+                }
+            }
+        }
+        result.push_back(token);
+    }
+
+    if (result.empty())
+        return;
+    tokens.clear();
+    tokens.append_range(result);
+}
+
 bool Preprocessor::isMetaHDLIfDirective(Token token) const {
     return token.kind == TokenKind::Directive &&
            token.directiveKind() == SyntaxKind::MacroUsage && token.valueText() == "`if" &&
@@ -1096,6 +1182,17 @@ std::optional<std::string> Preprocessor::lookupMetaHDLValue(std::string_view nam
     }
 
     auto& state = metaHDLState();
+    auto tokenVariable = state.tokenVariables.find(std::string(name));
+    if (tokenVariable != state.tokenVariables.end()) {
+        std::string text;
+        for (const Token& token : tokenVariable->second) {
+            if (!text.empty())
+                text.push_back(' ');
+            text.append(token.rawText());
+        }
+        return text;
+    }
+
     auto variable = state.variables.find(std::string(name));
     if (variable != state.variables.end())
         return variable->second.text;
@@ -1425,6 +1522,8 @@ void Preprocessor::setMetaHDLVariable(std::string_view name, double value,
     variable.value = std::strtod(variable.text.c_str(), nullptr);
     variable.definitionLoc = definitionLoc;
     state.variables[std::string(name)] = std::move(variable);
+    // A numeric assignment replaces a `foreach token value of the same name.
+    state.tokenVariables.erase(std::string(name));
 }
 
 bool Preprocessor::collectMetaHDLLoopBody(SmallVector<Token>& tokens, std::string_view keyword,
@@ -1826,6 +1925,15 @@ bool Preprocessor::handleMetaHDLForeach(Token token, SmallVectorBase<Trivia>& tr
     for (const auto& value : values)
         appendSubstituted(value, expandedBody);
 
+    // The manual promises that the loop variable keeps its last value after
+    // the loop, exactly like `for. A value is a token sequence, so it is kept
+    // as tokens and expanded textually after the loop.
+    if (!values.empty()) {
+        auto& state = metaHDLState();
+        state.variables.erase(variableName);
+        state.tokenVariables[variableName] = values.back();
+    }
+
     pushMetaHDLBlockFrame(std::move(expandedBody), token);
     return true;
 }
@@ -2023,14 +2131,62 @@ bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& tri
         switch (item.kind) {
             case SwitchItem::Kind::Case: {
                 if (!done && !ignoreMore) {
+                    // A `case label lists one or more comma-separated values;
+                    // every value is evaluated on its own and any match selects
+                    // the group.
                     std::string caseErr;
-                    auto caseValue = evalMetaHDLTokens(item.tokens, &caseErr);
-                    if (!caseValue) {
+                    bool evaluated = true;
+                    bool matched = false;
+                    size_t begin = 0;
+                    int labelDepth = 0;
+                    for (size_t index = 0; index <= item.tokens.size(); ++index) {
+                        const bool atEnd = index == item.tokens.size();
+                        if (!atEnd) {
+                            switch (item.tokens[index].kind) {
+                                case TokenKind::OpenParenthesis:
+                                case TokenKind::OpenBracket:
+                                case TokenKind::OpenBrace:
+                                    labelDepth++;
+                                    continue;
+                                case TokenKind::CloseParenthesis:
+                                case TokenKind::CloseBracket:
+                                case TokenKind::CloseBrace:
+                                    if (labelDepth > 0)
+                                        labelDepth--;
+                                    continue;
+                                case TokenKind::Comma:
+                                    if (labelDepth > 0)
+                                        continue;
+                                    break;
+                                default:
+                                    continue;
+                            }
+                        }
+                        if (begin == index) {
+                            caseErr = "empty value in the switch case label";
+                            evaluated = false;
+                            break;
+                        }
+                        auto caseValue =
+                            evalMetaHDLTokens(std::span<const Token>(item.tokens)
+                                                  .subspan(begin, index - begin),
+                                              &caseErr);
+                        if (!caseValue) {
+                            evaluated = false;
+                            break;
+                        }
+                        if ((int)*caseValue == switchValue) {
+                            matched = true;
+                            break;
+                        }
+                        begin = index + 1;
+                    }
+                    if (!evaluated) {
                         addDiag(diag::MetaHDLInvalidExpression, token.range()) << caseErr;
                         active = false;
                     }
                     else {
-                        active = (int)*caseValue == switchValue;
+                        active = matched;
                     }
                     if (active)
                         done = true;
@@ -2068,7 +2224,7 @@ bool Preprocessor::handleMetaHDLSwitch(Token token, SmallVectorBase<Trivia>& tri
     return true;
 }
 
-bool Preprocessor::expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia) {
+bool Preprocessor::metaHDLVariableExpansion(Token token, SmallVector<Token, 4>& out) {
     auto& state = metaHDLState();
 
     std::string_view text = token.valueText();
@@ -2080,6 +2236,24 @@ bool Preprocessor::expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& triv
     // Regular `define macros always win over MetaHDL variables.
     if (findMacro(token).valid())
         return false;
+
+    // A token variable (the last value of a `foreach) expands as its token
+    // sequence, so symbolic values such as `byte` survive.
+    auto tokenVariable = state.tokenVariables.find(std::string(name));
+    if (tokenVariable != state.tokenVariables.end()) {
+        const auto& tokens = tokenVariable->second;
+        if (tokens.empty())
+            return false;
+        SourceLocation expansionLoc =
+            sourceManager.createExpansionLoc(tokens.front().location(), token.range(), name);
+        bool first = true;
+        for (const Token& valueToken : tokens) {
+            out.push_back(valueToken.clone(alloc, first ? token.trivia() : TriviaView(),
+                                           valueToken.rawText(), expansionLoc));
+            first = false;
+        }
+        return true;
+    }
 
     auto variable = state.variables.find(std::string(name));
     if (variable == state.variables.end())
@@ -2094,17 +2268,25 @@ bool Preprocessor::expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& triv
         // for the negative number text.
         char* mem = (char*)alloc.allocate(1, 1);
         mem[0] = '-';
-        state.pushExpanded(Token(alloc, TokenKind::Minus, token.trivia(), std::string_view(mem, 1),
-                                 expansionLoc));
-        state.pushExpanded(createMetaHDLNumberToken(valueText.substr(1),
-                                                    std::fabs(variable->second.value),
-                                                    expansionLoc, TriviaView()));
+        out.push_back(Token(alloc, TokenKind::Minus, token.trivia(), std::string_view(mem, 1),
+                            expansionLoc));
+        out.push_back(createMetaHDLNumberToken(valueText.substr(1),
+                                               std::fabs(variable->second.value),
+                                               expansionLoc, TriviaView()));
     }
     else {
-        state.pushExpanded(createMetaHDLNumberToken(valueText, variable->second.value,
-                                                    expansionLoc, token.trivia()));
+        out.push_back(createMetaHDLNumberToken(valueText, variable->second.value, expansionLoc,
+                                               token.trivia()));
     }
+    return true;
+}
 
+bool Preprocessor::expandMetaHDLValue(Token token, SmallVectorBase<Trivia>& trivia) {
+    SmallVector<Token, 4> replacement;
+    if (!metaHDLVariableExpansion(token, replacement))
+        return false;
+    for (Token& expanded : replacement)
+        metaHDLState().pushExpanded(expanded);
     (void)trivia;
     return true;
 }
@@ -2146,7 +2328,11 @@ bool Preprocessor::handleMetaHDLLet(Token token, SmallVectorBase<Trivia>& trivia
     variable.value = std::strtod(text.c_str(), nullptr);
     variable.definitionLoc = line[2].location();
 
-    state.variables[std::string(*variableName)] = std::move(variable);
+    const std::string name(*variableName);
+    state.variables[name] = std::move(variable);
+    // A numeric assignment replaces a `foreach token value of the same name,
+    // exactly like the `for induction-variable assignment above.
+    state.tokenVariables.erase(name);
     return true;
 }
 

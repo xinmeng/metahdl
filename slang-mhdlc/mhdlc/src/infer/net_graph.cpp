@@ -659,13 +659,31 @@ public:
       onSelectChain_(onSelectChain) {}
 
   void run() {
+    // A net declaration initializer (`wire w = a & b;`) is a continuous net
+    // assignment: it drives the declared net and reads its operands. The
+    // declaration itself is printed verbatim by lowering, so inference must
+    // contribute the edges here. Variable initializers are time-zero variable
+    // initializations, not continuous drivers, and stay untouched.
+    //
+    // The same walk runs for a generate scope (the local ModuleIR owns the
+    // branch declarations): the generated net itself stays block-local while
+    // reads of enclosing signals merge into the module graph.
+    for (const auto& decl : ir_.decls) {
+      if (decl.kind != DeclIR::Kind::Net || !decl.declarator ||
+          !decl.declarator->initializer)
+        continue;
+      graph_.addDriver(decl.name, decl.location, &decl);
+      readExpression(*decl.declarator->initializer->expr, *ir_.moduleScope);
+    }
+
     for (const auto& block : ir_.blocks)
       walkBlock(block);
 
     // Subroutine bodies are walked unconditionally: every read/write of a
     // module signal inside a function/task contributes, whether or not the
-    // subroutine is called. Calls are not traced (no argument mapping); see
-    // the W3 Fix B report for the documented semantics.
+    // subroutine is called. A call site additionally maps its actual arguments
+    // to the formal directions, so an `output`/`ref` actual is recorded as a
+    // write of that expression.
     for (const auto& subroutine : ir_.subroutines)
       walkSubroutine(subroutine);
 
@@ -682,6 +700,10 @@ public:
         const bool output = connection.direction == PortDir::Output ||
                             connection.direction == PortDir::Inout;
         if (connection.plainNet && !connection.netName.empty()) {
+          // A parameter, localparam or genvar is a constant expression, not a
+          // net: it cannot sink into or be driven from a module signal.
+          if (ir_.moduleScope->resolve(connection.netName) == NameClass::Param)
+            continue;
           if (input)
             graph_.addSink(connection.netName, connection.location);
           if (output)
@@ -725,6 +747,9 @@ private:
   void walkBlock(const BlockIR& block) {
     if (!block.syntax)
       return;
+    // Driver site of call-argument writes; a statement walk belongs to exactly
+    // one block, so a member is enough to classify the write as procedural.
+    statementSite_ = block.syntax;
     switch (block.kind) {
       case BlockIR::Kind::ContinuousAssign: {
         auto& assign = block.syntax->as<ContinuousAssignSyntax>();
@@ -810,6 +835,7 @@ private:
     const Scope& scope =
         subroutine.scope ? *subroutine.scope : *ir_.moduleScope;
     const void* site = subroutine.syntax;
+    statementSite_ = site;
     for (auto* item : subroutine.syntax->items) {
       if (!item)
         continue;
@@ -1106,6 +1132,73 @@ private:
     }
   }
 
+  /// How a called subroutine uses one actual argument.
+  enum class ArgumentFlow { Read, Write, ReadWrite };
+
+  /// Formal argument directions of one function/task, in declaration order.
+  struct FormalArgument {
+    std::string_view name;
+    ArgumentFlow flow = ArgumentFlow::Read;
+  };
+
+  const SubroutineIR* findSubroutine(std::string_view name) const {
+    for (const auto& subroutine : ir_.subroutines) {
+      if (subroutine.name == name)
+        return &subroutine;
+    }
+    return nullptr;
+  }
+
+  std::vector<FormalArgument> formalArguments(const SubroutineIR& subroutine) const {
+    std::vector<FormalArgument> result;
+    if (!subroutine.syntax)
+      return result;
+    const FunctionPortListSyntax* ports = subroutine.syntax->prototype->portList;
+    if (!ports)
+      return result;
+
+    for (const auto* port : ports->ports) {
+      if (!port)
+        continue;
+      if (port->kind != SyntaxKind::FunctionPort) {
+        // A non-ANSI default port supplies no name or direction; keep the
+        // positional slot read-only.
+        result.push_back(FormalArgument{});
+        continue;
+      }
+      const auto& functionPort = port->as<FunctionPortSyntax>();
+      FormalArgument formal;
+      if (functionPort.declarator && !functionPort.declarator->name.isMissing())
+        formal.name = functionPort.declarator->name.valueText();
+      if (functionPort.direction) {
+        switch (functionPort.direction.kind) {
+          case parsing::TokenKind::OutputKeyword:
+            formal.flow = ArgumentFlow::Write;
+            break;
+          case parsing::TokenKind::InOutKeyword:
+          case parsing::TokenKind::RefKeyword:
+            formal.flow = ArgumentFlow::ReadWrite;
+            break;
+          default:
+            break;
+        }
+      }
+      result.push_back(formal);
+    }
+    return result;
+  }
+
+  /// Unwraps the expression of an actual argument. Call arguments are property
+  /// expressions; an ordinary expression arrives wrapped in a simple sequence.
+  static const ExpressionSyntax* expressionOfProperty(const PropertyExprSyntax& property) {
+    if (property.kind != SyntaxKind::SimplePropertyExpr)
+      return nullptr;
+    const auto& simple = property.as<SimplePropertyExprSyntax>();
+    if (!simple.expr || simple.expr->kind != SyntaxKind::SimpleSequenceExpr)
+      return nullptr;
+    return simple.expr->as<SimpleSequenceExprSyntax>().expr;
+  }
+
   void readExpression(const ExpressionSyntax& expr, const Scope& scope) {
     switch (expr.kind) {
       case SyntaxKind::IdentifierName: {
@@ -1163,24 +1256,67 @@ private:
         auto& invocation = expr.as<InvocationExpressionSyntax>();
         // Do not treat the callee name as a signal; function/task names are
         // registered in the module scope but user functions may not be.
-        if (invocation.left->kind != SyntaxKind::IdentifierName &&
-            invocation.left->kind != SyntaxKind::SystemName &&
-            invocation.left->kind != SyntaxKind::ScopedName &&
-            invocation.left->kind != SyntaxKind::IdentifierSelectName) {
+        std::string calleeText;
+        if (invocation.left->kind == SyntaxKind::IdentifierName) {
+          calleeText = std::string(
+              invocation.left->as<IdentifierNameSyntax>().identifier.valueText());
+        }
+        else if (invocation.left->kind != SyntaxKind::SystemName &&
+                 invocation.left->kind != SyntaxKind::ScopedName &&
+                 invocation.left->kind != SyntaxKind::IdentifierSelectName) {
           readExpression(*invocation.left, scope);
         }
+        // Map actual arguments to the formal directions of a known
+        // function/task: an output/ref actual is written, an input actual is
+        // read. Without a formal (unknown callee or non-ANSI ports) every
+        // argument keeps the historical read-only treatment.
+        const SubroutineIR* subroutine =
+            calleeText.empty() ? nullptr : findSubroutine(calleeText);
+        std::vector<FormalArgument> formals;
+        if (subroutine)
+          formals = formalArguments(*subroutine);
+
+        auto applyArgument = [&](const ExpressionSyntax* actual, ArgumentFlow flow) {
+          if (!actual)
+            return;
+          if (flow != ArgumentFlow::Read)
+            writeTarget(*actual, scope, statementSite_);
+          if (flow != ArgumentFlow::Write)
+            readExpression(*actual, scope);
+        };
+
         if (invocation.arguments) {
+          size_t orderedIndex = 0;
           for (auto* argument : invocation.arguments->parameters) {
             if (!argument)
               continue;
             if (argument->kind == SyntaxKind::OrderedArgument) {
               const PropertyExprSyntax& property =
                   *argument->as<OrderedArgumentSyntax>().expr;
-              readPropertyExpr(property, scope);
+              const ExpressionSyntax* actual = expressionOfProperty(property);
+              const ArgumentFlow flow =
+                  orderedIndex < formals.size() ? formals[orderedIndex].flow
+                                                : ArgumentFlow::Read;
+              ++orderedIndex;
+              if (actual)
+                applyArgument(actual, flow);
+              else
+                readPropertyExpr(property, scope);
             }
             else if (argument->kind == SyntaxKind::NamedArgument) {
               auto& named = argument->as<NamedArgumentSyntax>();
-              if (named.expr)
+              ArgumentFlow flow = ArgumentFlow::Read;
+              for (const auto& formal : formals) {
+                if (formal.name == named.name.valueText()) {
+                  flow = formal.flow;
+                  break;
+                }
+              }
+              const ExpressionSyntax* actual =
+                  named.expr ? expressionOfProperty(*named.expr) : nullptr;
+              if (actual)
+                applyArgument(actual, flow);
+              else if (named.expr)
                 readPropertyExpr(*named.expr, scope);
             }
           }
@@ -1313,6 +1449,8 @@ private:
   const AssignmentCallback* onAssignment_ = nullptr;
   const SelectChainCallback* onSelectChain_ = nullptr;
   const std::vector<ResolvedInstance>* instances_ = nullptr;
+  /// Driver site of the currently walked block; used by call-argument writes.
+  const void* statementSite_ = nullptr;
 };
 
 } // namespace
@@ -1361,9 +1499,11 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
     const DeclIR* decl = explicitInfo.count(name) ? explicitInfo[name] : nullptr;
 
     PortDir direction = PortDir::NonPort;
-    if (decl && decl->hasInitializer) {
+    if (decl && decl->hasInitializer && !decl->hasExplicitDirection) {
       // A declarator initializer gives the variable its own storage: it is
-      // internal regardless of reads/drives and must never become a port.
+      // internal regardless of reads/drives and must never become a port. A
+      // port declaration with a default value keeps its declared direction
+      // and is emitted on purpose (the default is part of the port).
       direction = PortDir::NonPort;
     }
     else if (decl && decl->inGenerate) {
