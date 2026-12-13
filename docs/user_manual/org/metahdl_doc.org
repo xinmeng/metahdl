@@ -1228,6 +1228,14 @@ it pass through without the usual inference and validation guarantees.
   width evidence and is not checked, and interfaces whose bodies the
   header parser cannot model (no recorded signal table) skip the
   member and direction checks.
+- An explicit modport actual in an instance connection (for example
+  ~.try_port(t.sendmode)~) is rejected with
+  ~mhdl::infer.unresolved-interface~; the actual must be a simple
+  interface instance name.
+- An interface that declares its own ports (~interface name (input
+  ...);~) is instantiated with an empty connection list: the actual
+  connections are dropped from the generated source without a
+  diagnostic, producing ~name inst();~.
 
 ** Typed Nets
 - A typed internal net is emitted as a variable rather than a net.
@@ -1252,6 +1260,43 @@ it pass through without the usual inference and validation guarantees.
   package-qualified type names (for example ~pkg::frame_t~) on its
   ports instead; the import form is accepted on non-parameterized
   modules.
+
+** Data and Type Declarations
+- An unqualified enumeration label used in an expression (for example
+  ~if (state == GREEN)~) is treated as a net and promoted to an input
+  port, so the generated module shadows the enum literal and a
+  downstream compiler reports a ~Redefinition~ warning.  Use a cast or
+  a qualified label instead.
+- An unpacked structure used as a module port, or declared by a
+  module-body typedef, is rejected with
+  ~mhdl::infer.unknown-type~; packed structures are supported.
+- A packed union nested inside a packed structure is rejected by the
+  parser (~ExpectedDeclarator~); standalone packed unions are
+  supported.
+- A data type parameter (~parameter type T = ...~) used on the
+  ~.mhdl~ module's own ports is rejected with
+  ~mhdl::infer.unknown-type~; parameterized port types remain
+  available inside imported SystemVerilog modules.
+- An unpacked multidimensional array whose shape depends on a loop
+  variable cannot be inferred and is rejected with
+  ~mhdl::infer.mda-shape-unresolved~; constant-index arrays, slicing
+  and part-select addressing are supported.
+
+** Processes
+- An ~always_ff~ process with several event controls is emitted
+  as-is, and the generated SystemVerilog violates IEEE Std 1800-2017
+  9.2.2.4; a downstream compiler reports ~AlwaysFFEventControl~.  A
+  plain ~always~ process with the same sensitivity list is accepted.
+
+** Predefined Macros and Pragmas
+- The predefined ~SYNTHESIS~ and ~SYSTEMVERILOG~ macros are not
+  defined.  Conditionals such as ~`ifdef SYNTHESIS~ therefore take the
+  else branch with no diagnostic; define the macro with ~-D~ when the
+  source depends on it.
+- A synthesis pragma attached to a parameter declaration (both the
+  line-comment and the inline block-comment form, for example
+  ~// synopsys enum colors~) is dropped from the generated source.
+  Pragma comments in statement or case-header position are preserved.
 
 * Formal Syntax
 :PROPERTIES:

@@ -671,6 +671,49 @@ AnnotateMacros = 1 << 5
 - [ ] compare_wx 已知差异收敛：3 个 `ifdef RTL_ASSERTION_ON` 内 assertion
   代码、1 个 unpacked 数组声明写法（见 `expected_logic.tsv`）。
 
+** 编译器：SVUG 套件暴露的限制（2026-12-14）
+
+来源：`tests/slang-mhdlc/syntax/svug/` 的 11 个 SKIP（README skip register
+有最小复现、指南页码与替代覆盖）。逐项转成待办：
+
+- [ ] 未限定 enum 标号在表达式中被当作网提升为输入端口
+  （`input logic GREEN`），生成模块遮蔽 enum 字面量，elaboration 报
+  `[Redefinition]`。用例 `c01_enum_literals`（Table 1 p.16）。期望：
+  枚举字面量按 enum 上下文解析，不产生端口。
+- [ ] `always_ff` 多事件控制原样输出，生成 SV 违反 IEEE 1800-2017
+  9.2.2.4，slang 报 `[AlwaysFFEventControl]`。用例
+  `c05_ff_multiple_events`（Ch.5 p.109）。期望：与 `always` 同语义的
+  合法化（拆进程或保留 `always`）并保持寄存器语义。
+- [ ] 显式 modport 实际参数 `.try_port(t.sendmode)` 被拒绝
+  `[mhdl::infer.unresolved-interface]`（只接受简单实例名）。用例
+  `c06_modport_select`（Ch.6 pp.131、138）。期望：实际参数可为
+  `inst.modport`，按所选 modport 校验成员方向。
+- [ ] interface 自身端口在实例连接时被静默丢弃：生成
+  `iface inst();` 无诊断。用例 `c06_iface_instance_ports`
+  （Ch.6 p.148）。期望：保留实参连接（`inst(.clock(clock), ...)`）或
+  至少给出明确 unsupported 诊断。
+- [ ] module body 的 unpacked struct 类型（含作为模块端口）报
+  `[mhdl::infer.unknown-type]`。用例 `c08_unpacked_struct`
+  （Ch.8 pp.178、187）。期望：支持 unpacked struct 声明与端口。
+- [ ] module 自身端口上的 parameter type 报
+  `[mhdl::infer.unknown-type]`。用例 `c08_parameter_type_ports`
+  （Ch.8 p.184）。期望：数据类型参数用于本模块端口类型。
+- [ ] 变量索引的 unpacked MDA 端口报
+  `[mhdl::infer.mda-shape-unresolved]`。用例 `c08_mda_variable_index`
+  （Ch.8 p.192）。期望：循环变量索引下形状可证明或给出更精确提示。
+- [ ] packed union 嵌套在 struct 内被 parser 拒绝
+  `[ExpectedDeclarator]`。用例 `c08_union_in_struct`（Ch.8 p.190）。
+  期望：支持嵌套 union 布局（IB 类型表与宽度推断同步）。
+- [ ] 未预定义 `SYNTHESIS`（及 `VERILOG_*`）宏，条件分支走 else，
+  无诊断。用例 `c08_predefined_synthesis`（Ch.1 pp.47-48）。期望：按
+  目标 SV 版本预定义（或提供等价 `-D` 约定并文档化）。
+- [ ] 未预定义 `SYSTEMVERILOG` 宏。用例
+  `c08_predefined_systemverilog`（Ch.8 p.205）。期望：同上。
+- [ ] 声明内 pragma 注释被丢弃（`// synopsys enum` 行注释与
+  `/* synopsys enum colors */` 行内块注释均丢失；statement/case-header
+  形式保留）。用例 `c09_pragma_inline`（Ch.9 pp.221、223）。期望：
+  parameter/声明位置也保留 pragma 注释。
+
 ** 测试目录重组（M2 开发任务完成后执行）
 把 `tests/slang-mhdlc` 按编译器功能领域重组成子目录，保留现有 runner：
 `preprocessor/`、`syntax/`、`parameter/`、`infer/`、`control/`、`realproj/`。
@@ -2950,3 +2993,31 @@ regex connrule（95P 副本，外部 design root 仅用于 IB 解析）：
 - 成员访问只解析一级（`bus.req`）；多级链（`bus.frame.sub`）不校验、
   不提供宽度证据，静默返回 unknown。接口信号表为空（IB 解析未覆盖的复杂
   接口体）时跳过成员存在性/modport 方向校验。
+
+* 测试覆盖（2026-12-13～14）：SVUG 可综合语法套件
+
+在 `tests/slang-mhdlc/syntax/svug/` 新增按章节的 SVUG 语法覆盖套件，复刻
+`tests/slang-mhdlc/syntax/autogen/` 的布局与 runner 约定（`run_test.sh`
+编译 `mhdl/*.mhdl`、`Makefile` 复用 `runner_build.mk`、`ip/` 放中性
+SystemVerilog 夹具）。套件覆盖 Synopsys《HDL Compiler for SystemVerilog
+User Guide》U-2022.12-SP3 的 Table 1、第 1–10 章可综合语法点和附录 A 设计
+例子；附录 B 的 unsupported 构造明确排除。README 中有 Table 1、逐章、
+逐小节的覆盖矩阵、SKIP 原因和 out-of-scope 说明。
+
+*** 数字
+
+- 82 个 `.mhdl` 用例：71 passed / 0 failed / 11 skipped。
+- 每章用例：c01=12、c02=2、c03=4、c04=3、c05=6、c06=13、c07=1、
+  c08=27、c09=4、c10=7、appendix A=3。
+- CMake 注册：`tests/slang-mhdlc/CMakeLists.txt` 中 `svug`
+  （`run_test.sh --build`，TIMEOUT 600）。
+- 验证：`ctest -R '^svug$'` 1/1 通过；全量 `ctest` 41/41 通过
+  （139.24 s）。
+
+*** 跳过项
+
+11 个 SKIP 都保留了最小复现和替代覆盖，集中在：未限定 enum 标号被提升为
+输入端口；`always_ff` 多事件控制；interface modport 实际参数/实例端口连接
+被拒绝或丢弃；module body 的 unpacked struct、parameter type 端口、
+变量索引 unpacked MDA 被 oracle 拒绝；声明内 pragma 被丢弃；预定义
+`SYNTHESIS`/`SYSTEMVERILOG` 宏未定义。详见套件 README 的 skip register。
