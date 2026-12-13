@@ -609,7 +609,10 @@ AnnotateMacros = 1 << 5
 
 | 项目 | 结果 |
 |---|---|
-| ctest | 6/6 通过 |
+| ctest | 38/38 通过（2026-12-13，含 wx-compare，150 s） |
+| 单元测试 | 533 用例 / 4,880 断言通过 |
+| autogen 语法套件 | 87 通过 / 0 失败 / 1 跳过 |
+| compare_wx | BOTH_OK 18，WX_ONLY 0，4 个已知非宽度差异 |
 | DWC elaboration | 0 errors |
 | 模块实例 | 1,627 |
 | 模块数/依赖边 | 437 / 719 |
@@ -663,6 +666,10 @@ AnnotateMacros = 1 << 5
   compilation-unit scope 可测，测试覆盖见 `driver/run_test.sh` 的
   `sep_import/sep_qualified/sep_noimport/sep_late` 与
   `[infer][params][package]`。测试目录重组后归入 `parameter/`。
+- [ ] 符号上升范围（`[0:W-1]`）的声明宽度：内部宽度目前沿用下降假设
+  （`2-W`），仅边界检查使用折叠后的 span；补 max/min 宽度表达式后统一。
+- [ ] compare_wx 已知差异收敛：3 个 `ifdef RTL_ASSERTION_ON` 内 assertion
+  代码、1 个 unpacked 数组声明写法（见 `expected_logic.tsv`）。
 
 ** 测试目录重组（M2 开发任务完成后执行）
 把 `tests/slang-mhdlc` 按编译器功能领域重组成子目录，保留现有 runner：
@@ -798,6 +805,16 @@ python3 <repo>/scripts/hierarchy_pyslang.py <src_root> DWC_pcie_ctl.local.f \
         --top pex16_DWC_pcie_ctl --json out/hierarchy.json
 python3 <repo>/scripts/gen_module_dep.py
 python3 <repo>/scripts/gen_module_dep_pruned.py
+#+end_src
+
+** slang-mhdlc 编译器开发与回归
+
+#+begin_src bash
+cmake --build build -j8
+ctest --test-dir build/tests/slang-mhdlc --output-on-failure   # 38 项，含 wx-compare
+./build/tests/slang-mhdlc/mhdlc_tests "[infer][width]"         # 定向标签
+bash tests/slang-mhdlc/syntax/autogen/run_autogen.sh           # 87/0/1
+bash tests/slang-mhdlc/realproj/compare_wx/run_compare_regression.sh
 #+end_src
 
 * 附录：关键源码位置
@@ -2673,3 +2690,144 @@ regex connrule（95P 副本，外部 design root 仅用于 IB 解析）：
 - security/SMMU 语料的 27 个 error 里，`mda-shape-unresolved`/
   `unresolved-width`/`portchk`/`ExpectedExpression` 是编译器后续工作项，
   基线已如实记录，未做任何放宽。
+
+* 开发记录（2026-12-12～13）：手册/BNF、声明保真与 wx 宽度规则
+
+本节补记 12-12 至 12-13 尚未归档的工作：用户手册与 BNF 重写、autogen
+语法套件、声明保真与生成符号内化（4137a65、bbfa23a），以及参照 wx 版
+重做的信号宽度推断规则与 compare_wx 回归。工作树重构见“目录与构建
+（2026-12-13 重构后）”，generate 循环保持与 repeated-driver 计数见 M2-D
+相关章节。
+
+** 用户手册与完整 BNF（2026-12-12，bbf7afc）
+
+- `docs/user_manual/org/metahdl_doc.org` 按当前实现重写：Syntax、
+  Preprocessor、Compiler Usage 三章全量更新；Formal Syntax 收入完整的
+  748 条产生式 BNF（MetaHDL 扩展与所支持的 SystemVerilog 语法）。
+- 导出修复：BNF 的 section/subsection 使用 `*` 级标题并进入 PDF 目录；
+  Formal Syntax 生成 PDF 目录条目；去掉章节间的异常横线。
+- 构建入口仍是 `/mxorgdoc` 工具链（`xelatex`），PDF 与 org 源同在
+  `docs/user_manual/org/`。
+
+** autogen 语法套件
+
+- `tests/slang-mhdlc/syntax/autogen/`（git-ignored）：`mhdl/` 按语法类别
+  生成合法 MetaHDL 源（含所支持的 SV 语法），`inc/` 提供宏头，
+  `coverage_audit.md` 记录与 slang 语法种类的覆盖对照。
+- `run_autogen.sh` 逐文件编译并核对生成 SV：当前
+  `87 passed, 0 failed, 1 skipped`（Verilog 子集 8 passed / 0 failed）。
+- 用途：语法相关改动先跑 autogen 暴露 parse/lower 回归，再跑 ctest 的
+  golden 与 realproj。
+
+** 声明保真与生成符号内化（2026-12-13）
+
+*** 4137a65：声明保真与解析细节
+
+- 生成源保留 net initializer、端口默认值、parameter 类型与 timeunit
+  位置；预定义整数端口不再追加 packed range；包常量不再作为未限定端口
+  导入。
+- 子程序输出目标视为内部信号；修复 switch 值列表、bare connection、
+  宏参数拼接与符号 generate 命名。
+
+*** bbfa23a：FSM/形参与 unpacked 维度
+
+- FSM 状态常量、状态寄存器与状态索引按 legacy 命名规则预注册为
+  compiler-generated non-port：用户引用不会把它们变成端口，也不会重复
+  声明。
+- 非 ANSI 子程序形参保持子程序作用域局部；裸 nonport 占位与其形状声明
+  合并时保留 unpacked 维度。
+- 验证：ctest 38/38；autogen 87 passed / 0 failed / 1 skipped。
+
+** 参照 wx 的宽度推断规则（2026-12-13）
+
+*** wx 语义核对
+
+从 wx 版源码（`wt/wx/mhdlc/src/Expression.hh` 的 `CSymbol::Update`、
+`mparser.y` 的 net/variable 规则）确认，并用 p1–p11 探针逐一实测：
+
+- 有范围的声明锁定宽度：select 的 MSB/索引超出声明 MSB 报 error，窄
+  select 合法；赋值 RHS 比声明宽只告警，实例端口不匹配才是 error。
+- 无范围声明（`logic w;`、`input w;`）不锁宽，可被使用加宽。
+- 未声明 net 由 select 反推宽度：取 `max(select MSB)+1`，LSB 忽略；
+  数值相等时优先保留参数写法，符号表达式原样打印。
+- no driver + no load：legacy 不报；本版按约定降为 warning（信号保留）。
+
+*** 实现
+
+- 参数数值环境：`moduleConstantEnv` 按声明顺序折叠常量 package 绑定与
+  参数默认值（最多 8 轮），只用于宽度比较；生成文本仍用符号表达式。
+- `joinWidth(..., ParamEnv*)` 先 `reduceMaxWithParams`，再按折叠值比较：
+  相等保留参数化操作数，不等取宽者；无法折叠时退回符号 `max`。
+- select 边界：非零 LSB 的范围取 `max(left,right)+1`；声明维度端点经
+  `ParamEnv` 折叠成数值 span，`[0:W-1]` 与 `[W-1:0]` 得到同一区间。
+- 声明形状：`declaredSelectShapesOf` 覆盖一维声明、nonport 自带 packed
+  维度与 named typedef 的 packed selector 层级；select 越界报
+  `mhdl::infer.mda-select-out-of-bounds`。
+- select 证据：带 select 的未声明 net 不再被整条 RHS 加宽；无范围声明只
+  受 select 下界约束，赋值仍可继续加宽。
+- `mhdl::infer.unused-signal` 由 error 降为 warning，诊断码与消息不变。
+- 拼接左值：`{a,b,c} = rhs` 的整条 RHS 宽度不再施加到单个操作数，
+  slang oracle 也不回填这些名字，隐式 net 保持 1 bit（与 wx 一致）。
+
+*** 定向用例（tests/slang-mhdlc/infer/infer_width_test.cpp，[wx]）
+
+| 用例 | 覆盖 |
+|---|---|
+| undeclared assignment selects parameterize and merge by value | 未声明 net 的字面量/参数/表达式 select、按值合并、参数优先 |
+| folded localparams resolve select disagreements | localparam 折叠后消解 select 分歧 |
+| nonzero-LSB part-selects infer the highest index | `[W-1:2]` 取最高索引定宽 |
+| declared widths reject out-of-range selects | 一维/nonport/参数化声明越界报 error，窄 select 合法 |
+| unused declarations warn instead of failing | no driver + no load 只告警 |
+| rangeless declarations widen with their uses | `input p; logic w;` 被使用加宽 |
+| concatenation targets keep each implicit net one bit | 拼接操作数不被整条 RHS 撑宽 |
+
+[wx] 共 7 用例 / 78 断言通过；`[infer][width]` 63 用例 / 837 断言通过。
+
+*** 真实语料与回归（2026-12-13）
+
+- 4 个此前 wx 能编译、本版拒绝的文件全部转为 ok，生成 SV 与 wx 逻辑一致：
+  `sec_key_storage_ctrl`、`sec_key_storage_trans_axis`、
+  `sec_sens_info_ctrl`、`rciep_trans`。原因分布：符号宽度与 wx 数值比较
+  不一致、拼接 RHS 传播把操作数撑宽、非零 LSB select 缺少 MSB 上界、
+  一维显式声明未做越界检查、unused-signal 被当作 error（`rciep_trans`
+  的 multi-driver 一直是 warning）。
+- manifest 更新（仅行为变化行）：
+  - top-integration 95P：28 ok / 22 error → 32 ok / 18 error，4 个仅因
+    unused-signal 报错的文件转 ok；
+  - security-smmu：15 ok / 26 error → 19 ok / 22 error，恰为上述 4 个文件；
+  - DWC real：37 ok / 38 error → 39 ok / 36 error；另 2 个文件仍 error，
+    主错误由 unused-signal 变为真实的 `mhdl::driver.missing-module`。
+- ctest（`ctest --test-dir build/tests/slang-mhdlc`）：38/38 通过（150 s），
+  含 `real-mhdl`、`top-integration`、`security-smmu` 与新增 `wx-compare`。
+- 单测二进制：533 用例 / 4,880 断言通过；autogen：87 passed / 0 failed /
+  1 skipped（Verilog 子集 8/0）。
+
+*** compare_wx 回归
+
+测试基础设施位于 `tests/slang-mhdlc/realproj/compare_wx/`（git-ignored）：
+
+- `run_wx_compare.py`：对 security_smmu 与 dwc 语料共 50 个 `.mhdl` 分别
+  调用 wx 与本版编译器，记录返回码与生成的 SV；`WX_BIN`/`NEW_BIN`/
+  `NAQU_DESIGN`/`WX_COMPARE_OUT` 可用环境变量覆盖，默认输出在
+  `~/tmp/reproj_cmp2`。
+- `compare_logic.py`：比较模块名、端口、声明宽度（仿射参数式先归一化，
+  `W-1-3` 与 `W-1-2-1` 视为同一索引）与语句 token；状态为
+  OK / OK-BE / DIFF / PARSE_FAIL。
+- `run_compare_regression.sh`：基线 `expected_logic.tsv`（18 个 both-ok
+  文件 + 已知差异备注），断言 `WX_ONLY == 0`、both-ok 数量一致、每个文件
+  状态不劣化、无未入基线的文件；缺失 wx 二进制、design 树或构建产物时
+  打印 SKIP 并 exit 0。已注册 ctest `wx-compare`。
+- 当前结果：`TOTAL 50, BOTH_OK 18, WX_ONLY 0, NEW_ONLY 7, BOTH_FAIL 25`；
+  14 个 OK/OK-BE + 4 个已知差异（3 个 `ifdef RTL_ASSERTION_ON` 内
+  assertion 代码差异、1 个 unpacked 数组声明写法差异），
+  `missing=0, drift=0, extra=0`。WX_ONLY 由 4 降为 0。
+
+*** 已知边界与后续
+
+- `[0:W-1]` 这类符号上升范围的声明宽度仍沿用 M1 的下降假设（内部宽度为
+  `2-W` 的符号式），只有边界检查使用折叠后的数值 span；生成范围文本与
+  端到端逻辑不受影响，彻底修复需要显式的 max/min 宽度表达式。
+- compare_wx 的 4 个已知差异均与宽度规则无关，保留在基线中作为后续
+  assertion/unpacked 工作的提醒。
+- NEW_ONLY 7 个文件是 wx 拒绝、本版接受（DWC 缺模块等环境差异），
+  不计入对等性断言。

@@ -52,6 +52,12 @@ PackageConstants collectPackageConstants(
 ParamEnv moduleParamEnv(const ModuleIR& ir,
                         const PackageConstants* externalPackages = nullptr);
 
+/// Constant-value view of @a symbolic: parameters and localparams whose
+/// default expressions fold in declaration order are bound to their numeric
+/// values. Used only for width comparisons; generated text keeps the symbolic
+/// spelling from moduleParamEnv so parameterization survives.
+ParamEnv moduleConstantEnv(const ModuleIR& ir, const ParamEnv& symbolic);
+
 /// Builds the parameter environment of one instantiation.
 ///
 /// Overrides (named `.A(2)`, MetaHDL `A = 2`, and positional) are evaluated in

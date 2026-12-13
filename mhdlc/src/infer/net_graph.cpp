@@ -1527,8 +1527,8 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
       direction = PortDir::Input;
     }
     else {
-      // Declared but never used.
-      result.diagnostics.push_back(Diagnostic::error(
+      // Declared but never used: keep the signal and warn, like a lint.
+      result.diagnostics.push_back(Diagnostic::warning(
           "mhdl::infer.unused-signal",
           "signal '" + name + "' has no driver and no load", decl ? decl->location
                                                                   : SourceLocation()));

@@ -442,6 +442,32 @@ ParamEnv moduleParamEnv(const ModuleIR& ir,
   return result;
 }
 
+ParamEnv moduleConstantEnv(const ModuleIR& ir, const ParamEnv& symbolic) {
+  ParamEnv values;
+  // Names bound to constants by package imports keep their folded values.
+  for (const auto& [name, value] : symbolic.values()) {
+    if (value.constantValue())
+      values.bind(name, value);
+  }
+  // Fold defaults in declaration order. A bounded repeat resolves forward
+  // references while letting a cyclic definition stay unbound.
+  for (int round = 0; round < 8; ++round) {
+    bool changed = false;
+    for (const auto& param : ir.params) {
+      if (!param.defaultValue || values.find(param.name))
+        continue;
+      const WidthExpr folded = evalExpression(*param.defaultValue, values);
+      if (std::optional<int64_t> constant = folded.constantValue()) {
+        values.bind(param.name, WidthExpr::constant(*constant));
+        changed = true;
+      }
+    }
+    if (!changed)
+      break;
+  }
+  return values;
+}
+
 ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
                           const InstanceIR& instance, const ParamEnv& parent,
                           std::vector<Diagnostic>& diagnostics) {

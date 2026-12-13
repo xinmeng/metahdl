@@ -84,7 +84,17 @@ class ParamEnv;
 /// larger one; symbolic values dominate concrete ones, and two distinct
 /// symbolic values join to a canonical `max`. Joining an already joined width
 /// is a structural no-op, so a fixed point terminates.
-WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate);
+WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
+                    const ParamEnv* params = nullptr);
+
+/// True when @a value references a name bound by @a params.
+bool referencesParam(const WidthExpr& value, const ParamEnv& params);
+
+/// Replaces every Max node whose operands have numeric values under @a params
+/// with the operand carrying the largest value. Ties prefer the operand that
+/// references a bound parameter, preserving auto-parameterization. Max nodes
+/// that cannot be evaluated stay in place.
+WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params);
 
 /// One width constraint contributed by an assignment or an instance port.
 ///
@@ -115,6 +125,10 @@ struct WidthConstraint {
   /// the selected width: it is width evidence for an otherwise unconstrained
   /// (undeclared) net only.
   std::optional<WidthExpr> sliceWidth;
+  /// True when the lvalue is a concatenation. Its operands each contribute
+  /// their own width to the assignment, so the whole right-hand side must not
+  /// size any single operand (a legacy implicit net stays one bit).
+  bool concatTarget = false;
   /// Description used in conflict diagnostics; empty means an assignment.
   std::string source;
   /// Lexical scope the right-hand side and the target names belong to. Null
@@ -192,6 +206,11 @@ WidthExpr typeWidth(const slang::syntax::DataTypeSyntax& type, const Scope& scop
 /// Number of packed selectors attached to the final identifier of a named type
 /// (`byte_t [3:0]` -> 1). Zero for every other data type.
 size_t namedTypeSelectorCount(const slang::syntax::DataTypeSyntax& type);
+
+/// Packed selectors attached to a named type reference
+/// (`byte_t [3:0]`), or nullptr when the type carries none.
+const slang::syntax::SyntaxList<slang::syntax::ElementSelectSyntax>*
+namedTypePackedSelectors(const slang::syntax::DataTypeSyntax& type);
 
 /// Resolves every module-body typedef of @a moduleScope into its local type
 /// table and reports `mhdl::infer.unknown-type` for a definition that cannot be

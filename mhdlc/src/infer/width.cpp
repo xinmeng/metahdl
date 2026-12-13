@@ -1,5 +1,7 @@
 #include "mhdlc/infer/width.hh"
 
+#include "mhdlc/infer/params.hh"
+
 #include <algorithm>
 #include <cctype>
 #include <iterator>
@@ -2001,6 +2003,13 @@ size_t namedTypeSelectorCount(const DataTypeSyntax& type) {
   return selectors ? selectors->size() : 0;
 }
 
+const SyntaxList<ElementSelectSyntax>* namedTypePackedSelectors(
+    const DataTypeSyntax& type) {
+  if (type.kind != SyntaxKind::NamedType)
+    return nullptr;
+  return namedTypeSelectors(*type.as<NamedTypeSyntax>().name);
+}
+
 WidthExpr typeWidth(const DataTypeSyntax& type, const Scope& scope,
                     std::vector<Diagnostic>* diagnostics) {
   if (IntegerTypeSyntax::isKind(type.kind) ||
@@ -2524,6 +2533,77 @@ void resolveLocalTypedefs(Scope& moduleScope,
 
 const IbTypeInfo* findLocalTypeInfo(const Scope& scope, std::string_view name) {
   return scope.findLocalTypeInfo(name);
+}
+
+bool referencesParam(const WidthExpr& value, const ParamEnv& params) {
+  if (value.kind == WidthExpr::Kind::Symbol)
+    return params.find(value.name) != nullptr;
+  for (const auto& arg : value.args) {
+    if (referencesParam(arg, params))
+      return true;
+  }
+  return false;
+}
+
+namespace {
+
+void flattenMaxOperands(WidthExpr value, std::vector<WidthExpr>& operands) {
+  if (value.kind == WidthExpr::Kind::Max) {
+    for (auto& arg : value.args)
+      flattenMaxOperands(std::move(arg), operands);
+    return;
+  }
+  operands.push_back(std::move(value));
+}
+
+WidthExpr reduceMaxValue(const WidthExpr& value, const ParamEnv& params) {
+  if (value.args.empty())
+    return value;
+  WidthExpr result = value;
+  for (auto& arg : result.args)
+    arg = reduceMaxValue(arg, params);
+  if (result.kind != WidthExpr::Kind::Max) {
+    // A reduced child may expose a foldable binary node (`(8*(W+1)-1)+1`).
+    switch (result.kind) {
+      case WidthExpr::Kind::Add:
+      case WidthExpr::Kind::Sub:
+      case WidthExpr::Kind::Mul:
+      case WidthExpr::Kind::Div:
+      case WidthExpr::Kind::Mod:
+      case WidthExpr::Kind::Power:
+        if (result.args.size() == 2)
+          return WidthExpr::binary(result.kind, std::move(result.args[0]),
+                                   std::move(result.args[1]));
+        break;
+      default:
+        break;
+    }
+    return result;
+  }
+
+  std::vector<WidthExpr> operands;
+  for (auto& arg : result.args)
+    flattenMaxOperands(std::move(arg), operands);
+  const WidthExpr* best = nullptr;
+  int64_t bestValue = 0;
+  for (const auto& operand : operands) {
+    const std::optional<int64_t> value =
+        params.substitute(operand).constantValue();
+    if (!value)
+      return result;
+    if (!best || *value > bestValue ||
+        (*value == bestValue && referencesParam(operand, params))) {
+      best = &operand;
+      bestValue = *value;
+    }
+  }
+  return best ? *best : result;
+}
+
+} // namespace
+
+WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params) {
+  return reduceMaxValue(value, params);
 }
 
 } // namespace mhdlc::infer

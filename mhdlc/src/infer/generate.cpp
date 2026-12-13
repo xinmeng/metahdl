@@ -352,6 +352,10 @@ void solveLocalWidths(GenerateIterationScope& state,
       }();
       if (rhs.isUnknown())
         continue;
+      // A concatenation lvalue sizes each operand on its own; the whole
+      // right-hand side is not the width of any single target.
+      if (constraint.concatTarget)
+        continue;
       for (const auto& name : constraint.targets) {
         auto it = state.widths.find(name);
         if (it == state.widths.end())
