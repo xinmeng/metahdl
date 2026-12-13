@@ -419,6 +419,7 @@ InferredSignal makeLocalSignal(const DeclIR& decl, GenerateIterationScope& state
   signal.isInterface = decl.isInterface;
   signal.hasInitializer = decl.hasInitializer;
   signal.declKind = decl.kind;
+  signal.compilerGenerated = decl.compilerGenerated;
   signal.unpackedDimsText = decl.unpackedDimsText;
   signal.location = decl.location;
   signal.declaredRangeText = localRangeText(decl, scope);
@@ -679,6 +680,36 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   const TypeResult types = inferNetTypes(local.decls, resolved);
   appendDiagnostics(context.diagnostics, types.diagnostics);
 
+  // FSM blocks of this iteration create state registers, state constants and
+  // integer state indices while lowering. Check the FSM graph before the net
+  // walk, then register those names as fixed-width iteration-local symbols:
+  // user code may read `f_k_cs` / `_IDLE_`, and neither may leak into the
+  // module net graph (which would invent a module port).
+  std::vector<Diagnostic> fsmDiagnostics;
+  std::vector<FsmInfo> localFsms = checkFsms(local, fsmDiagnostics);
+  appendDiagnostics(context.diagnostics, fsmDiagnostics);
+  for (const auto& fsm : localFsms) {
+    if (fsm.name.empty() || fsm.states.empty())
+      continue;
+    const size_t stateWidth = fsm.states.size();
+    const auto addGenerated = [&](const std::string& name, size_t width) {
+      // A declaration in this iteration owns the name; the FSM lowering then
+      // reports the same redefinition the legacy compiler does.
+      if (name.empty() || state->widths.contains(name))
+        return;
+      localScope.addSignal(name, nullptr);
+      state->widths.emplace(name, WidthExpr::constant(width));
+      state->explicitWidths.insert(name);
+      context.generatedNames.insert(name);
+    };
+    addGenerated(fsm.name + "_cs", stateWidth);
+    addGenerated(fsm.name + "_ns", stateWidth);
+    for (const auto& state : fsm.states) {
+      addGenerated(state.name, stateWidth);
+      addGenerated("_" + state.name + "_", 32);
+    }
+  }
+
   NetGraph localGraph;
   collectNetGraph(local, resolved, localGraph, context.onAssignment,
                   context.onSelectChain);
@@ -841,9 +872,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     entry.instances.push_back(
         makeLocalInstance(instance, node, iteration, subst));
   }
-  std::vector<Diagnostic> fsmDiagnostics;
-  entry.fsms = checkFsms(local, fsmDiagnostics);
-  appendDiagnostics(context.diagnostics, fsmDiagnostics);
+  entry.fsms = std::move(localFsms);
   for (auto& fsm : entry.fsms) {
     fsm.generateNode = &node;
     fsm.generateIteration = static_cast<int64_t>(iteration);

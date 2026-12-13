@@ -1167,6 +1167,11 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
                            std::vector<Diagnostic>& diagnostics) {
   if (decl.isInterface)
     return WidthExpr::unknown();
+  // Compiler-generated FSM symbols are declared by the FSM lowering with a
+  // fixed width: one bit per state for the state constants/registers, 32 for
+  // the integer state indices.
+  if (decl.compilerGenerated && decl.generatedWidth > 0)
+    return WidthExpr::constant(decl.generatedWidth);
   if (decl.packedDimensions && !decl.packedDimensions->empty())
     return packedDimensionsWidth(*decl.packedDimensions, scope, &diagnostics);
   if (!decl.type)
@@ -1667,6 +1672,16 @@ std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir)
         break;
     }
   }
+  // Compiler-generated FSM symbols are declared by lowering, so they have no
+  // source member of their own. The oracle body must still declare them:
+  // user code inside a procedural block may read `ctrl_fsm_cs`/`_RUN_`, and an
+  // undeclared identifier there fails the whole oracle query.
+  for (const auto& decl : ir.decls) {
+    if (!decl.compilerGenerated || decl.generatedWidth == 0)
+      continue;
+    body += "  logic [" + std::to_string(decl.generatedWidth - 1) + ":0] " +
+            decl.name + ";\n";
+  }
   return preamble + body;
 }
 
@@ -1693,6 +1708,55 @@ std::vector<TentativeDecl> tentativeDeclarations(
   std::sort(result.begin(), result.end(),
             [](const TentativeDecl& a, const TentativeDecl& b) { return a.name < b.name; });
   return result;
+}
+
+/// Registers the names an `fsm` / `fsm_nc` block makes available to user code.
+///
+/// Lowering emits the one-hot state constants, their integer indices and the
+/// `<fsm>_cs` / `<fsm>_ns` state registers itself (lower_fsm.cpp), so these
+/// names are compiler-generated internal symbols by construction. They are
+/// registered before the net-graph walk and the width table: a user reference
+/// such as `ctrl_fsm_cs[_RUN_]` then resolves as an internal signal instead of
+/// inventing an input port, and each symbol carries the fixed width the
+/// lowering will declare. The synthetic entries are marked
+/// @c compilerGenerated so the declaration section never emits them twice.
+void registerFsmGeneratedSymbols(ModuleIR& ir, const std::vector<FsmInfo>& fsms) {
+  const auto add = [&ir](const std::string& name, size_t width,
+                         slang::SourceLocation location) {
+    if (name.empty())
+      return;
+    // A user declaration of the same name owns the storage decision; the FSM
+    // emitter still prints its own declaration, exactly like the legacy
+    // compiler's symbol table would report the redefinition.
+    if (ir.moduleScope->hasSignal(name) || ir.moduleScope->hasParam(name) ||
+        ir.moduleScope->hasSubroutine(name))
+      return;
+    DeclIR decl;
+    decl.kind = DeclIR::Kind::NonPort;
+    decl.name = name;
+    decl.hasExplicitDirection = true;
+    decl.direction = PortDir::NonPort;
+    decl.compilerGenerated = true;
+    decl.generatedWidth = width;
+    decl.location = location;
+    ir.decls.push_back(std::move(decl));
+    // Registering the name in the module scope keeps width and generate-name
+    // resolution on the "known module-level symbol" path.
+    ir.moduleScope->addSignal(name, nullptr);
+  };
+
+  for (const auto& fsm : fsms) {
+    if (fsm.name.empty() || fsm.states.empty())
+      continue;
+    const size_t stateWidth = fsm.states.size();
+    add(fsm.name + "_cs", stateWidth, fsm.location);
+    add(fsm.name + "_ns", stateWidth, fsm.location);
+    for (const auto& state : fsm.states) {
+      add(state.name, stateWidth, state.location);
+      // `_<state>_` is a `const int` state index in SystemVerilog output.
+      add("_" + state.name + "_", 32, state.location);
+    }
+  }
 }
 
 } // namespace
@@ -1819,6 +1883,11 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   result.portCheck = controlFlag(result.ir, "portchk", false);
 
   result.fsms = checkFsms(result.ir, result.diagnostics);
+
+  // FSM state registers, state constants and state indices are created by the
+  // compiler while lowering. Register them before the net graph so a user
+  // reference to one (`ctrl_fsm_cs[_RUN_]`, `fsm_ns`) never turns into a port.
+  registerFsmGeneratedSymbols(result.ir, result.fsms);
 
   // Parameter environment and width lookup are installed before any typed
   // declaration is resolved: module-body typedef dimensions fold through the
@@ -2005,8 +2074,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     auto [it, inserted] = widths.emplace(decl.name, width);
     if (!inserted && it->second.isUnknown() && !width.isUnknown())
       it->second = width;
-    if ((decl.type || (decl.packedDimensions && !decl.packedDimensions->empty())) &&
-        !decl.isInterface)
+    if (decl.compilerGenerated ||
+        ((decl.type || (decl.packedDimensions && !decl.packedDimensions->empty())) &&
+         !decl.isInterface))
       explicitWidths.insert(decl.name);
   }
 
@@ -2509,6 +2579,12 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   for (const auto& [name, direction] : directions.directions) {
     const DeclIR* decl = directionDecl(result.ir, name);
     const NetGraph::Node* node = graph.find(name);
+    // A compiler-generated FSM symbol is not a user-visible signal: it only
+    // appears in the signal table when user code actually references it (the
+    // net graph then has a node), and lowering always prints its declaration
+    // from the FSM construct.
+    if (decl && decl->compilerGenerated && !node)
+      continue;
 
     InferredSignal signal;
     signal.name = name;
@@ -2520,6 +2596,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     if (decl) {
       signal.declKind = decl->kind;
       signal.unpackedDimsText = decl->unpackedDimsText;
+      signal.compilerGenerated = decl->compilerGenerated;
     }
     signal.location = signalLocation(decl, node);
     if (auto typeIt = typeResult.types.find(name); typeIt != typeResult.types.end()) {

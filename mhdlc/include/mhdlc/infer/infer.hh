@@ -82,6 +82,11 @@ struct InferredSignal {
   /// typed declarations keep theirs). Implicit nets have no DeclIR and keep
   /// @c DeclIR::Kind::Data.
   DeclIR::Kind declKind = DeclIR::Kind::Data;
+  /// True when the signal is a compiler-created FSM symbol (state register,
+  /// state constant or state index). Such a signal is always internal and its
+  /// declaration is emitted by the FSM lowering, not by the declaration
+  /// section.
+  bool compilerGenerated = false;
   /// True when the signal carries a named or inline struct/union/enum type.
   bool isTyped = false;
   /// True when a typed internal signal must be declared as a net

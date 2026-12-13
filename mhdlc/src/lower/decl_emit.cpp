@@ -354,6 +354,11 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   for (const auto& signal : inferred.signals) {
     if (signal.direction != mhdlc::PortDir::NonPort)
       continue;
+    // Compiler-generated symbols (FSM state registers, state constants and
+    // state indices) are printed by the construct that owns them; emitting
+    // them here would duplicate the declarations.
+    if (signal.compilerGenerated)
+      continue;
     // A pass-through declaration stays inside its generate construct, which
     // the body loop prints verbatim; synthesizing it here would duplicate it
     // (and move it out of its generate scope).

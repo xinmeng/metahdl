@@ -263,6 +263,17 @@ struct DeclIR {
   /// section. It still takes part in inference (net graph, widths), which is
   /// how M1 derived the pass-through generate edges.
   bool inGenerate = false;
+  /// True for a name the compiler creates while lowering a construct: the
+  /// state registers `<fsm>_cs` / `<fsm>_ns`, every one-hot state constant and
+  /// every state index `_<state>_`. These symbols are internal by
+  /// construction, so direction inference must never turn a user reference to
+  /// one into a port, and lowering must not synthesize another declaration
+  /// because the FSM emitter already prints them.
+  bool compilerGenerated = false;
+  /// Bit width of a compiler-generated symbol (the one-hot state width for
+  /// state constants and registers, 32 for the integer state indices); 0 when
+  /// no fixed width is known.
+  size_t generatedWidth = 0;
   slang::SourceLocation location;
 };
 

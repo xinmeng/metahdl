@@ -360,6 +360,8 @@ struct GenerateEmitter::Impl {
         continue;
       if (signal.direction != mhdlc::PortDir::NonPort)
         continue;
+      if (signal.compilerGenerated)
+        continue;
       entries.push_back(
           LocalEntry{signal.name,
                      DeclEntry{mapGeneratedName(ctx, signal.name),

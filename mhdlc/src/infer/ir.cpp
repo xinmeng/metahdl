@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <utility>
 
 #include "mhdlc/lower/lower_internal.hh"
@@ -759,6 +760,77 @@ void addControl(ModuleIR& ir, const MetaHDLControlStatementSyntax& stmt, size_t 
   ir.controls.push_back(std::move(control));
 }
 
+/// Coalesces a bare `nonport name;` placeholder with a plain data/net
+/// declaration of the same name.
+///
+/// `nonport` only fixes the direction: it carries no type, packed range or
+/// unpacked dimensions. A following (or preceding) `wire [7:0] name [3:0];`
+/// supplies the storage shape. Keeping both entries would make direction
+/// inference select the bare placeholder and drop the array dimensions, so the
+/// placeholder adopts the shape declaration and the shape entry is removed.
+/// Initialized declarations and instances are never merged: lowering prints
+/// their original member verbatim and the net-graph walk needs the entry.
+void mergeNonPortDeclarations(std::vector<DeclIR>& decls,
+                              const std::vector<InstanceIR>& instances) {
+  if (decls.empty())
+    return;
+  std::set<const MemberSyntax*> instanceMembers;
+  for (const auto& instance : instances) {
+    if (instance.declaration)
+      instanceMembers.insert(instance.declaration);
+  }
+
+  std::vector<bool> merged(decls.size(), false);
+  for (size_t i = 0; i < decls.size(); ++i) {
+    DeclIR& placeholder = decls[i];
+    if (merged[i] || placeholder.kind != DeclIR::Kind::NonPort)
+      continue;
+    if (placeholder.type ||
+        (placeholder.packedDimensions && !placeholder.packedDimensions->empty()))
+      continue;
+    for (size_t j = 0; j < decls.size(); ++j) {
+      if (i == j || merged[j])
+        continue;
+      const DeclIR& shape = decls[j];
+      if (shape.name != placeholder.name ||
+          shape.inGenerate != placeholder.inGenerate || shape.isPort ||
+          shape.hasExplicitDirection || shape.hasInitializer ||
+          shape.isInterface)
+        continue;
+      if (!shape.type &&
+          !(shape.packedDimensions && !shape.packedDimensions->empty()))
+        continue;
+      if (shape.member && instanceMembers.contains(shape.member))
+        continue;
+      // The placeholder keeps its name, direction and source location; every
+      // shape field comes from the declaration that spells it out.
+      placeholder.type = shape.type;
+      placeholder.packedDimensions = shape.packedDimensions;
+      placeholder.unpackedDimsText = shape.unpackedDimsText;
+      placeholder.declarator = shape.declarator;
+      placeholder.isTyped = shape.isTyped;
+      placeholder.typeName = shape.typeName;
+      placeholder.typePackage = shape.typePackage;
+      placeholder.typeText = shape.typeText;
+      placeholder.typeKind = shape.typeKind;
+      placeholder.typeResolved = shape.typeResolved;
+      placeholder.typeWidthExpr = shape.typeWidthExpr;
+      placeholder.typeWidthUnknown = shape.typeWidthUnknown;
+      merged[j] = true;
+      break;
+    }
+  }
+  if (std::find(merged.begin(), merged.end(), true) == merged.end())
+    return;
+  std::vector<DeclIR> kept;
+  kept.reserve(decls.size());
+  for (size_t i = 0; i < decls.size(); ++i) {
+    if (!merged[i])
+      kept.push_back(std::move(decls[i]));
+  }
+  decls = std::move(kept);
+}
+
 template<typename TList>
 void collectDirectLocals(const TList& items, Scope& scope) {
   for (auto* item : items) {
@@ -778,6 +850,19 @@ void collectDirectLocals(const TList& items, Scope& scope) {
         for (auto* declarator : decl.declarators) {
           if (declarator && !declarator->name.isMissing())
             scope.addLocal(std::string(declarator->name.valueText()), decl.type);
+        }
+        break;
+      }
+      case SyntaxKind::PortDeclaration: {
+        // A non-ANSI function/task argument (`input [31:0] value;` in the
+        // body) is a PortDeclarationSyntax, not a DataDeclarationSyntax. It is
+        // local to the subroutine body exactly like an ANSI argument, so it
+        // must never be inferred as a module signal or port.
+        auto& decl = item->template as<PortDeclarationSyntax>();
+        const DataTypeSyntax* type = headerDataType(*decl.header);
+        for (auto* declarator : decl.declarators) {
+          if (declarator && !declarator->name.isMissing())
+            scope.addLocal(std::string(declarator->name.valueText()), type);
         }
         break;
       }
@@ -1313,6 +1398,11 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
     ir.blocks.push_back(std::move(block));
   }
 
+  // `nonport` only supplies the direction; fold the matching data/net
+  // declaration into it so the signal keeps its packed range and unpacked
+  // dimensions (see mergeNonPortDeclarations).
+  mergeNonPortDeclarations(ir.decls, ir.instances);
+
   return ir;
 }
 
@@ -1518,6 +1608,10 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db,
         break;
     }
   }
+  // A generate-local `nonport` placeholder and its shape declaration merge
+  // exactly like module-body declarations do; the iteration scope then owns a
+  // single signal with the declared dimensions.
+  mergeNonPortDeclarations(scope.decls, scope.instances);
 }
 
 namespace {
