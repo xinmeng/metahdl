@@ -739,13 +739,18 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                 "' has no resolved connection data; inferModule must run first",
             member->getFirstToken().location()});
       }
-      std::string body;
-      appendLineDirective(body, ctx, member->getFirstToken().location());
-      appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index], ctx);
-      appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
-      firstChunk = false;
-      needLineDirective = true;
-      continue;
+      // An instance array keeps its source form: inference already resolved
+      // its connections (enclosing ports are inferred), and lowering must not
+      // expand it into a scalar instance.
+      if (!isInstanceArray(inferred.instances[*index])) {
+        std::string body;
+        appendLineDirective(body, ctx, member->getFirstToken().location());
+        appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index], ctx);
+        appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
+        firstChunk = false;
+        needLineDirective = true;
+        continue;
+      }
     }
 
     if (member->kind == slang::syntax::SyntaxKind::MetaHDLFFStatement) {

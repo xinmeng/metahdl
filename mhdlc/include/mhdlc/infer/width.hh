@@ -120,6 +120,12 @@ struct WidthConstraint {
   std::optional<std::vector<WidthExpr>> lhsSelectedShape;
   /// Set for constraints whose width is already known (instance ports).
   std::optional<WidthExpr> fixed;
+  /// Packed shape of an instance port with multiple packed dimensions (MDA):
+  /// one width per dimension plus the canonical range text (`3:0][4:0`). An
+  /// undeclared connected net keeps this structure for its declaration
+  /// instead of flattening to a vector of the same total width.
+  std::optional<std::vector<WidthExpr>> shape;
+  std::string shapeText;
   /// Selected width of an explicit connection slice, e.g. `.o1(net[10:0])`.
   /// Unlike @c fixed it never constrains a declared or select-shape base net to
   /// the selected width: it is width evidence for an otherwise unconstrained

@@ -247,6 +247,11 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
                          std::string_view instanceName, const EmitContext& ctx,
                          int indent = 3);
 
+/// True when @a instance is a SystemVerilog instance array
+/// (`modc u[1:0] (...)`). Its connections are resolved so enclosing ports are
+/// inferred, but lowering prints the original member to keep the array form.
+bool isInstanceArray(const infer::InferredInstance& instance);
+
 /// Emits the active generate constructs of one module (M2 A3).
 ///
 /// Inference produced `InferredModule::generates` in pre-order: an outer loop

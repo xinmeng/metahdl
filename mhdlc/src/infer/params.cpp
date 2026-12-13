@@ -599,4 +599,46 @@ WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params)
   return width;
 }
 
+std::optional<InstancePortShape> instancePortShape(const mhdlc::PortInfo& port,
+                                                   const ParamEnv& params) {
+  if (port.widthUnknown || port.widthExpr.empty())
+    return std::nullopt;
+  // A single packed dimension is already spelled by the flat width range;
+  // only a multi-dimensional packed (MDA) port needs a per-dimension shape.
+  if (port.widthExpr.find("][") == std::string::npos)
+    return std::nullopt;
+
+  InstancePortShape shape;
+  size_t start = 0;
+  while (true) {
+    const size_t separator = port.widthExpr.find("][", start);
+    const size_t end =
+        separator == std::string::npos ? port.widthExpr.size() : separator;
+    WidthExpr width =
+        evalRangeText(std::string_view(port.widthExpr).substr(start, end - start),
+                      params);
+    if (width.isUnknown() || width.containsMax())
+      return std::nullopt;
+    width = params.substitute(width);
+    if (containsUnboundSymbol(width, params))
+      return std::nullopt;
+    std::string range = widthRangeText(width);
+    if (range.empty()) {
+      // widthRangeText spells a 1-bit width as an empty range; an MDA
+      // dimension still needs its `[0:0]`.
+      if (!(width.isConstant() && width.value == 1))
+        return std::nullopt;
+      range = "0:0";
+    }
+    if (!shape.text.empty())
+      shape.text += "][";
+    shape.text += range;
+    shape.dims.push_back(std::move(width));
+    if (separator == std::string::npos)
+      break;
+    start = separator + 2;
+  }
+  return shape;
+}
+
 } // namespace mhdlc::infer

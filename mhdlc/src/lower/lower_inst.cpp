@@ -183,6 +183,10 @@ void appendInterfaceInstance(std::string& out,
   appendLine(out, kModuleIndent, text);
 }
 
+bool isInstanceArray(const infer::InferredInstance& instance) {
+  return instance.syntax && !instance.syntax->arrayDims.empty();
+}
+
 void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
                          std::string_view instanceName, const EmitContext& ctx,
                          int indent) {

@@ -333,6 +333,14 @@ bool Parser::isMetaHDLInstantiation() {
     if (peek(index).kind == TokenKind::Identifier) {
         hasInstanceName = true;
         index++;
+
+        // Instance array dimensions: `modc u[1:0][2:0] (...)`.
+        while (peek(index).kind == TokenKind::OpenBracket) {
+            index++;
+            if (!scanTypePart<isNotInType>(index, TokenKind::OpenBracket,
+                                           TokenKind::CloseBracket))
+                return false;
+        }
     }
 
     // An explicit connection list always means an instantiation.
@@ -432,6 +440,11 @@ MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
     if (peek(TokenKind::Identifier))
         instanceName = consume();
 
+    // SystemVerilog instance array dimensions stay attached to the instance
+    // name (`modc u[1:0][2:0] (...)`); connections resolve exactly like a
+    // scalar instance, and lowering keeps the array form.
+    auto arrayDims = parseDimensionList();
+
     Token openParen;
     Token closeParen;
     SeparatedSyntaxList<MetaHDLInstanceItemSyntax> items;
@@ -504,8 +517,8 @@ MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
     }
 
     auto semi = expect(TokenKind::Semicolon);
-    return factory.metaHDLInstance(attributes, moduleName, parameters, instanceName, openParen,
-                                   items, closeParen, semi);
+    return factory.metaHDLInstance(attributes, moduleName, parameters, instanceName,
+                                   arrayDims, openParen, items, closeParen, semi);
 }
 
 namespace {

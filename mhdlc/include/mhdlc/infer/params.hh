@@ -91,4 +91,22 @@ std::optional<std::string> interfaceArrayRange(std::string_view rangeText,
 /// symbolically so parameter names are preserved.
 WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params);
 
+/// Per-dimension packed shape of an instance port with multiple packed
+/// dimensions (MDA): one bit width per dimension plus the canonical range
+/// text joined by `][` (`[A-1:0][4:0]` -> {A, 5}, `3:0][4:0`).
+struct InstancePortShape {
+  std::vector<WidthExpr> dims;
+  std::string text;
+};
+
+/// Packed shape of a multi-dimensional packed instance port, folded through
+/// @a params.
+///
+/// Returns nullopt for scalar ports (their flat range already spells the
+/// single dimension), ports whose width is unknown, and dimensions that do
+/// not fold to a spellable range. The product of @a dims equals the port's
+/// flat bit width.
+std::optional<InstancePortShape> instancePortShape(const mhdlc::PortInfo& port,
+                                                   const ParamEnv& params);
+
 } // namespace mhdlc::infer

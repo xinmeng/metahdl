@@ -44,6 +44,9 @@ public:
   /// whether or not the link has a constant value.
   bool owns(std::string_view name) const;
 
+  /// True when @a genvar names one link of this chain.
+  bool declares(std::string_view genvar) const;
+
   /// True when this chain is empty.
   bool empty() const { return !link_; }
   /// Genvar of the innermost link; empty for an empty chain.

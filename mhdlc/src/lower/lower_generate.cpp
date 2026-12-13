@@ -789,6 +789,12 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
         appendMember(out, *member.syntax, indent, ctx);
         return;
       }
+      if (isInstanceArray(*instance)) {
+        // Instance arrays keep their source form; inference already resolved
+        // the connections and inferred enclosing ports.
+        appendMember(out, *member.syntax, indent, ctx);
+        return;
+      }
       std::string body;
       appendLineDirective(body, ctx, instance->location);
       appendInstanceBlock(body, *instance,

@@ -406,6 +406,18 @@ std::string localRangeText(const DeclIR& decl, const Scope& scope) {
   return {};
 }
 
+/// True when @a value references any genvar of @a subst. Such a width can only
+/// be spelled inside the iteration block.
+bool referencesGenvar(const WidthExpr& value, const GenerateSubst& subst) {
+  if (value.kind == WidthExpr::Kind::Symbol)
+    return subst.declares(value.name);
+  for (const auto& argument : value.args) {
+    if (referencesGenvar(argument, subst))
+      return true;
+  }
+  return false;
+}
+
 InferredSignal makeLocalSignal(const DeclIR& decl, GenerateIterationScope& state,
                                const Scope& scope, const TypeResult& types,
                                const NetGraph& graph,
@@ -585,6 +597,9 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     implicitLocals.emplace(name, location);
   };
 
+  // An undeclared ff target is per-iteration storage: the instance-connection
+  // promotion below must never lift it into the enclosing module.
+  std::set<std::string> ffTargetNames;
   if (!subst.empty()) {
     for (const BlockIR& block : branch.blocks) {
       if (block.kind != BlockIR::Kind::FF || !block.syntax)
@@ -599,6 +614,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
         // An ff target that is neither declared in the block nor visible in an
         // enclosing scope is iteration-local storage, whatever its spelling.
         addImplicitLocal(base, item->target->getFirstToken().location());
+        ffTargetNames.insert(base);
       }
     }
   }
@@ -650,14 +666,18 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   const std::vector<ResolvedInstance> resolved =
       resolveInstances(local, context.db, context.diagnostics);
   // A loop iteration owns a separate scope, so an undeclared connection net
-  // belongs to that iteration and must not become a module-level net. A
-  // selected if/case outside a loop is a single instance: keep the historical
-  // behavior where its undeclared connections infer enclosing module ports.
+  // starts out as iteration-local storage. It defaults to the enclosing
+  // module once the local width solve below proves that its width can be
+  // spelled there; only a genvar-dependent width keeps it block-local. A
+  // selected if/case outside a loop is a single instance, so its undeclared
+  // connections always infer enclosing module ports.
+  std::set<std::string> connectionNets;
   if (!subst.empty()) {
     for (const ResolvedInstance& instance : resolved) {
       for (const InstanceConnection& connection : instance.connections) {
         if (connection.netName.empty() || connection.isInterface)
           continue;
+        connectionNets.insert(connection.netName);
         addImplicitLocal(connection.netName, connection.location);
       }
     }
@@ -719,8 +739,52 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
                   context.onSelectChain);
   const size_t constraintEnd = context.constraints.size();
 
+  solveLocalWidths(*state, context.constraints, constraintBegin, constraintEnd,
+                   context.diagnostics);
+  // A local net with no width evidence keeps the legacy 1-bit default, exactly
+  // like a module-level untyped nonport. Explicit declarations keep their
+  // (possibly unresolved) declared width.
+  for (auto& [name, width] : state->widths) {
+    if (width.isUnknown() && !state->explicitWidths.contains(name))
+      width = WidthExpr::constant(1);
+  }
+
+  // Promote an inferred connection net to the enclosing module when its
+  // width and packed shape do not use an enclosing genvar and the net is not
+  // per-iteration storage (an ff target): the module graph then lifts it to a
+  // port by direction. A genvar-dependent width (`out_k` of a parameterized
+  // instance) cannot be spelled outside the block, so that net keeps its
+  // iteration-local declaration.
+  for (const auto& name : connectionNets) {
+    if (!implicitLocals.contains(name) || ffTargetNames.contains(name))
+      continue;
+    bool genvarBound = false;
+    if (auto width = state->widths.find(name); width != state->widths.end())
+      genvarBound = referencesGenvar(width->second, subst);
+    for (size_t index = constraintBegin;
+         !genvarBound && index < context.constraints.size(); ++index) {
+      const WidthConstraint& constraint = context.constraints[index];
+      if (!constraint.shape)
+        continue;
+      if (std::find(constraint.targets.begin(), constraint.targets.end(),
+                    name) == constraint.targets.end())
+        continue;
+      for (const auto& dimension : *constraint.shape) {
+        if (referencesGenvar(dimension, subst)) {
+          genvarBound = true;
+          break;
+        }
+      }
+    }
+    if (genvarBound)
+      continue;
+    implicitLocals.erase(name);
+    context.generatedNames.erase(name);
+  }
+
   // Local names are per iteration and must not leak into the module graph;
-  // outer names (module signals or implicit module nets) keep their edges.
+  // outer names (module signals or implicit module nets) keep their edges,
+  // and so do promoted connection nets.
   for (const auto& [name, graphNode] : localGraph.nodes()) {
     if (context.generatedNames.contains(name))
       continue;
@@ -820,16 +884,6 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
       localProceduralSites.insert(subroutine.syntax);
       context.proceduralSites.push_back(subroutine.syntax);
     }
-  }
-
-  solveLocalWidths(*state, context.constraints, constraintBegin, constraintEnd,
-                   context.diagnostics);
-  // A local net with no width evidence keeps the legacy 1-bit default, exactly
-  // like a module-level untyped nonport. Explicit declarations keep their
-  // (possibly unresolved) declared width.
-  for (auto& [name, width] : state->widths) {
-    if (width.isUnknown() && !state->explicitWidths.contains(name))
-      width = WidthExpr::constant(1);
   }
 
   InferredGenerate entry;
@@ -1162,6 +1216,14 @@ std::string GenerateSubst::mapNetName(std::string_view name) const {
 bool GenerateSubst::owns(std::string_view name) const {
   for (const Link* link = link_.get(); link; link = link->parent.get()) {
     if (isConstantName(name, link->genvar))
+      return true;
+  }
+  return false;
+}
+
+bool GenerateSubst::declares(std::string_view genvar) const {
+  for (const Link* link = link_.get(); link; link = link->parent.get()) {
+    if (link->genvar == genvar)
       return true;
   }
   return false;

@@ -2172,6 +2172,7 @@ std::vector<WidthConstraint> instanceWidthConstraints(
         continue;
 
       WidthExpr width;
+      std::optional<InstancePortShape> portShape;
       if (connection.explicitSlice) {
         if (!connection.expr)
           continue;
@@ -2207,6 +2208,15 @@ std::vector<WidthConstraint> instanceWidthConstraints(
           }
           continue;
         }
+        // A multi-dimensional packed port keeps its per-dimension shape on
+        // the connected net; the flat width is the product of its dimensions.
+        portShape = instancePortShape(*port, instanceParams);
+        if (portShape) {
+          WidthExpr total = WidthExpr::constant(1);
+          for (const auto& dimension : portShape->dims)
+            total = WidthExpr::mul(std::move(total), dimension);
+          width = std::move(total);
+        }
       }
       else {
         continue;
@@ -2216,10 +2226,16 @@ std::vector<WidthConstraint> instanceWidthConstraints(
 
       WidthConstraint constraint;
       constraint.targets.push_back(connection.netName);
-      if (connection.explicitSlice)
+      if (connection.explicitSlice) {
         constraint.sliceWidth = std::move(width);
-      else
+      }
+      else {
         constraint.fixed = std::move(width);
+        if (portShape) {
+          constraint.shape = std::move(portShape->dims);
+          constraint.shapeText = std::move(portShape->text);
+        }
+      }
       constraint.source = "instance port '" + connection.portName + "'";
       constraint.scope = &scope;
       constraint.location = connection.location;
@@ -2623,6 +2639,29 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       continue;
     inferredShapes.emplace(name, std::move(shape));
     inferredShapeTexts.emplace(name, std::move(shapeRangeText));
+  }
+
+  // An instance connection to a multi-dimensional packed (MDA) port carries
+  // the child port's per-dimension shape. An undeclared net with no select
+  // evidence of its own keeps that structure for its declaration instead of
+  // flattening to a vector of the same total width. Select evidence wins: it
+  // is the structure the parent's own uses demand, and the Phase A conflict
+  // checks compare it with the instance port width.
+  for (const auto& constraint : constraints) {
+    if (!constraint.shape)
+      continue;
+    for (const auto& name : constraint.targets) {
+      auto widthIt = widths.find(name);
+      if (widthIt == widths.end() || explicitWidths.contains(name) ||
+          selectEvidence.contains(name) || inferredShapes.contains(name))
+        continue;
+      WidthExpr total = WidthExpr::constant(1);
+      for (const auto& dimension : *constraint.shape)
+        total = WidthExpr::mul(std::move(total), dimension);
+      widthIt->second = std::move(total);
+      inferredShapes.emplace(name, *constraint.shape);
+      inferredShapeTexts.emplace(name, constraint.shapeText);
+    }
   }
 
   // An MDA lvalue contributes the selected slice width to conflict checks.
