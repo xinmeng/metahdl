@@ -629,6 +629,60 @@ std::string sameLineTrailingComment(const slang::parsing::Token& token) {
   return result;
 }
 
+/// Length of the source line remainder that a consumed member left at the
+/// start of the next member's leading trivia: optional horizontal whitespace
+/// followed by one line break. Own-line content (a trailing comment) is kept.
+size_t skippedLineTerminatorLength(std::string_view raw) {
+  size_t i = 0;
+  while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t'))
+    ++i;
+  if (i < raw.size() && raw[i] == '\n')
+    return i + 1;
+  if (i + 1 < raw.size() && raw[i] == '\r' && raw[i + 1] == '\n')
+    return i + 2;
+  if (i < raw.size() && raw[i] == '\r')
+    return i + 1;
+  return 0;
+}
+
+/// Leading trivia of a consumed declaration/control member. When the previous
+/// member was also consumed, drop the line break that terminated it. The
+/// dropped member's own line indentation is removed, while comments and blank
+/// lines before the declaration survive at its source slot.
+std::string preservedLeadingTrivia(const slang::parsing::Token& token,
+                                   bool previousSkipped) {
+  std::string raw = leadingTriviaText(token);
+  if (previousSkipped)
+    raw.erase(0, skippedLineTerminatorLength(raw));
+  size_t end = raw.size();
+  while (end > 0 && (raw[end - 1] == ' ' || raw[end - 1] == '\t'))
+    --end;
+  raw.resize(end);
+  return raw;
+}
+
+/// Hoisted constructs are printed together with their own leading trivia
+/// elsewhere; preserving the same trivia in the body would duplicate it.
+/// Type parameters are reprinted from their original member text.
+bool consumedMemberKeepsLeadingTrivia(const slang::syntax::MemberSyntax& member) {
+  using slang::syntax::SyntaxKind;
+  switch (member.kind) {
+    case SyntaxKind::PackageDeclaration:
+    case SyntaxKind::PackageImportDeclaration:
+    case SyntaxKind::TimeUnitsDeclaration:
+    case SyntaxKind::TypedefDeclaration:
+    case SyntaxKind::ForwardTypedefDeclaration:
+      return false;
+    case SyntaxKind::ParameterDeclarationStatement: {
+      auto& statement = member.as<slang::syntax::ParameterDeclarationStatementSyntax>();
+      return !statement.parameter ||
+             statement.parameter->kind != SyntaxKind::TypeParameterDeclaration;
+    }
+    default:
+      return true;
+  }
+}
+
 void appendLeadingComments(std::string& out, int indent,
                            const slang::parsing::Token& token, bool skipFirstLine) {
   bool onFirstLine = skipFirstLine;
@@ -819,6 +873,10 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
 
   size_t fallbackOrder = 0;
   bool firstChunk = true;
+  // A consumed member removes its source line from the body; the following
+  // member's leading trivia starts with that line's terminator, which must not
+  // become an extra blank line.
+  bool previousWasSkipped = false;
   // The declaration section is synthesized, so the first body chunk needs a
   // fresh anchor; after every synthesized block the next verbatim member does
   // too. Consecutive verbatim members stay contiguous in the source, so one
@@ -837,8 +895,11 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
 
     const infer::InferredInterfaceInstance& first = inferred.interfaceInstances.front();
     std::string leading;
-    if (first.syntax)
+    if (first.syntax) {
       leading = leadingTriviaText(first.syntax->getFirstToken());
+      if (previousWasSkipped)
+        leading.erase(0, skippedLineTerminatorLength(leading));
+    }
     if (firstChunk)
       leading = std::string(stripLeadingNewlines(leading));
 
@@ -861,6 +922,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     appendSynthesizedChunk(out, leading, std::move(body), firstChunk);
     firstChunk = false;
     needLineDirective = true;
+    previousWasSkipped = false;
   };
 
   for (const auto* member : unit.members) {
@@ -870,11 +932,22 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     if (includedMember(*member, ctx))
       continue;
     if (isSynthesizedMemberImpl(*member, inferred.ir)) {
-      // A trailing comment after the previous output chunk is carried by this
-      // consumed member's leading trivia. Attach it instead of dropping it
-      // (e.g. `assign a = b; // note` followed by a declaration or `metahdl`).
-      if (!firstChunk)
+      if (consumedMemberKeepsLeadingTrivia(*member)) {
+        std::string leading =
+            preservedLeadingTrivia(member->getFirstToken(), previousWasSkipped);
+        if (firstChunk)
+          leading = std::string(stripLeadingNewlines(leading));
+        if (!leading.empty()) {
+          appendChunk(out, leading, firstChunk);
+          firstChunk = false;
+        }
+      }
+      else if (!firstChunk) {
+        // Hoisted members carry their leading trivia with their hoisted text;
+        // still keep a trailing comment from the previous output line.
         appendTrailingComment(out, sameLineTrailingComment(member->getFirstToken()));
+      }
+      previousWasSkipped = true;
       continue;
     }
 
@@ -884,6 +957,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     // section.
     auto synthesizedLeading = [&]() {
       std::string leading = leadingTriviaText(member->getFirstToken());
+      if (previousWasSkipped)
+        leading.erase(0, skippedLineTerminatorLength(leading));
       if (firstChunk)
         leading = std::string(stripLeadingNewlines(leading));
       return leading;
@@ -903,6 +978,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                                firstChunk);
         firstChunk = false;
         needLineDirective = true;
+        previousWasSkipped = false;
       }
       continue;
     }
@@ -941,6 +1017,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
         appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
         firstChunk = false;
         needLineDirective = true;
+        previousWasSkipped = false;
         continue;
       }
     }
@@ -954,6 +1031,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
       needLineDirective = true;
+      previousWasSkipped = false;
       continue;
     }
 
@@ -967,6 +1045,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
       needLineDirective = true;
+      previousWasSkipped = false;
       continue;
     }
 
@@ -978,6 +1057,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
       firstChunk = false;
       needLineDirective = true;
+      previousWasSkipped = false;
       continue;
     }
 
@@ -985,7 +1065,15 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     // re-indentation and no injected blank lines; the next member's leading
     // trivia carries the original separation (Task 31 / spec 6.3).
     std::string chunk = dialectText(*member, ctx);
-    std::string leading = leadingTriviaText(member->getFirstToken());
+    const std::string rawLeading = leadingTriviaText(member->getFirstToken());
+    size_t dropped = 0;
+    if (previousWasSkipped) {
+      dropped = skippedLineTerminatorLength(rawLeading);
+      if (dropped > 0 && chunk.size() >= dropped &&
+          chunk.compare(0, dropped, rawLeading, 0, dropped) == 0)
+        chunk.erase(0, dropped);
+    }
+    std::string leading = rawLeading.substr(dropped);
     if (firstChunk) {
       chunk = std::string(stripLeadingNewlines(chunk));
       leading = std::string(stripLeadingNewlines(leading));
@@ -1028,6 +1116,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       appendChunk(out, chunk, firstChunk);
     }
     firstChunk = false;
+    previousWasSkipped = false;
   }
 
   // Unused interface instances (no module instance follows) are still emitted.

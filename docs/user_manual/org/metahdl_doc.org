@@ -536,6 +536,11 @@ and connection rules can fill the list from port names.
 3. A prefix rule connects port ~p~ to ~<prefix>p~; a suffix rule
    connects it to ~p<suffix>~.
 4. A regular-expression rule rewrites the port name with ~s///~.
+   Backslash sequences in the rule string (~\d~, ~\b~, ~\U~, ~\L~,
+   ...) are taken verbatim from the source text; they are not
+   SystemVerilog string escapes and do not raise unknown-escape warnings.
+   See [[id:regex-connection-rules][Regular Expression Connection Rules]] for
+   the complete rule and regex syntax.
 5. Connections may omit the dot (~port(expr)~), a bare ~port~ is the
    same-name connection, and the list may separate items with commas
    or semicolons.
@@ -572,6 +577,223 @@ dma u_dma (.bus(bus), .req(req), .ack(ack));
 The default instance name is ~x_<module>~; repeated default names
 receive a numeric suffix (~x_ram_2~, ...) so the generated names stay
 unique.
+
+** Regular Expression Connection Rules
+:properties:
+:id: regex-connection-rules
+:end:
+A regex connection rule is a quoted string in an instance connection
+list.  It uses a substitution form:
+
+#+begin_example
+"s<delim>pattern<delim>replacement<delim>"
+#+end_example
+
+The leading ~s~ is literal.  ~<delim>~ is any single character chosen as
+the delimiter, usually ~/~; pick another delimiter such as ~#~ or ~|~
+when the pattern or replacement contains ~/~.  A backslash does not
+escape the delimiter.  The pattern runs from the first delimiter to the
+next one; the replacement runs to the next delimiter or to the end of
+the string.  Text after the optional closing delimiter (for example ~g~
+in ~"s/a/b/g"~) is accepted and ignored; in particular a trailing flag
+such as ~i~ does not enable case-insensitive matching (use the inline
+pattern modifier ~(?i)~ described below).  All non-overlapping,
+non-empty matches are replaced.
+
+Rules are compiled and evaluated with Boost.Regex in its default Perl
+syntax mode (~boost::regex~).  The pattern and replacement syntax below
+is the Boost.Regex Perl syntax supported by mhdlc.  Rules are applied
+in source order: before the list is processed every non-interface port
+has a default same-name connection; a rule rewrites the current net
+name of every connection that has one, including explicit connections
+written earlier in the list.  An explicit connection written after a
+rule replaces the current connection of that port, so it overrides the
+rule result.  Unconnected ports, ports rewritten to an empty name, and
+interface ports are skipped by later rules.
+
+#+caption: Regex rule forms
+#+begin_src verilog -n
+moda u1 ( "s/^ram_//" );                // ram_addr -> addr
+moda u2 ( "s/(.*)_buf$/$1/" );          // addr_buf -> addr
+moda u3 ( "s/(.*)/n_$1/" );             // i1 -> n_i1
+moda u4 ( "s/(.*)/\U$1/" );             // i1 -> I1
+moda u5 ( .i1(i_phy), "s/^i_//" );      // i_phy -> phy (rule after explicit)
+#+end_src
+
+*** Pattern syntax
+Patterns follow the Boost.Regex Perl regular expression grammar.  The
+characters ~.~, ~[~, ~{~, ~}~, ~(~, ~)~, ~\~, ~*~, ~+~, ~?~, ~|~, ~^~,
+and ~$~ are special; any other character matches itself.  A
+metacharacter preceded by a backslash matches itself literally.
+
+- Wildcard and anchors:
+  - ~.~ matches any single character (connection names contain no
+    newlines);
+  - ~^~ and ~$~ match the start and end of a line; ~\A~ and ~\z~ match
+    the start and end of the whole name; ~\Z~ matches at the end or
+    before trailing newlines;
+  - ~\G~ matches the end of the previous match (or the start of the
+    text).
+- Groups and extended patterns:
+  - ~(...)~ is a marked (capturing) sub-expression and ~(?:...)~ is a
+    non-marking group;
+  - ~(?<NAME>...)~ or ~(?'NAME'...)~ creates a named sub-expression;
+    refer to it in the pattern with ~\k<NAME>~ or ~\g{NAME}~ and in the
+    replacement with ~$+{NAME}~;
+  - ~(?|...)~ is a branch-reset group (sub-expression numbers restart
+    in each ~|~ branch); ~(?>...)~ is an independent (atomic) group
+    that never backtracks into its body;
+  - ~(?=...)~ and ~(?!...)~ are positive and negative lookahead;
+    ~(?<=...)~ and ~(?<!...)~ are positive and negative lookbehind
+    (the lookbehind pattern must have fixed length);
+  - ~(?imsx-imsx...)~ changes inline pattern modifiers and
+    ~(?imsx-imsx:pattern)~ applies them to one pattern: ~i~ ignores
+    case, ~m~ makes ~^~ and ~$~ match at line boundaries, ~s~ lets ~.~
+    match newline, ~x~ ignores unescaped whitespace and ~#~ comments in
+    the pattern; letters after ~-~ turn the corresponding modifier off;
+  - ~(?#...)~ is a pattern comment;
+  - recursion: ~(?R)~ or ~(?0)~ recurses to the whole pattern, ~(?N)~
+    to sub-expression N, ~(?-N)~ or ~(?+N)~ to a relative
+    sub-expression, and ~(?&NAME)~ to a named sub-expression;
+  - conditionals: ~(?(condition)yes-pattern|no-pattern)~ and
+    ~(?(condition)yes-pattern)~; the condition may be a lookahead
+    assertion, a numbered or named sub-expression that has matched, a
+    recursion test (~(?(R)...)~, ~(?(R1)...)~, ~(?(R&NAME)...)~), or
+    ~(?(DEFINE)...)~ to define sub-expressions that are never executed;
+  - backtracking control verbs supported by Boost.Regex: ~(*PRUNE)~,
+    ~(*SKIP)~, ~(*THEN)~, ~(*COMMIT)~, ~(*FAIL)~, and ~(*ACCEPT)~;
+    ~(*MARK)~ is not supported.
+- Repetition:
+  - greedy quantifiers: ~*~, ~+~, ~?~, ~{n}~, ~{n,}~, ~{n,m}~;
+  - lazy quantifiers: ~*?~, ~+?~, ~??~, ~{n,}?~, ~{n,m}?~;
+  - possessive quantifiers: ~*+~, ~++~, ~?+~, ~{n,}+~, ~{n,m}+~;
+  - ~{~ and ~}~ are ordinary literals when they do not form a valid
+    repeat; a quantifier without a repeatable atom is an invalid
+    pattern.
+- Alternation and character sets:
+  - ~|~ separates alternatives; alternatives may be empty (for example
+    ~(|i1)~), and ~(?:)~ matches the empty string;
+  - ~[abc]~, ~[a-z]~, and ~[^a-c]~ match a member, a range, and the
+    complement of a set; all the forms below can be combined inside one
+    set;
+  - POSIX character classes have the form ~[[:name:]]~ (for example
+    ~[[:digit:]]~, ~[[:lower:]]~, ~[[:upper:]]~, ~[[:space:]]~,
+    ~[[:word:]]~); ~[[:^name:]]~ matches the complement;
+  - collating elements ~[.col.]~ and equivalence classes ~[=col=]~ are
+    accepted; their behavior depends on the platform locale;
+  - escape sequences that match a single character or a class are
+    allowed inside a set; inside a set ~\b~ means backspace, not a word
+    boundary.
+- Character escapes and classes:
+  - single-character escapes: ~\a~ (bell), ~\e~ (escape), ~\f~,
+    ~\n~, ~\r~, ~\t~, ~\cX~ (control character), ~\xDD~,
+    ~\0ddd~ (octal), and ~\N{name}~ (Boost's single-byte symbolic name
+    table, for example ~\N{one}~, ~\N{zero}~, ~\N{NUL}~, or
+    ~\N{right-curly-bracket}~; any other escaped character matches that
+    character literally);
+  - character classes: ~\d~ (digit), ~\l~ (lower case), ~\s~ (space),
+    ~\u~ (upper case), ~\w~ (word), ~\h~ (horizontal whitespace), and
+    ~\v~ (vertical whitespace); the upper-case forms ~\D~, ~\L~, ~\S~,
+    ~\U~, ~\W~, ~\H~, and ~\V~ match the complement.  In a pattern,
+    ~\l~, ~\L~, ~\u~, and ~\U~ are character classes; the case
+    conversion markers ~\L~ and ~\U~ apply only in the replacement;
+  - character properties: ~\pX~ and ~\p{Name}~ match the property,
+    ~\PX~ and ~\P{Name}~ match its complement (equivalent to
+    ~[[:X:]]~ and ~[[:^X:]]~);
+  - word boundaries: ~\<~ (start of word), ~\>~ (end of word), ~\b~
+    (word boundary), and ~\B~ (not a word boundary);
+  - buffer boundaries: ~\A~ and ~\`~ (start of the matched text),
+    ~\z~ and ~\'~ (end of the matched text), and ~\Z~ (end, ignoring
+    trailing newlines);
+  - quoting: ~\Q...\E~ treats every character up to ~\E~ as a literal
+    (or to the end of the pattern if ~\E~ is missing); ~\R~ matches any
+    line ending, ~\C~ matches one code point, ~\X~ matches a combining
+    character sequence, and ~\K~ resets the start of the reported match
+    so text to its left is kept out of the replacement;
+  - backreferences: ~\1~ to ~\9~ refer to marked sub-expressions;
+    ~\g1~, ~\g{1}~, ~\g{-1}~, and ~\g{NAME}~ are general forms;
+    ~\k<NAME>~ refers to a named sub-expression.
+- Operator precedence, from tightest to loosest: collation symbols
+  (~[::]~, ~[..]~, ~[==]~), escapes, character sets, grouping,
+  quantifiers, concatenation, anchors, and alternation.
+
+A pattern is searched anywhere inside the connection net name unless it
+is anchored; matching is case-sensitive unless the pattern enables
+~(?i)~.  Empty matches are ignored: ~"s/(.*)/n_$1/"~ matches the whole
+name once and does not append ~n_~ again at the end of the name.
+
+*** Replacement syntax
+Replacement text uses the Boost.Regex Perl format string syntax.
+Characters other than ~$~ and backslash are copied literally.
+
+- Placeholders:
+  - ~$&~, ~$MATCH~, and ~${^MATCH}~ insert the whole match;
+  - ~$1~ to ~$n~ and ~${n}~ insert the corresponding captured group;
+  - ~$+~ and ~$LAST_PAREN_MATCH~ insert the last marked sub-expression;
+  - ~$^N~ and ~$LAST_SUBMATCH_RESULT~ insert the last sub-expression
+    that actually matched;
+  - ~$`~, ~$PREMATCH~, and ~${^PREMATCH}~ insert the text before the
+    match; ~$'~, ~$POSTMATCH~, and ~${^POSTMATCH}~ insert the text
+    after the match;
+  - ~$$~ inserts a literal dollar sign, and ~$+{NAME}~ inserts the named
+    sub-expression ~NAME~;
+  - any other ~$~ sequence is copied literally as ~$~.
+- Escapes:
+  - ~\a~ (bell), ~\e~ (escape), ~\f~, ~\n~, ~\r~, ~\t~, ~\v~
+    (vertical tab), ~\cX~ (control character), and ~\xDD~ insert the
+    corresponding character;
+  - ~\1~ to ~\9~ insert the corresponding captured group;
+  - ~\l~ lower-cases the next character and ~\u~ upper-cases the next
+    character;
+  - ~\L~ lower-cases all following text until ~\E~, ~\U~ upper-cases
+    all following text until ~\E~, and ~\E~ ends the conversion;
+  - ~\\~ inserts a literal backslash; any other escaped character
+    inserts the escaped character itself.
+
+For example, ~"s/^(PHY)(_RX0_P)$/\L$1\E_\U$2\E/"~ produces
+~phy__RX0_P~; literal text may precede or separate marked runs.
+
+#+caption: Regex replacement examples
+#+begin_src verilog -n
+moda u1 ( "s/^ram_//" );                 // ram_addr -> addr
+moda u2 ( "s/(.*)_buf$/$1/" );           // addr_buf -> addr
+moda u3 ( "s/(.*)/n_$&/" );              // i1 -> n_i1
+moda u4 ( "s/(.*)/\U$1/" );              // i1 -> I1
+moda u5 ( "s/(?i)o_([a-z]+)$/\U$1\E/" ); // O_foo -> FOO
+moda u6 ( .i1(i_phy), "s/^i_//" );       // i_phy -> phy (rule after explicit)
+#+end_src
+
+*** Result handling and diagnostics
+A rewrite that yields an empty name leaves the port unconnected:
+~"s/o_m_.*//"~ generates ~.port()~ and adds no net.  A rewrite whose
+result starts with a decimal digit is treated as a literal constant:
+~"s/i_m_.*/0/"~ generates ~.port(0)~ and ~"s/i1/1'b0/"~ generates
+~.port(1'b0)~.  Otherwise the result is the connected net name.  A
+pattern that does not match leaves the current net name unchanged.
+
+Rule strings are not ordinary SystemVerilog string literals for
+backslash handling: only ~\"~ is unescaped to ~"~; every other backslash
+is kept verbatim before the pattern is compiled.  This allows regex
+escapes such as ~\d~, ~\b~, and ~\Q...\E~ as well as replacement case
+markers such as ~\U~, ~\L~, and ~\E~ without unknown-escape warnings.
+A malformed rule (not starting with ~s~ or missing the second delimiter)
+reports ~mhdl::infer.bad-connection-rule~; an invalid pattern reports
+the same diagnostic code with the compiled pattern in the message.
+
+*** Unsupported regex forms
+The following Boost.Regex or MetaHDL rule spellings are not supported
+by mhdlc in this build:
+
+- Braced hexadecimal escapes ~\x{DDDD}~ in the pattern or replacement:
+  the SystemVerilog string lexer rejects ~\x{~ with
+  ~InvalidHexEscapeCode~.  Use ~\xDD~ (two hexadecimal digits) instead.
+- Long Unicode symbolic character names in ~\N{name}~, such as
+  ~\N{LATIN CAPITAL LETTER A}~: in a pattern, the byte-mode Boost.Regex
+  table only accepts its short symbolic names such as ~\N{zero}~ or
+  ~\N{NUL}~.  An unknown name is reported as
+  ~mhdl::infer.bad-connection-rule~.
+- The backtracking verb ~(*MARK)~: Boost.Regex does not implement it,
+  and the rule is rejected as an invalid regex.
 
 ** Interfaces
 SystemVerilog interfaces connect a group of related signals between
@@ -1434,9 +1656,16 @@ Generated files are written under the ~-o~ directory (default the
 current directory), mirroring the source directory structure below
 ~-mb~.  The output file name comes from the source file name; the
 module name inside the generated file comes from the ~modname~ control
-variable or the file base name.  The compiler exits with status 0 on
-success, 1 when an error, a fatal warning or ~metahdl exit~ stopped the
-run, and 2 for a command-line usage error.
+variable or the file base name.  Comments and blank lines preceding a
+declaration or a consumed compiler command are preserved in the
+generated code at the construct's source position, even when the
+declaration itself is synthesized in the declaration section.  Comments
+embedded in a module instance's port connection list (before or after a
+connection, between the port name and its parentheses, inside the
+parentheses, or between connections) are also preserved.  The
+compiler exits with status 0 on success, 1 when an error, a fatal
+warning or ~metahdl exit~ stopped the run, and 2 for a command-line
+usage error.
 
 The recognized options are listed below.  Options are case sensitive;
 ~-l~ and ~-L~ are different options.

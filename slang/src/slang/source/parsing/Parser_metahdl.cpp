@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "slang/diagnostics/LexerDiags.h"
 #include "slang/diagnostics/ParserDiags.h"
 #include "slang/parsing/LexerFacts.h"
 #include "slang/parsing/Parser.h"
@@ -20,6 +21,29 @@ using namespace syntax;
 using namespace std::literals;
 
 namespace {
+
+/// Removes lexer UnknownEscapeCode warnings that fall inside @a token.
+///
+/// MetaHDL connection regex rules are written as plain string literals but use
+/// legacy regex escapes (`\L`, `\U`, `\E`, `\d`, `\b`, ...) that are not
+/// SystemVerilog string escapes. The rule text is read from the raw token
+/// (`ruleText` in net_graph.cpp), so these warnings do not apply.
+void suppressRuleEscapeWarnings(Diagnostics& diagnostics, const Token& token) {
+    const SourceLocation location = token.location();
+    if (!location.valid())
+        return;
+    const size_t begin = location.offset();
+    const size_t end = begin + token.rawText().size();
+    for (size_t i = diagnostics.size(); i > 0; --i) {
+        const Diagnostic& diagnostic = diagnostics[i - 1];
+        if (diagnostic.code != diag::UnknownEscapeCode || !diagnostic.location.valid() ||
+            diagnostic.location.buffer() != location.buffer())
+            continue;
+        const size_t offset = diagnostic.location.offset();
+        if (offset >= begin && offset < end)
+            diagnostics.erase(diagnostics.begin() + static_cast<ptrdiff_t>(i - 1));
+    }
+}
 
 /// Tokens that can start an item in a MetaHDL instance connection list:
 /// a named connection (`.`), a prefix / suffix rule (`+`), or a regexp rule
@@ -442,6 +466,7 @@ MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
     if (peek(TokenKind::StringLiteral)) {
         // Regexp rule: "s/o/out/g"
         auto regex = consume();
+        suppressRuleEscapeWarnings(getDiagnostics(), regex);
         return factory.metaHDLConnectionRule(Token(), Token(), Token(), regex);
     }
 

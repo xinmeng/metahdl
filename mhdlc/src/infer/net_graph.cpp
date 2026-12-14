@@ -3,10 +3,11 @@
 #include <algorithm>
 #include <cctype>
 #include <optional>
-#include <regex>
 #include <set>
 #include <string>
 #include <utility>
+
+#include <boost_regex.hpp>
 
 #include "mhdlc/module_db.hh"
 
@@ -152,74 +153,9 @@ bool startsWithDigit(std::string_view text) {
   return !text.empty() && std::isdigit(static_cast<unsigned char>(text.front())) != 0;
 }
 
-// Perl-style case markers (`\U`, `\L`) belong to the MetaHDL replacement text,
-// not to the C++ regex syntax. What a backslash means inside a replacement
-// string is not specified for std::regex_replace and implementations differ, so
-// the replacement never reaches it verbatim: the markers and any other
-// backslashes are swapped for bytes that cannot occur in a net name, `$n` is
-// expanded by regex_replace, and the bytes are resolved afterwards.
-constexpr char kUpperSentinel = '\x01';
-constexpr char kLowerSentinel = '\x02';
-constexpr char kBackslashSentinel = '\x03';
-
-/// Hides case markers and literal backslashes from std::regex_replace.
-std::string encodeReplacement(std::string_view replacement) {
-  std::string encoded;
-  encoded.reserve(replacement.size());
-  for (size_t i = 0; i < replacement.size(); ++i) {
-    const char ch = replacement[i];
-    if (ch != '\\') {
-      encoded += ch;
-      continue;
-    }
-    if (i + 1 < replacement.size() &&
-        (replacement[i + 1] == 'U' || replacement[i + 1] == 'L')) {
-      encoded += replacement[i + 1] == 'U' ? kUpperSentinel : kLowerSentinel;
-      ++i;
-      continue;
-    }
-    encoded += kBackslashSentinel;
-  }
-  return encoded;
-}
-
-/// Applies the case markers of a replacement and restores literal backslashes.
-///
-/// A marker converts the run of characters that follows it up to the next
-/// backslash, space, marker or the end of the text, then disappears. This
-/// mirrors the legacy `ConvertCase` regexes `(\\U)([^ \\]+)` / `(\\L)([^ \\]+)`
-/// (a marker is a backslash there, so it also ends the run), except that text
-/// after the last converted run is kept instead of truncated.
-std::string decodeCaseMarkers(std::string_view replaced) {
-  std::string result;
-  result.reserve(replaced.size());
-  size_t i = 0;
-  while (i < replaced.size()) {
-    const char ch = replaced[i];
-    if (ch == kBackslashSentinel) {
-      result += '\\';
-      ++i;
-      continue;
-    }
-    if (ch != kUpperSentinel && ch != kLowerSentinel) {
-      result += ch;
-      ++i;
-      continue;
-    }
-    const bool upper = ch == kUpperSentinel;
-    ++i;
-    while (i < replaced.size() && replaced[i] != kBackslashSentinel &&
-           replaced[i] != kUpperSentinel && replaced[i] != kLowerSentinel &&
-           replaced[i] != ' ') {
-      const auto code = static_cast<unsigned char>(replaced[i]);
-      result += static_cast<char>(upper ? std::toupper(code) : std::tolower(code));
-      ++i;
-    }
-  }
-  return result;
-}
-
-/// Outcome of parsing one `s<delim>pattern<delim>replacement<delim>flags` rule.
+// Replacement strings use Boost.Regex Perl format syntax, which implements
+// `$n`/`$&` capture references and the `\U`/`\L`/`\E` case markers natively.
+/// Outcome of parsing one `s<delim>pattern<delim>replacement<delim>` rule.
 enum class RegexRuleStatus { Ok, BadRule, BadRegex };
 
 /// Parses and compiles a connection regex rule once per rule.
@@ -229,7 +165,7 @@ enum class RegexRuleStatus { Ok, BadRule, BadRegex };
 /// here keeps the cost at rules + rule x connections instead of
 /// rules x connections regex compilations.
 RegexRuleStatus compileRegexRule(std::string_view rule, std::string& pattern,
-                                 std::string& encodedReplacement, std::regex& regex) {
+                                 std::string& replacement, boost::regex& regex) {
   // Rules have the form s<delim>pattern<delim>replacement<delim>flags.
   if (rule.size() < 4 || rule[0] != 's')
     return RegexRuleStatus::BadRule;
@@ -239,37 +175,35 @@ RegexRuleStatus compileRegexRule(std::string_view rule, std::string& pattern,
     return RegexRuleStatus::BadRule;
   const size_t replacementEnd = rule.find(delim, patternEnd + 1);
   pattern = std::string(rule.substr(2, patternEnd - 2));
-  const std::string replacement =
+  replacement =
       std::string(rule.substr(patternEnd + 1, replacementEnd == std::string_view::npos
-                                                     ? std::string_view::npos
-                                                     : replacementEnd - patternEnd - 1));
+                                                   ? std::string_view::npos
+                                                   : replacementEnd - patternEnd - 1));
   try {
     // `optimize` pays off because a rule is applied to every connection of an
     // instance: a large IP module can have thousands of ports while a top has
     // hundreds of rules.
-    regex = std::regex(pattern, std::regex_constants::optimize);
+    regex = boost::regex(pattern, boost::regex_constants::optimize);
   }
-  catch (const std::regex_error&) {
+  catch (const boost::regex_error&) {
     return RegexRuleStatus::BadRegex;
   }
-  encodedReplacement = encodeReplacement(replacement);
   return RegexRuleStatus::Ok;
 }
 
-void applyRegexRule(InstanceConnection& connection, const std::regex& regex,
-                    const std::string& encodedReplacement) {
+void applyRegexRule(InstanceConnection& connection, const boost::regex& regex,
+                    const std::string& replacement) {
   // `match_not_null` keeps a rule like `s/(.*)/.../` from also replacing the
   // empty match at the end of the name, which would append the replacement
   // text a second time (legacy did the same).
   // Most rules do not match most connection names on a large interface; the
   // search avoids building a replacement string for every non-match.
-  if (!std::regex_search(connection.netName, regex,
-                         std::regex_constants::match_not_null))
+  if (!boost::regex_search(connection.netName, regex,
+                           boost::regex_constants::match_not_null))
     return;
-  const std::string expanded =
-      std::regex_replace(connection.netName, regex, encodedReplacement,
-                         std::regex_constants::match_not_null);
-  const std::string replaced = decodeCaseMarkers(expanded);
+  const std::string replaced =
+      boost::regex_replace(connection.netName, regex, replacement,
+                           boost::regex_constants::match_not_null);
   if (replaced.empty()) {
     // Legacy drops the net when the rewrite is empty: the port stays
     // unconnected.
@@ -281,9 +215,8 @@ void applyRegexRule(InstanceConnection& connection, const std::regex& regex,
     return;
   }
   if (startsWithDigit(replaced)) {
-    // Legacy turns numeric results into constants instead of nets; keep the
-    // replaced text so lowering prints `.port(1'b0)` rather than losing the
-    // connection.
+    // Numeric rewrites become constants instead of nets; keep the replaced
+    // text so lowering prints `.port(1'b0)` rather than losing the connection.
     connection.netName.clear();
     connection.constantText = replaced;
     connection.plainNet = false;
@@ -302,10 +235,10 @@ void applyRule(std::vector<InstanceConnection>& connections,
   if (rule.regex) {
     const std::string text = ruleText(rule.regex);
     std::string pattern;
-    std::string encodedReplacement;
-    std::regex regex;
+    std::string replacement;
+    boost::regex regex;
     const RegexRuleStatus status =
-        compileRegexRule(text, pattern, encodedReplacement, regex);
+        compileRegexRule(text, pattern, replacement, regex);
     if (status == RegexRuleStatus::Ok)
       ++gConnectionRuleStats.regexCompiles;
     for (auto& connection : connections) {
@@ -328,9 +261,9 @@ void applyRule(std::vector<InstanceConnection>& connections,
           break;
         case RegexRuleStatus::Ok:
           try {
-            applyRegexRule(connection, regex, encodedReplacement);
+            applyRegexRule(connection, regex, replacement);
           }
-          catch (const std::regex_error&) {
+          catch (const boost::regex_error&) {
             // Compilation succeeded, but a runtime complexity/stack error can
             // still surface; report it at this connection and keep going like
             // the per-connection implementation did.

@@ -3631,3 +3631,202 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   文件作用域内容的已知限制，非本次深度嵌套回归）。
 - 验证：e2e [include-mode] 7 cases/125 assertions 全过；[e2e][compile]
   27 cases/296 assertions 全过；全量 ctest 串行 43/43（169.44s）。
+* 开发记录（2026-12-14）：regex connection 规则转义告警刷屏
+- 现象：security_smmu/log 下 19 个模块的 stderr 日志出现约 5901 条
+  `warning: unknown character escape sequence '\X' [UnknownEscapeCode]`，
+  全部指向 MetaHDL connection regex 规则字符串（如 `s/(.*)/\L$1\E/`、
+  `s/\bclk\b/tcu_clk/`、`s/(.*)_([\d]+)__.../`）。没有
+  `bad-connection-rule` 错误，manifest 各 ok 行与 golden parse 均通过。
+- 根因：规则字符串按 SV 字符串字面量词法分析，slang Lexer 对 `\L` `\U`
+  `\E` `\d` `\b` 等发出 UnknownEscapeCode 警告；而 net_graph.cpp 的
+  ruleText() 本来就从 raw token 取文本并保留这些转义（旧 MetaHDL 语义），
+  所以规则本身工作正常，但警告污染日志，且在 exitonwarning 下会升级。
+- 修复：Parser_metahdl.cpp 在解析 connection rule 的 string token 时调用
+  suppressRuleEscapeWarnings，删除落在该 token 源码范围内的
+  UnknownEscapeCode 诊断；普通字符串（如 metahdl message）仍保留告警。
+- 测试（先红后绿）：mhdl_parser_test 新增 "regex connection rules accept
+  legacy regex escapes without warnings"，覆盖 `\L` `\E` `\U` `\b`
+  `\d` 规则无诊断且普通字符串 `"bad\q"` 仍报 UnknownEscapeCode。
+- 验证：新用例通过；security-smmu ctest 通过（21.01s），日志中
+  UnknownEscapeCode 由 5901 条降为 0；全量 ctest 串行 42/43（仅
+  wx-compare 因本轮真实项目语料删除 missing-module 后新增 both-ok
+  文件未入基线，见下；其余全过，209.69s）。
+- 手册：Module Instantiation 第 4 条补充规则字符串反斜杠为 regex/Perl
+  语法、不产生 unknown-escape 警告；PDF 重建并同步。
+* 测试覆盖（2026-12-14）：realproj missing-module 清理与声明前空行/注释保留
+- 任务：把测试 mhdl 中找不到定义的模块实例整条删除（security_smmu、
+  dwc/real 两套 realproj 语料），并处理声明语句吃掉前置空行/注释的
+  lowering 缺陷。
+- 删除：以 manifest/log 的 `mhdl::driver.missing-module` 定位为准，删除
+  整条实例化语句（含参数覆盖、多行端口、regex 连接规则与结尾分号），
+  另对仍被 UnknownDirective 拦住的 `pcie_block_top_haps.mhdl` 用 DFT
+  宏预定义探针补删 10 条潜伏缺失实例。
+  - security_smmu：17 文件、94 条、2463 行。
+  - dwc/real：25 文件、139 条、11844 行（含潜伏清理 10 条/1009 行）。
+  - 合计 42 文件、233 条、14307 行；逐实例明细见 /tmp/deletion_report.json。
+  - `smmu/smmu_wrap.mhdl` 清理后生成 SV 可编译但 rawcode 中 DFT 宏宽度
+    引用在当前 golden 解析上下文未定义，按 `naqu_dft_macro.vh` 定义
+    (5) 改成 `[4:0]`，使该文件转为 ok 且输出独立可解析。
+  - `--update` 重录后 security_smmu 33 ok / 8 error（原 19 ok / 22
+    error），dwc/real 58 ok / 17 error（原 39 ok / 36 error），两套日志
+    missing-module 均为 0；默认模式校验通过。
+  - compare_wx 基线补入 10 个新 both-ok 文件（7 条 OK、3 条 DIFF
+    标 known ela-width/lr-width），共 28 行。
+- 空行/注释修复：lowering 跳过 synthesized member（Port/Net/Parameter/
+  NonPort 等声明及控制语句）时原先只保留上一行行尾注释，声明前的空行
+  与独立注释被吃掉。新增 `preservedLeadingTrivia` 与 `previousWasSkipped`
+  跟踪：保留该 member 的 leading trivia（空行、注释、行尾注释）并去掉
+  被消费声明自身行缩进；下一个 member 的 leading trivia 开头若是被消费
+  行的行终止符则只丢弃这一行终止符，避免多出空行，同时保留声明后的
+  行尾注释为独立注释行。已 hoisted 并自带 trivia 的
+  package/import/timeunit/typedef 及 type parameter 不重复输出。
+- 测试（先红后绿）：lower_fidelity_test.cpp 新增
+  "leading blank lines and comments before declarations survive"、
+  "comments before port declarations survive lowering"；后续补充
+  "comments, blank lines and line breaks at every position survive" 与
+  "a declaration's trailing comment stays separate from adjacent comments"，
+  覆盖端口/控制/内部声明/nonport/赋值/ff/EOF 各位置的注释、空行、多行
+  表达式换行与声明行尾注释。新增 golden case `trivia`（
+  mhdl/trivia.mhdl + expected/trivia/trivia.sv）；golden 12 个既有快照和
+  preprocessor dwc_macro_include 2 个、preprocessor_syntax 2 个快照因
+  前置注释/空行保留而更新。
+- 手册：Compiler Mode 补充“声明/被消费命令前的空行和注释保留在生成
+  代码原位置”的说明；PDF 重建并同步。
+- 验证：`mhdlc_tests '[lower][fidelity]'` 154 assertions / 12 cases 通过；
+  golden 38/38（含新 trivia）通过；全量 ctest 串行 43/43（167.54 s）。
+- 回归日志核对：ctest 输出 0 error/warning；各 suite log 中：
+  * realproj security_smmu：33 ok 行仅有预期 inference warning
+    （multi-driver 27、unknown-port-width 20、unused-signal 1），8 个
+    error 行均与 manifest 记录的失败项/主诊断码一致；
+  * realproj dwc/real：58 ok 行仅有预期 warning（unused-signal 61、
+    multi-driver 40），17 个 error 行均与 manifest 一致；
+  * top_integration：32 ok 行 0 error，warning 为 unused-signal 43、
+    multi-driver 34、RedefiningMacro 19、unknown-port-width 7；18 个
+    error 行均与 manifest 一致；
+  * 其余 suite 的 error 均来自显式负向 fixture（bad_binary/octal/
+    decimal/hex、for_directive_3、parse_bad、missing module、protected、
+    pkg_ok -verilog、mda/struct/named_bad、infer_struct_vectors、
+    neg_if_type 等），warning 为预期用例告警（RedefiningMacro、
+    multi-driver、width-conflict、fsm-dead/unreachable、m2-unsupported、
+    unresolved-decl-width、oracle-failed 等）或 SVUG golden 示例的
+    slang 编译告警；无意外 error/warning。
+* 开发记录（2026-12-14）：端口连接列表内嵌注释保留
+- 任务：模块实例端口连接列表中各 token 间隙的注释（`/* */` 和 `//`）
+  也要保留到生成 SV；此前仅保留了连接前/后的整体注释，连接内部及各
+  标点间隙的注释会丢失。
+- 实现（`mhdlc/src/lower/lower_inst.cpp`）：新增
+  `collectInstanceComments` 等辅助逻辑，按分隔列表的原始 child 遍历
+  connection/rule 项与分隔符 token，收集：
+  * 连接前独立注释/空行（`leadingLines`，按 portName 索引，随端口排序
+    移动）；
+  * dot 与端口名之间（`afterDot`）、端口名与 `(` 之间（`afterPort`）、
+    `(` 与表达式之间（`insideBefore`）、表达式与 `)` 之间
+    （`insideAfter`）、`)` 与逗号之间/后（`afterClose`）以及逗号后的
+    行尾注释（`trailingComment`）；
+  * `)` 前列表尾部注释与空行（`beforeCloseLines`）；
+  * 表达式内部 token 间注释由既有 `expressionText` 保留（含嵌套
+    括号/拼接表达式）。
+  空连接列表含注释时也展开为多行输出；裸连接、dotless 连接和
+  connection rule 的 token 间隙同样处理。
+- 测试（先红后绿）：lower_fidelity_test.cpp 新增
+  "block and line comments inside port connections survive"（覆盖
+  dot 前/后、端口名与括号间、括号内表达式前后、`)` 后、逗号后、
+  下一连接前后、多行空行、行尾 `//`）与
+  "comments on bare and dotless port connections survive"；新增 golden
+  case `port_conn_trivia`（mhdl/port_conn_trivia.mhdl + expected/
+  port_conn_trivia/port_conn_trivia.sv，`-CL -ib @IP@`，含注释和无注释
+  默认端口 `.o2(o2)`）。
+- 手册：Compiler Mode 补充端口连接列表内各位置注释保留说明；PDF 重建
+  93 页并同步 docs/user_manual/metahdl_doc.pdf。
+- 验证：`mhdlc_tests '[lower][fidelity][trivia][connection]'` 8
+  assertions / 2 cases 通过；`[lower][fidelity]` 162 assertions / 14
+  cases 通过；golden 全套通过（含 port_conn_trivia）。
+- 回归发现：dwc 首次全量失败于“生成文件含绝对路径”，原因是
+  top_pcie / infer_* 等 fixture 的端口连接列表前有
+  `// Module source: /Users/...` 注释，注释保留后进入生成 SV，触发
+  run_test.sh 的 DWC_SRC 绝对路径检查。该注释属测试 fixture 自身内容，
+  已将 dwc/mhdl 下 9 个 fixture 中该路径改为相对路径（如
+  `// Module source: pex16_DWC_pcie_ctl.sv`），既保留注释保留行为又满足
+  生成物无绝对路径约束。dwc 单跑通过；全量串行 ctest 43/43
+  （169.79 s，/tmp/ctest_final6.log）。
+* 开发记录（2026-12-14）：用户手册 Regex 连接规则语法章节
+- 基于 mhdlc regex connection rule 实现（net_graph.cpp 的
+  compileRegexRule/applyRegexRule/decodeCaseMarkers 与
+  Parser_metahdl.cpp 的字符串规则解析），在用户手册 Syntax 章新增
+  "Regular Expression Connection Rules" 一节（含 Pattern syntax 和
+  Replacement syntax 两个小节），说明：s<delim>pattern<delim>replacement
+  形式、任意分隔符且不支持反斜杠转义分隔符、flags 忽略、ECMAScript
+  正则语法、非空匹配与全局替换、源码顺序与显式连接覆盖关系、$1..$9/$&
+  替换、\U/\L 大小写标记及 \E 在现实现中按字面保留、空替换断开连接、
+  数字开头替换为常量、字符串仅解转义 \" 以及 bad-connection-rule 诊断。
+- Module Instantiation 第 4 条改为指向该节并去掉对 \E 的错误归类。
+- 手册 PDF 重建 95 页并同步 docs/user_manual/metahdl_doc.pdf。
+* 开发记录（2026-12-14）：regex connection rule 改用 Boost.Regex 并补全语法说明
+- 修正上一条：mhdlc 的 connection rule 应基于 Boost.Regex。将
+  `mhdlc/src/infer/net_graph.cpp` 从 `std::regex` 切换为 slang vendored
+  的 `boost::regex`（`<boost_regex.hpp>`，默认 Perl 语法 +
+  `regex_constants::optimize`），删除自定义的 `encodeReplacement`/
+  `decodeCaseMarkers` 临时编解码，替换文本直接由 Boost.Regex Perl 格式
+  解析：`\U`/`\L`/`\E` 及 `$n`/`$&` 等原生生效，真实语料里的
+  `s/(.*)/\L$1\E/` 不再把 `\E` 留进网名。
+- 新增单测（tests/slang-mhdlc/infer/infer_direction_test.cpp：
+  "Boost regex syntax works in connection rules"），覆盖命名捕获
+  `(?<pre>...)` + `$+{pre}`/`${2}`、内联 `(?i)`、前瞻 `(?=...)`、
+  `\Q...\E` 引用与原生 `\L...\E` 替换。
+- 手册章节按 Boost.Regex Perl 语法补全为三个子节：
+  * Pattern syntax：通配/锚点、分组与扩展 `(?:)/(?<NAME>)/(?|)/(?>)/
+    前后瞻/内联修饰符/注释/递归/条件/回溯控制动词（注明 *MARK 不支持）、
+    贪婪/惰性/占有重复、分支与字符集（POSIX 类、collating/equivalence）、
+    单字符转义、字符类 `\d\l\s\u\w\h\v` 与取反、属性 `\p/\P`、词/缓冲
+    边界、`\Q...\E`、`\R/\C/\X/\K`、反向引用、运算符优先级；
+  * Replacement syntax：完整 Perl 格式占位符（`$&`、`$n/${n}`、`$+`、
+    `$^N`、`$`+backtick、`$'`、`$$`、`$+{NAME}`）和转义
+    （`\a\e\f\n\r\t\v\cX\xDD\x{DDDD}`、`\1..\9`、`\l\u\L\U\E`、`\\`）；
+  * Result handling and diagnostics：空结果/数字常量/未匹配行为、字符串
+    仅解转义 `\"`、`bad-connection-rule` 诊断。
+- Module Instantiation 的规则说明仍指向该节；移除“Flags 会忽略”的
+  误导性案例，明确需用内联 `(?i)`。
+- 验证：定向 `[infer][direction][instance]` 新增用例通过（全量单测的
+  `lower/inst` 等均通过）；手册 PDF 重建并同步（97 页）；全量串行
+  ctest 43/43（165.98 s，/tmp/ctest_boost_regex.log）。
+* 开发记录（2026-12-14）：按手册逐项测试 Regex connection rule 语法
+- 任务：按用户手册 "Regular Expression Connection Rules" 一节逐项测试
+  所有描述的 Pattern/Replacement 语法，要求文档描述均被支持且测试通过；
+  测试失败时不改代码，先把不支持的写法记录进文档。
+- 新增测试文件 `tests/slang-mhdlc/infer/regex_syntax_test.cpp`（9 个
+  TEST_CASE，tag `[infer][regex]`），并通过 `tests/slang-mhdlc/CMakeLists.txt`
+  加入 `regex-syntax` ctest（总数 44）：
+  * rule 形式：任意分隔符 `#`/`|`/`/`、省略结尾分隔符、flags 忽略、
+    内联 `(?i)`、全局非重叠替换、空匹配忽略；
+  * 源码顺序：显式连接先于/后于规则、规则链、空结果后跳过未连接端口；
+  * Pattern syntax：通配/锚点 `^ $ \A \z \Z \G`、分组 `()`/`?:`/
+    `?<NAME>`/`?'NAME'`/`?|`/`?>`/`?#`、反向引用 `\k<>`/`\g{}`/`\1..\9`、
+    前后瞻、内联修饰符 `(?i)/(?-i)/(?i:)/(?x)/(?ms)`、递归 `?R/?0/?N/
+    ?-N/?+N/?&NAME`、条件（前瞻/编号/命名/`R`/`R1`/`R&NAME`/`DEFINE`）、
+    回溯控制动词 `*PRUNE/*SKIP/*THEN/*COMMIT/*FAIL/*ACCEPT`、贪婪/惰性/
+    占有重复及非法重复花括号字面量、空分支与 `(?:)`、字符集/范围/取反、
+    POSIX 类及补集、collating `[.a.]`/`[.NUL.]`、equivalence `[=a=]`、
+    单字符转义（`\a\e\f\n\r\t\cA\x41\0101`、`\N{a}\N{zero}\N{one}\N{NUL}
+    \N{right-curly-bracket}` 等）、字符类 `\d\l\s\u\w\h\v` 与取反、
+    属性 `\p/\P`、词/缓冲边界、`\Q...\E` 与缺失 `\E`、`\R\C\X\K`、
+    优先级（量词/分组/连接/锚点/分支）；
+  * Replacement syntax：`$& $MATCH ${^MATCH}`、`$1..$10`/`${10}`、`$+`/
+    `$LAST_PAREN_MATCH`、`$^N`/`$LAST_SUBMATCH_RESULT`、前后文
+    `$``/`$'` 及长名、`$$`、`$+{NAME}`、未知 `$` 字面量；`\a\e\f\n\r\t\v
+    \cA\x41`、`\1..\9`、`\l\u\L\U\E`、`\\`、其他转义及 `\"` 解转义；
+  * Result handling & diagnostics：未匹配保持、空结果断开、数字常量、
+    畸形规则/非法 pattern 的 `mhdl::infer.bad-connection-rule` 及消息、
+    反斜杠不转义分隔符导致的错误。
+- 文档修正（仅改文档，未改代码）：探针发现并记录：
+  * `\x{DDDD}` 在 pattern 和 replacement 中均被 SystemVerilog 字符串
+    lexer 以 `InvalidHexEscapeCode` 拒绝 → 从支持列表移除并加入
+    "Unsupported regex forms"（建议用 `\xDD`）；
+  * `\N{name}` 仅支持 byte-mode Boost 短符号名（如 `\N{zero}`/`\N{NUL}`），
+    长名如 `\N{LATIN CAPITAL LETTER A}` 报 `bad-connection-rule`；
+  * `(*MARK)` Boost.Regex 未实现，报 `bad-connection-rule`；
+  * Boost 接受空分支 `(|i1)`，修正原“空分支非法”说法；`(?(R1)...)`
+    修正为 `R1` 写法；测试断言覆盖上述不支持形式的拒绝路径。
+- 手册重建（*Unsupported regex forms* 小节 + 上述修正）并同步
+  `docs/user_manual/metahdl_doc.pdf`，PDF 98 页。
+- 验证：`mhdlc_tests '[infer][regex]'` 通过（1341 assertions / 9 cases）；
+  全量串行 ctest 44/44（161.81 s，/tmp/ctest_regex_syntax.log）。

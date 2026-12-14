@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "mhdlc/lower/lower_internal.hh"
@@ -148,6 +150,274 @@ std::string parameterOverrides(
   return result;
 }
 
+bool presentToken(const slang::parsing::Token& token) {
+  return !token.isMissing() && !token.rawText().empty();
+}
+
+std::string_view trimTrivia(std::string_view text) {
+  size_t begin = 0;
+  while (begin < text.size() &&
+         (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' ||
+          text[begin] == '\n'))
+    ++begin;
+  size_t end = text.size();
+  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+                         text[end - 1] == '\r' || text[end - 1] == '\n'))
+    --end;
+  return text.substr(begin, end - begin);
+}
+
+/// Appends own-line trivia content after its first line break to @a lines.
+/// Each line is trimmed of source indentation; an empty entry represents a
+/// blank line. The indentation before the following token is dropped.
+void collectOwnCommentLines(std::string_view raw, std::vector<std::string>& lines) {
+  if (raw.empty())
+    return;
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (true) {
+    const size_t end = raw.find('\n', start);
+    const size_t stop = end == std::string_view::npos ? raw.size() : end;
+    std::string line(raw.substr(start, stop - start));
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    size_t begin = 0;
+    while (begin < line.size() && (line[begin] == ' ' || line[begin] == '\t'))
+      ++begin;
+    size_t finish = line.size();
+    while (finish > begin &&
+           (line[finish - 1] == ' ' || line[finish - 1] == '\t'))
+      --finish;
+    parts.emplace_back(line.substr(begin, finish - begin));
+    if (end == std::string_view::npos)
+      break;
+    start = end + 1;
+  }
+  if (!parts.empty() && parts.back().empty())
+    parts.pop_back();
+  lines.insert(lines.end(), parts.begin(), parts.end());
+}
+
+struct LeadingTriviaParts {
+  std::vector<std::string> ownLines;
+  std::string trailingComment;
+};
+
+/// Splits the leading trivia of a connection-list token into a same-line
+/// trailing comment (belongs to the previous source line) and own-line
+/// comments/blank lines before the token.
+LeadingTriviaParts splitLeadingTrivia(const slang::parsing::Token& token) {
+  LeadingTriviaParts result;
+  bool afterEol = false;
+  bool inlineHasComment = false;
+  std::string inlineRaw;
+  std::string ownRaw;
+  for (const auto& trivia : token.trivia()) {
+    if (!afterEol) {
+      if (trivia.kind == slang::parsing::TriviaKind::EndOfLine) {
+        afterEol = true;
+        continue;
+      }
+      inlineRaw += trivia.getRawText();
+      if (trivia.kind == slang::parsing::TriviaKind::LineComment ||
+          trivia.kind == slang::parsing::TriviaKind::BlockComment)
+        inlineHasComment = true;
+    }
+    else {
+      ownRaw += trivia.getRawText();
+    }
+  }
+  if (inlineHasComment) {
+    const std::string_view trimmed = trimTrivia(inlineRaw);
+    if (!trimmed.empty()) {
+      std::string comment(trimmed);
+      if (comment.front() != ' ')
+        comment.insert(comment.begin(), ' ');
+      result.trailingComment = std::move(comment);
+    }
+  }
+  collectOwnCommentLines(ownRaw, result.ownLines);
+  return result;
+}
+
+/// Extracts comments from a token's leading trivia for placement in an inline
+/// gap. Whitespace/newlines are normalized; line comments keep a line break
+/// and indentation so following tokens stay outside the comment.
+std::string inlineComments(const slang::parsing::Token& token, int indent) {
+  std::string comments;
+  for (const auto& trivia : token.trivia()) {
+    if (trivia.kind != slang::parsing::TriviaKind::LineComment &&
+        trivia.kind != slang::parsing::TriviaKind::BlockComment)
+      continue;
+    if (!comments.empty())
+      comments += ' ';
+    comments += trivia.getRawText();
+    if (trivia.kind == slang::parsing::TriviaKind::LineComment) {
+      comments += '\n';
+      comments.append(static_cast<size_t>(indent), ' ');
+    }
+  }
+  return comments;
+}
+
+struct ConnectionComments {
+  std::vector<std::string> leadingLines;
+  std::string afterDot;
+  std::string afterPort;
+  std::string insideBefore;
+  std::string insideAfter;
+  std::string afterClose;
+  std::string trailingComment;
+};
+
+struct InstanceComments {
+  std::map<std::string, ConnectionComments> byPort;
+  std::vector<std::string> beforeCloseLines;
+};
+
+/// Collects comments embedded at every token boundary of the instance's
+/// connection list. Named/bare connections are keyed by port name so comments
+/// travel with the connection when lowering sorts ports alphabetically.
+InstanceComments collectInstanceComments(const MetaHDLInstanceSyntax& syntax,
+                                         int connectionIndent) {
+  InstanceComments result;
+  std::vector<std::string> pendingLines;
+  ConnectionComments* previous = nullptr;
+
+  auto addTrailing = [&](const std::string& trailing) {
+    if (trailing.empty())
+      return;
+    if (previous) {
+      if (!previous->trailingComment.empty())
+        previous->trailingComment += ' ';
+      previous->trailingComment += trailing;
+      return;
+    }
+    const std::string_view trimmed = trimTrivia(trailing);
+    if (!trimmed.empty())
+      pendingLines.emplace_back(trimmed);
+  };
+
+  const auto& items = syntax.items;
+  for (size_t i = 0; i < items.getChildCount(); ++i) {
+    const auto child = items.getChild(i);
+    if (child.isToken()) {
+      const slang::parsing::Token separator = child.token();
+      if (previous) {
+        const std::string comments = inlineComments(separator, connectionIndent);
+        if (!comments.empty()) {
+          if (!previous->afterClose.empty())
+            previous->afterClose += ' ';
+          previous->afterClose += ' ';
+          previous->afterClose += comments;
+        }
+      }
+      continue;
+    }
+
+    const auto& item = child.node()->as<MetaHDLInstanceItemSyntax>();
+    if (item.kind == SyntaxKind::MetaHDLInstanceConnection) {
+      const auto& named = item.as<MetaHDLInstanceConnectionSyntax>();
+      const slang::parsing::Token first =
+          presentToken(named.dot) ? named.dot : named.portName;
+      LeadingTriviaParts leading = splitLeadingTrivia(first);
+      addTrailing(leading.trailingComment);
+      pendingLines.insert(pendingLines.end(), leading.ownLines.begin(),
+                          leading.ownLines.end());
+
+      ConnectionComments& comments =
+          result.byPort[std::string(named.portName.valueText())];
+      comments.leadingLines = std::move(pendingLines);
+      pendingLines.clear();
+
+      if (presentToken(named.dot)) {
+        const std::string gap = inlineComments(named.portName, connectionIndent);
+        if (!gap.empty())
+          comments.afterDot = " " + gap + " ";
+      }
+      const bool hasOpen = presentToken(named.openParen);
+      const bool hasClose = presentToken(named.closeParen);
+      if (hasOpen) {
+        const std::string gap = inlineComments(named.openParen, connectionIndent);
+        if (!gap.empty())
+          comments.afterPort = " " + gap + " ";
+      }
+      if (hasOpen && hasClose) {
+        if (named.expr) {
+          const std::string gap =
+              inlineComments(named.expr->getFirstToken(), connectionIndent);
+          if (!gap.empty())
+            comments.insideBefore = gap + " ";
+          const std::string after = inlineComments(named.closeParen, connectionIndent);
+          if (!after.empty())
+            comments.insideAfter = " " + after;
+        }
+        else {
+          const std::string inside =
+              inlineComments(named.closeParen, connectionIndent);
+          if (!inside.empty())
+            comments.insideBefore = inside;
+        }
+      }
+      else if (hasClose) {
+        const std::string after = inlineComments(named.closeParen, connectionIndent);
+        if (!after.empty())
+          comments.insideAfter = " " + after;
+      }
+      previous = &comments;
+      continue;
+    }
+
+    if (item.kind == SyntaxKind::MetaHDLConnectionRule) {
+      const auto& rule = item.as<MetaHDLConnectionRuleSyntax>();
+      const slang::parsing::Token* fields[] = {&rule.prefix, &rule.plus,
+                                               &rule.suffix, &rule.regex};
+      const slang::parsing::Token* first = nullptr;
+      for (const auto* field : fields) {
+        if (presentToken(*field)) {
+          first = field;
+          break;
+        }
+      }
+      if (first) {
+        LeadingTriviaParts leading = splitLeadingTrivia(*first);
+        addTrailing(leading.trailingComment);
+        pendingLines.insert(pendingLines.end(), leading.ownLines.begin(),
+                            leading.ownLines.end());
+        for (const auto* field : fields) {
+          if (!presentToken(*field) || field == first)
+            continue;
+          const std::string comments = inlineComments(*field, connectionIndent);
+          if (!comments.empty()) {
+            const std::string_view trimmed = trimTrivia(comments);
+            if (!trimmed.empty())
+              pendingLines.emplace_back(trimmed);
+          }
+        }
+      }
+      previous = nullptr;
+    }
+  }
+
+  LeadingTriviaParts closeLeading = splitLeadingTrivia(syntax.closeParen);
+  if (!closeLeading.trailingComment.empty())
+    addTrailing(closeLeading.trailingComment);
+  pendingLines.insert(pendingLines.end(), closeLeading.ownLines.begin(),
+                      closeLeading.ownLines.end());
+  result.beforeCloseLines = std::move(pendingLines);
+  return result;
+}
+
+void appendCommentLines(std::string& out, int indent,
+                        const std::vector<std::string>& lines) {
+  for (const auto& line : lines) {
+    if (line.empty())
+      out += '\n';
+    else
+      appendLine(out, indent, line);
+  }
+}
+
 } // namespace
 
 bool isInterfaceInstanceMember(const infer::InferredModule& inferred,
@@ -226,6 +496,11 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
                      return a->portName < b->portName;
                    });
 
+  const int connectionIndent = indent + (kConnectionIndent - kModuleIndent);
+  InstanceComments comments;
+  if (instance.syntax)
+    comments = collectInstanceComments(*instance.syntax, connectionIndent);
+
   std::string header(instance.moduleName);
   const std::string parameters = parameterOverrides(instance.parameters, ctx);
   if (!parameters.empty()) {
@@ -237,22 +512,46 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
   header += instanceName;
 
   if (connections.empty()) {
-    appendLine(out, indent, header + " ();");
+    if (comments.beforeCloseLines.empty()) {
+      appendLine(out, indent, header + " ();");
+      return;
+    }
+    appendLine(out, indent, header + " (");
+    appendCommentLines(out, connectionIndent, comments.beforeCloseLines);
+    appendLine(out, indent, ");");
     return;
   }
 
   appendLine(out, indent, header + " (");
   for (size_t i = 0; i < connections.size(); ++i) {
     const infer::InstanceConnection& connection = *connections[i];
+    const auto commentIt = comments.byPort.find(connection.portName);
+    const ConnectionComments* connectionComments =
+        commentIt == comments.byPort.end() ? nullptr : &commentIt->second;
+    if (connectionComments)
+      appendCommentLines(out, connectionIndent, connectionComments->leadingLines);
     std::string line = ".";
+    if (connectionComments)
+      line += connectionComments->afterDot;
     line += connection.portName;
+    if (connectionComments)
+      line += connectionComments->afterPort;
     line += '(';
+    if (connectionComments)
+      line += connectionComments->insideBefore;
     line += connectionExpression(connection, ctx);
+    if (connectionComments)
+      line += connectionComments->insideAfter;
     line += ')';
+    if (connectionComments)
+      line += connectionComments->afterClose;
     if (i + 1 != connections.size())
       line += ',';
-    appendLine(out, indent + (kConnectionIndent - kModuleIndent), line);
+    if (connectionComments)
+      line += connectionComments->trailingComment;
+    appendLine(out, connectionIndent, line);
   }
+  appendCommentLines(out, connectionIndent, comments.beforeCloseLines);
   appendLine(out, indent, ");");
 }
 
