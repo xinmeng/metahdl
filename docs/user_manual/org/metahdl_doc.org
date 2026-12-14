@@ -252,6 +252,66 @@ assign quad     = lanes[0];
 assign taps[2]  = {lanes[1], lanes[0]};
 #+end_src
 
+*** Struct and union member references
+A signal declared with a named packed struct or union type can be
+referenced member by member: ~signal.field~ selects one member,
+~signal.hdr.sub~ walks a nested type, and a packed selection may
+precede the member (~frames[i].hdr.len~).  The reference contributes
+the packed width of the selected member, so it sizes the logic it
+feeds exactly like a plain net.
+
+Member widths are resolved from the type layout recorded in the
+module database: nested named and inline struct, union and enum
+members and package-scoped types all contribute.  The base signal
+must be declared with a named type the database knows; an undeclared
+net carries no type declaration and the reference passes through
+without width evidence (see
+[[#sec:known-limitations][Known Limitations]]).  Member references
+are emitted verbatim, on the right-hand side and as assignment
+targets alike; every member write counts as a driver of the base net
+for the multiple-driver check.
+
+#+caption: Packed struct types (package and module in ~msg_sink.sv~)
+#+begin_src verilog -n
+package msg_pkg;
+  typedef enum logic [1:0] { IDLE = 2'd0, RUN = 2'd1 } state_e;
+  typedef struct packed {
+    logic [15:0] addr;
+    logic [7:0]  len;
+  } hdr_t;
+  typedef struct packed {
+    hdr_t    hdr;
+    state_e  state;
+    logic    last;
+  } msg_t;
+endpackage
+
+module msg_sink
+  import msg_pkg::*;
+  (
+  input  msg_t  msg,
+  output hdr_t  echo
+);
+endmodule
+#+end_src
+
+#+caption: Reading nested members (~struct_demo.mhdl~)
+#+begin_src verilog -n
+input  msg_pkg::msg_t msg_in;
+output msg_pkg::hdr_t echo;
+
+msg_sink u (
+  .msg(msg_in),
+  .echo(echo)
+);
+
+nonport [15:0] addr;               // width of msg_in.hdr.addr
+nonport [1:0]  state;              // width of msg_in.state
+
+assign addr  = msg_in.hdr.addr;
+assign state = msg_in.state;
+#+end_src
+
 *** Parameters
 ~parameter~ and ~localparam~ declare compile-time constants.  Their
 values participate in port, net and instance width expressions; a
@@ -267,6 +327,45 @@ localparam ADDR_W = 10;
 input  [ADDR_W-1:0] addr;
 output [WIDTH-1:0]  data;
 #+end_src
+
+** Packages
+A ~package ... endpackage~ declaration in the body is copied to the
+generated file before the module, and ~import pkg::*;~ and
+~import pkg::item;~ statements are accepted.  Imported ~localparam~
+constants fold into declaration ranges, parameter values and traced
+instance widths; an ambiguous wildcard name stays unbound.  A
+qualified constant such as ~cfg_pkg::WIDTH~ is usable without an
+import and keeps its qualified spelling in the generated range, while
+an imported name is printed bare with the synthesized ~import~.
+
+Package typedefs are usable as declaration types.  A module that
+mentions a type owned by a package (a package-qualified declaration
+or a typed instance port) receives one ~import <package>::*;~ per
+owning package in the generated source, and the declarations print
+the unqualified type name.  The package declaration itself must be
+visible: keep it in the SystemVerilog file of an instantiated module
+(the module lookup loads that file) or list the source file on the
+command line.
+
+#+caption: Package constants and an import (package in the same file)
+#+begin_src verilog -n
+package cfg_pkg;
+  localparam WIDTH = 8;
+endpackage
+
+import cfg_pkg::*;
+
+input  [WIDTH-1:0] din;
+output [WIDTH-1:0] dout;
+
+assign dout = din;
+#+end_src
+
+The generated module keeps the package declaration, re-emits the
+import inside the module body and folds ~WIDTH~ to 8 in the port
+ranges.  Package-scoped struct and enum types follow the same rule;
+the struct example above shows the synthesized
+~import msg_pkg::*;~.
 
 ** Combinational Logic
 There are two and *only two* code blocks in mhdl for combinational
@@ -474,7 +573,79 @@ The default instance name is ~x_<module>~; repeated default names
 receive a numeric suffix (~x_ram_2~, ...) so the generated names stay
 unique.
 
+** Interfaces
+SystemVerilog interfaces connect a group of related signals between
+modules.  The interface definition stays in SystemVerilog; the
+compiler reads it through the module database (an ~-ib~ tree) or from
+a source file listed on the command line, and validates the modport a
+consumer requires.  The definition must be reachable: keep it in the
+file named after an instantiated module (the lookup finds a module by
+its source file stem), or pass the interface source explicitly.
+
+An interface instance is declared with the interface type, with or
+without parentheses: ~bus_if bus;~ or ~bus_if bus();~.  The instance
+is emitted before the module instances, and a connection is a simple
+instance name, either explicit (~.bus(bus)~) or through the default
+same-name rule.  A name that is not declared is not an error: the
+connection propagates upward as an enclosure interface port carrying
+the child port's type and modport, so the enclosing module exposes
+~bus_if.slave_mp bus;~ and an upper level connects or propagates it
+further.  Interface arrays are sized by their constant-folded
+dimensions.
+
+A member of a declared instance is referenced hierarchically,
+~bus.req~.  IEEE Std 1800-2017 25.10 makes that access legal
+regardless of the modport, so only the member name is checked.
+Through an inferred interface port the modport is enforced instead:
+reading a member the modport declares ~input~ and writing one it
+declares ~output~ are allowed; the opposite directions are rejected
+with ~mhdl::infer.interface-member-direction~.  One member level is
+resolved, and the interface declaration supplies the member's width
+(see [[#sec:known-limitations][Known Limitations]] for the remaining
+boundaries).
+
+#+caption: Interface definition and consumer (~bus_user.sv~)
+#+begin_src verilog -n
+interface bus_if;
+  logic req;
+  logic ack;
+
+  modport slave_mp  (input  req, output ack);
+  modport master_mp (output req, input  ack);
+endinterface
+
+module bus_user (bus_if.slave_mp bus);
+endmodule
+#+end_src
+
+#+caption: Declared interface instance (~iface_demo.mhdl~)
+#+begin_src verilog -n
+bus_if bus;
+
+bus_user u ();
+
+assign bus.req = req;
+assign ack = bus.ack;
+#+end_src
+
+#+caption: Propagated interface port (~iface_prop.mhdl~)
+#+begin_src verilog -n
+bus_user u ();
+
+assign req_seen = bus.req;        // slave_mp input: readable
+assign bus.ack  = ack_drv;        // slave_mp output: writable
+#+end_src
+
+The first top declares its own instance and drives the modport input
+hierarchically; the second declares nothing, so the generated module
+exposes ~bus_if.slave_mp bus;~ and the modport directions apply.  The
+Verilog-2001 output mode cannot represent interface ports (see
+[[#sec:known-limitations][Known Limitations]]).
+
 ** Generate Constructs
+:properties:
+:id: generate-constructs
+:end:
 Generate constructs follow SystemVerilog: a ~generate ... endgenerate~
 region, ~for~ loops, ~if~ and ~case~ constructs, and ~genvar~
 declarations.  mhdl members, including declarations, instances,
@@ -516,6 +687,100 @@ output dup;
 for (genvar k = 0; k < 2; k++) begin : g_dup
   assign dup = din[k];       // warning: net 'dup' has 2 drivers
 end
+#+end_src
+
+*** Variable scope and port inference
+Where a variable is declared decides whether it can become a port.
+A module-level declaration takes part in the single module-wide width
+and direction inference: one net backs every block instance, its
+width joins the constraints of all iterations, and it appears in the
+port list exactly like a signal that never enters a generate block.
+A declaration inside a generate block belongs to the block instance
+instead.  It is emitted inside the block (a ~nonport~ becomes a
+~logic~ there), every iteration owns a distinct net, its width may
+mention the genvar, and it never appears in the module port list.
+Referencing such a name from outside its block is rejected with
+~mhdl::infer.generate-cross-block-reference~: the outside reference
+would otherwise create an unrelated implicit net next to the
+per-iteration one.  An undeclared ff target inside a loop is
+iteration-local storage too; it is declared inside the block and
+never becomes a port.
+
+#+caption: Module-level and block-local declarations
+#+begin_src verilog -n
+parameter N = 4;
+
+genvar i;
+
+input  [7:0] din;
+input        en;
+output [7:0] q;
+
+nonport [N-1:0] picked;            // module-level net, shared
+
+for (i = 0; i < N; i++) begin : g_lane
+  nonport seen;                    // one net per block instance
+  assign seen = din[i] & en;
+  assign picked[i] = seen;
+end
+
+assign q = picked;
+#+end_src
+
+The generated module has the ports ~din~, ~en~ and ~q~ only; ~picked~
+is an internal module-level net and ~seen~ is declared inside
+~g_lane~, once per iteration.
+
+Undeclared instance-connection nets inside a loop follow a middle
+rule.  They start as iteration-local storage; when the local width
+solve proves that the width and packed shape do not mention the
+genvar, the net is promoted to the enclosing module and ordinary
+direction inference turns it into a port shared by every iteration.
+A genvar-dependent width, such as the output of a parameterized
+child, cannot be spelled outside the block and keeps the net
+block-local.  A generate ~if~ or ~case~ branch outside a loop is a
+single instance, so its undeclared connection nets always infer
+enclosing module ports.
+
+#+caption: Promoted and block-local connection nets
+#+begin_src verilog -n
+parameter N = 4;
+
+genvar i;
+
+input  [7:0] din;
+output [7:0] q;
+
+for (i = 0; i < N; i++) begin : g_lane
+  lane_cell u (.din(cell_en), .dout());
+  lane_cell #(.W(i + 1)) v (.din(din[i:0]), .dout(lane_q));
+  assign q[i] = lane_q[i] & cell_en;
+end
+#+end_src
+
+Here ~cell_en~ is a scalar net independent of the genvar, so the
+enclosing module gains the input port ~cell_en~; ~lane_q~ has the
+genvar-dependent width ~W = i + 1~ and stays a ~logic [i:0]~ inside
+the block.  Declaring a connection net at module level always wins:
+the declaration is used, no promotion is attempted, and no duplicate
+net is created.
+
+Only instance connections are lifted this way.  An undeclared name
+used by a plain ~assign~ inside a loop is not brought into module
+inference: a read stays an undeclared identifier in the generated
+module, a write is not counted as a driver, and no port is inferred
+from the block use.  Declare such a net at module level for a shared
+or exported net, or inside the block for per-iteration storage (see
+[[#sec:known-limitations][Known Limitations]]).
+
+#+caption: A generated local cannot cross its block
+#+begin_src verilog -n
+for (i = 0; i < N; i++) begin : g_lane
+  nonport seen;
+  assign seen = din[i];
+end
+
+assign q[0] = seen;      // error: generated name referenced outside its block
 #+end_src
 
 ** Parameter Tracing
@@ -656,27 +921,73 @@ rawcode
 endrawcode
 #+end_src
 
-Three commands control the compiler from the source:
+*** Compiler commands
+Compiler commands share the form ~metahdl ...;~.  They may be
+written at the compilation-unit level or among the members of a module,
+and the preprocessor expands macros inside them before the parser sees
+them, so they can be selected with conditional compilation.  Commands
+are not supported inside a generate construct: an activated generate
+body rejects them with ~mhdl::infer.generate-unsupported~, and a
+pass-through branch copies them into the generated source verbatim
+(see [[#sec:known-limitations][Known Limitations]]).
 
-- ~metahdl message "text";~ prints a message on stderr while compiling;
-- ~metahdl exit;~ stops compilation with exit code 1;
-- ~metahdl parse "text";~ parses the string as mhdl source and splices
-  its members into the module body at that position.  Macros and
-  include paths of the containing file apply inside the injected text.
+#+ATTR_LATEX: :environment longtable  :align |l|p{.58\textwidth}|
+#+caption: Compiler commands  \label{tab:com_cmds}
+|-----------------------------+-------------------------------------------------------------------------------------------------|
+| Form                        | Behavior                                                                                        |
+|-----------------------------+-------------------------------------------------------------------------------------------------|
+| metahdl message "text";     | Print ~text~ on stderr with the source location and continue.                                   |
+| metahdl exit;               | Stop compilation at this statement; the process exits with code 1.                              |
+| metahdl parse "text";       | Parse ~text~ as mhdl source and splice its members into the module body at this position.       |
+|                             | Macros and include paths of the containing file apply inside the injected text.                 |
+| metahdl var = value;        | Assign control variable ~var~.  An MVAR assignment applies to the whole module (the last         |
+|                             | assignment wins); an EVAR assignment takes effect from this point on.                           |
+| metahdl + var;              | Enable a boolean control variable; same as ~metahdl var = true;~.                              |
+| metahdl - var;              | Disable a boolean control variable; same as ~metahdl var = false;~.                            |
+| metahdl var;                | Accepted but does nothing; the compiler warns ~mhdl::infer.control-noop~.                       |
+|-----------------------------+-------------------------------------------------------------------------------------------------|
 
-#+caption: Compiler commands
+The complete variable list is below; meaning, defaults and the
+MVAR/EVAR scoping rules are described in
+[[id:abe43d11-89e0-4c42-8502-9d9c56580fd2][User Control]].
+
+#+ATTR_LATEX: :environment longtable  :align |l|c|c|p{.5\textwidth}|
+#+caption: Control variables  \label{tab:com_ctrl_vars}
+|-------------------+-------+----------------+------------------------------------------------------------------------------------|
+| Name              | Scope | Type           | Accepted values                                                                    |
+|-------------------+-------+----------------+------------------------------------------------------------------------------------|
+| modname           | MVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| outfile           | MVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| portchk           | MVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| hierachydepth     | MVAR  | positive int   | An integer greater than zero.                                                      |
+| clock             | EVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| reset             | EVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| relaxedfsm        | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| exitonwarning     | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| exitonlintwarning | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+|-------------------+-------+----------------+------------------------------------------------------------------------------------|
+
+Misuse is reported as a warning and compilation continues:
+~mhdl::driver.unknown-control~ for a name that is not in the table,
+~mhdl::driver.control-type~ when ~+~ or ~-~ is applied to a non-boolean
+variable or when a value is not a scalar,
+~mhdl::driver.control-value~ for a boolean or integer value outside
+the accepted set or for an empty string, and
+~mhdl::infer.control-noop~ for a bare ~metahdl var;~ statement.
+
+#+caption: Using compiler commands
 #+begin_src verilog -n
 `if WIDTH > 64
 metahdl message "width exceeds the supported range";
 metahdl exit;
 `endif
 
+metahdl + portchk;
+metahdl relaxedfsm = false;
+metahdl hierachydepth = 32;
+
 metahdl parse "nonport spare; assign spare = din[0];";
 #+end_src
-
-Variable assignments (~metahdl name = value~, ~metahdl + var~,
-~metahdl - var~) and the full control variable list are described in
-[[id:abe43d11-89e0-4c42-8502-9d9c56580fd2][User Control]].
 
 * Preprocessor
 :PROPERTIES:
@@ -936,7 +1247,7 @@ scope (MVAR or EVAR) are listed with variable name.
 | hierachydepth     | MVAR  | postitive int | 300            | Maximum level of module instantiation.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | clock             | EVAR  | string        | clock          | Default clock name used for ~ff-endff~ and ~fsm-endfsm~                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | reset             | EVAR  | string        | reset_n        | Default reset name used for ~ff-endff~ and ~fsm-endfsm~                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| relexedfsm        | EVAR  | boolean       | true           | Set severity of connectivity/reachability error checked in FSM. If it is true, relaxed FSM programming mode is enabled, all dead states or unreachable states are acceptable, compiler only reports warning when such states are encountered, and continues processing. if it is false, FSM programming is in strict mode, any dead state or unreachable state is considered to be fatal error, compiler will report error and stop processing if such state is checked. |
+| relaxedfsm        | EVAR  | boolean       | true           | Set severity of connectivity/reachability error checked in FSM. If it is true, relaxed FSM programming mode is enabled, all dead states or unreachable states are acceptable, compiler only reports warning when such states are encountered, and continues processing. if it is false, FSM programming is in strict mode, any dead state or unreachable state is considered to be fatal error, compiler will report error and stop processing if such state is checked. |
 | exitonwarning     | EVAR  | boolean       | false          | Set severity of /normal parsing warning/, such as width mismatch. If it is true, compiler exits on any warning.                                                                                                                                                                                                                                                                                                                                                          |
 | exitonlintwarning | EVAR  | boolean       | false          | Warning from port validation, multiple driver checking are categorized as lint warning. If this variable is set to true, compiler will exit on any lint warning.                                                                                                                                                                                                                                                                                                         |
 |-------------------+-------+---------------+----------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -1072,6 +1383,8 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--macro-case-modifier~ |          | Wrap ~unique~ / ~priority~ case statements in an ~ifdef USE_UNIQUE~ block.        |
 | ~--eliminate-case-modifier~ |      | Remove ~unique~ / ~priority~ case modifiers from Verilog output.                  |
 | ~--force-width-output~ |           | Attach an explicit range to every generated signal, even when the source omits it. |
+| ~--warn-width-mismatch~ |         | Report assignments whose right-hand side is wider than the selected left-hand side (~mhdl::infer.width-mismatch~). This is the compiler-mode default. |
+| ~--no-warn-width-mismatch~ |      | Disable the width-mismatch truncation warning.                                    |
 | ~--preserve-postpp-file~ |         | Write the post-preprocessed source as ~<source>.postpp~ next to the output.       |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
@@ -1090,6 +1403,18 @@ Invalid directories in that variable produce a warning and are
 skipped.  The ~-env~ option displays the environment variables that
 the legacy compiler used; ~METAHDL_OUTPUT_PATH~ is reported but the
 output directory is selected by ~-o~.
+
+An assignment is context-determined: a right-hand side wider than the
+selected left-hand side silently truncates the value.  Compiler mode
+reports these truncations by default as warning
+~mhdl::infer.width-mismatch~, including when the left-hand side width
+comes from its select uses (~assign a[7:0] = 16'hdead;~) or a narrower
+selected slice (~assign w[0+:2] = 8'hff;~); a whole-net conflict with an
+explicitly declared net is already covered by the legacy
+~width-conflict~ warning.  ~--no-warn-width-mismatch~ disables the
+width-mismatch reports and ~--warn-width-mismatch~ restores them.
+Instances and concatenation targets are never reported: their widths
+are connection-checked or per-operand.
 
 #+caption: Compiler mode examples
 #+begin_src shell -n
@@ -1236,6 +1561,17 @@ it pass through without the usual inference and validation guarantees.
   ...);~) is instantiated with an empty connection list: the actual
   connections are dropped from the generated source without a
   diagnostic, producing ~name inst();~.
+- An undeclared net referenced by a plain ~assign~ inside an active
+  generate loop is not lifted into module-level inference.  A pure
+  read stays an undeclared identifier in the generated module, a
+  write inside the block is not counted as a driver (a separate
+  module-level read can even infer the net as an input port), and no
+  port is inferred from the block use.  Declare the net at module
+  level for a shared/exported net, or inside the block for
+  per-iteration storage.  Undeclared instance-connection nets are the
+  exception: they are promoted to the enclosing module when their
+  width does not use the genvar (see
+  [[id:generate-constructs][Generate Constructs]]).
 
 ** Typed Nets
 - A typed internal net is emitted as a variable rather than a net.
@@ -1287,6 +1623,15 @@ it pass through without the usual inference and validation guarantees.
   as-is, and the generated SystemVerilog violates IEEE Std 1800-2017
   9.2.2.4; a downstream compiler reports ~AlwaysFFEventControl~.  A
   plain ~always~ process with the same sensitivity list is accepted.
+
+** Compiler Commands
+- Compiler commands belong at the compilation-unit level or among the
+  members of a module.  Inside a generate construct an activated body
+  rejects them with ~mhdl::infer.generate-unsupported~, but a branch
+  whose body contains only plain SystemVerilog and ~rawcode~ members
+  stays pass-through and copies the command into the generated source
+  verbatim instead of running it.  Keep ~metahdl~ commands outside
+  generate constructs.
 
 ** Predefined Macros and Pragmas
 - The predefined ~SYNTHESIS~ and ~SYSTEMVERILOG~ macros are not

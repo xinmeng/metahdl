@@ -668,6 +668,11 @@ AnnotateMacros = 1 << 5
   `[infer][params][package]`。测试目录重组后归入 `parameter/`。
 - [ ] 符号上升范围（`[0:W-1]`）的声明宽度：内部宽度目前沿用下降假设
   （`2-W`），仅边界检查使用折叠后的 span；补 max/min 宽度表达式后统一。
+- [ ] generate pass-through 分支中的 `metahdl` 命令原样泄漏到输出：常量
+  `if`/`case` 分支体只含普通 SV/rawcode 成员时整块 pass-through，
+  `metahdl message/exit/control` 文本被写进生成文件且不执行；激活分支则
+  报 `mhdl::infer.generate-unsupported`。已记入手册 Known Limitations
+  “Compiler Commands”；考虑在 generate 分析阶段统一拒绝命令。
 - [ ] compare_wx 已知差异收敛：3 个 `ifdef RTL_ASSERTION_ON` 内 assertion
   代码、1 个 unpacked 数组声明写法（见 `expected_logic.tsv`）。
 
@@ -774,6 +779,13 @@ AnnotateMacros = 1 << 5
 - [ ] 如需在 submodule 内做本地修改，扩展 `vendor.py` 单独跟踪 submodule patch。
 - [ ] 重新生成 DWC 测试报告，纳入单根修复和宏注解结果。
 - [ ] 为 workbook 中的命令建立可执行脚本，减少手工步骤。
+- [ ] generate 循环内普通 `assign` 引用的未声明网未进入模块推断：读不声明、
+  写不计 driver（块外再读会被误推成 input 端口），可生成依赖隐式网的 SV。
+  用例：`assign tmp = din[i];`（块内读写）与
+  `assign picked[i] = din[i];`（块内写、块外读 → input 端口 + 标量索引告警）。
+  期望：与连接网一致的迭代局部隐式网（块内声明）并在块外引用时报
+  `mhdl::infer.generate-cross-block-reference`；或显式提升到模块级。
+  已在 user manual 的 Known Limitations 记录，暂要求用户显式声明。
 
 ** RTL 阅读能力
 - [ ] 开发 Driver 追踪脚本：输入信号（可精确到 bit），用 `drivers -> fan_in -> where`
@@ -3021,3 +3033,92 @@ User Guide》U-2022.12-SP3 的 Table 1、第 1–10 章可综合语法点和附�
 被拒绝或丢弃；module body 的 unpacked struct、parameter type 端口、
 变量索引 unpacked MDA 被 oracle 拒绝；声明内 pragma 被丢弃；预定义
 `SYNTHESIS`/`SYSTEMVERILOG` 宏未定义。详见套件 README 的 skip register。
+
+* 开发记录（2026-12-14）：赋值宽度截断警告
+需求：`assign a[7:0] = 16'hdead;` 这类 RHS 宽于 LHS 的截断此前是静默的
+（宽度推断以 select 证据定宽，整表达式 RHS 不参与加宽）。mhdlc 编译模式
+默认报告；Design Analysis 模式默认不报、需要参数开启（该模式由 Python
+netlist 包执行，尚未接入本检查）。
+
+- 编译模式默认开启宽度截断警告；新增 `--no-warn-width-mismatch` 关闭，
+  `--warn-width-mismatch` 显式开启（`Options::warnWidthMismatch = true`），
+  经 `infer::InferOptions{.warnWidthMismatch}` 传入 `inferModule`（推断
+  API 本身默认 false）。
+- 新诊断 `mhdl::infer.width-mismatch`（Warning）：RHS 常量宽于所选 LHS
+  常量时报告，消息含两侧位数与 "the value is truncated"。
+- 与既有 `width-conflict` 的关系：显式声明的整网冲突仍默认报告（wx
+  兼容，不受开关控制）；新增检查只补枚举推断宽度与窄 select 切片的静默
+  场景。同名网络已由 `width-conflict` 报告时不重复报告（`reportedConflicts`
+  去重）。
+- 边界：仅在相位 B（oracle）结束后用最终 widths 评估一次；generate 局部
+  约束、过程局部变量（`NameClass::Local`）、带 unpacked 维度的声明
+  （select 可能寻址元素而非 packed 位）跳过；实例连接与拼接目标不参与
+  （实例宽度冲突仍是 error）。
+- LHS 宽度用 `inferWidth(lhs)` 取所选切片：`a[7:0]`→8、`w[0+:2]`→2、
+  未声明 `b`→最终推断宽度（与 RHS 相等，不误报）。
+
+*** 测试与验证
+
+- 单元测试 `infer_width_test.cpp` 3 个新用例（推断 API 默认静默/开启后
+  报告、窄切片按所选宽度比较、开启时不重复 `width-conflict`）；另有
+  `options_test.cpp` 解析用例（编译模式默认 true，`--no-...` 置 false）。
+- golden 套件登记用户新增的 `array_1.mhdl`（`assign a[7:0] = 8'd0;`
+  + `assign b = a[0+:2];`，等宽无截断），新增
+  `expected/array_1/array_1.sv`；runner 37/37 通过。
+- 验证：`mhdlc_tests` 561 用例 / 5149 断言全部通过；全量 `ctest`
+  41/41 通过（182.36 s）；`ctest -R '^golden$'` 通过。
+
+* 开发记录（2026-12-14）：手册 Syntax 章补充特性说明
+在 `docs/user_manual/org/metahdl_doc.org` 的 Syntax 章新增三节，并用中立
+小例子验证（cfg_pkg / msg_pkg / bus_if / lane_cell）：
+
+- Declarations → Struct and union member references：成员引用宽度来自模块库
+  类型布局（嵌套 struct/union/enum、package 类型）；基信号须有具名类型声明；
+  成员引用原样输出，成员写按基网一条 driver 计入 multi-driver。
+- Packages：同文件 package 原样输出、import 参与宽度/参数折叠、`pkg::K`
+  保持限定拼写；package 类型按所属包合成 `import <pkg>::*;`。
+- Interfaces：定义可达性（`-ib` 模块文件或命令行 SV 文件）、声明实例与
+  modport 校验、未声明连接向上推断 enclosure port、成员访问的层级/modport
+  方向规则、参数折叠接口数组。
+- Generate Constructs 新增 “Variable scope and port inference”：模块级声明
+  共享且可成端口；块内声明逐迭代、永不成端口、跨块引用报错；循环内未声明
+  的连接网在宽度不含 genvar 时提升为模块端口，含 genvar 时留在块内；普通
+  assign 的未声明网不进入模块推断（已记入 Known Limitations 与待办）。
+
+验证：所有示例用当前二进制编译 exit 0（cross-block 片段按文档报
+`generate-cross-block-reference`）；PDF 重编 90 页并同步。
+
+* 开发记录（2026-12-14）：手册 Syntax 章 compiler commands 小节
+在 `docs/user_manual/org/metahdl_doc.org` 的 “Raw Code and Compiler
+Commands”（3.11）下新增 3.11.1 “Compiler commands”，用两张表列出全部
+命令形式与控制变量；同时修正 User Control 变量表中的 `relexedfsm`
+拼写为 `relaxedfsm`（与 metahdl_vars.cpp、wx `Wrapper.hh` 一致）。
+
+- 命令形式表（表 3.1）：`metahdl message "text";`（stderr + 位置）、
+  `metahdl exit;`（rc=1）、`metahdl parse "text";`（作为成员 splice，
+  含文件宏/include 生效）、`metahdl var = value;`（MVAR 全模块、last
+  wins；EVAR 自此点生效）、`metahdl + var;` / `metahdl - var;`（布尔
+  置位/清零）、bare `metahdl var;`（noop，`mhdl::infer.control-noop`）。
+- 控制变量表（表 3.2）：modname/outfile（string MVAR）、portchk（bool
+  MVAR）、hierachydepth（positive int MVAR）、clock/reset（string
+  EVAR）、relaxedfsm/exitonwarning/exitonlintwarning（bool EVAR），
+  取值：非空标量 / true,false,1,0 / 正整数；语义、默认值指回 User
+  Control。
+- 诊断说明：unknown-control、control-type、control-value、control-noop
+  均为 warning，编译继续；`metahdl exit;` 是唯一改变退出码的命令。
+- 放置规则：可在编译单元级或模块成员处；generate 内不支持——激活
+  分支报 `mhdl::infer.generate-unsupported`，纯 SV/rawcode 的
+  pass-through 分支原样把命令文本写进输出（新增 Known Limitations
+  “Compiler Commands” 与待办）。
+
+行为核对（`~/tmp/cmd_probe`，中立例子，均用 build/slang-mhdlc 实测）：
+message 输出 `[M-MSG: "text"] file:line:col` 到 stderr；exit 打印
+`[M-Exit]` 且 rc=1；parse 注入的 `nonport spare;` 与 assign 出现在生成
+模块中；bare `metahdl portchk;` 报 control-noop，未知名另报
+unknown-control；`portchk = 3`、`hierachydepth = 0/-2`、
+`relaxedfsm = maybe` 报 control-value，`+ modname` 报 control-type；
+generate 循环体内的 rawcode/control 报 generate-unsupported，常量
+`if (1)` 纯 pass-through 分支不报错但把 `metahdl ...;` 文本留在输出中。
+
+验证：PDF 重编 91 页（表 3.1/3.2、Listing 3.29 渲染正常，长表跨页
+续排）并同步到 `docs/user_manual/metahdl_doc.pdf`。

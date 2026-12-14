@@ -30,7 +30,7 @@
 
 
 \chapter{Introduction}
-\label{sec:org521169c}
+\label{sec:org8dc8ec6}
 MetaHDL (shorted as "mhdl" in this document) is an HDL aims at
 synthesizable digital VLSI designs (commonly known as RTL designs).
 mhdl selectively inherits SystemVerilog
@@ -41,7 +41,7 @@ using mhdl.  A compiler named \texttt{mhdlc} is implemented to translate mhdl
 to SystemVerilog or Verilog
 
 \section{Features}
-\label{sec:org1792354}
+\label{sec:org273757e}
 \begin{enumerate}
 \item Comprehensive Preprocessor
 
@@ -67,45 +67,45 @@ to SystemVerilog or Verilog
 \end{enumerate}
 
 \section{Document Organization}
-\label{sec:orgcb8a9ab}
+\label{sec:org158d03a}
 In the reset of this manual, mhdl syntax and usage will be documented in
 detail, following is the organization of this document:
 
 \begin{itemize}
-\item \hyperref[sec:org1d2056c]{Basic Concepts} gives many basic and important concepts behind
+\item \hyperref[sec:org146795b]{Basic Concepts} gives many basic and important concepts behind
 mhdl.  All readers are expected to read this chapter carefully,
 otherwise, later chapters are difficult to understand.
 
-\item \hyperref[sec:org7e8768d]{Syntax} gives major syntax explanations and sample codes. After
+\item \hyperref[sec:org20d8ddb]{Syntax} gives major syntax explanations and sample codes. After
 reading this chapter, readers can develop complex chips with
 powerful capabilities provided by mhdl.
 
-\item \hyperref[sec:org1563e04]{Preprocessor} describes preprocessor in mhdlc and support
+\item \hyperref[sec:orgb52807f]{Preprocessor} describes preprocessor in mhdlc and support
 directives. Designers can achieve script-like code configurations by
 using this build-in preprocessor, instead of writing dozens of
 one-time scripts.
 
-\item \hyperref[sec:org79b9c61]{User Control} lists various user control
+\item \hyperref[sec:org4101770]{User Control} lists various user control
 variables that alter compiler execution.
 
-\item \hyperref[sec:orge795a7f]{Command Line Options} documents all command line options accepted by
+\item \hyperref[sec:org0a9eae0]{Command Line Options} documents all command line options accepted by
 mhdlc.
 
-\item \hyperref[sec:org639b2d5]{For VPerl Designers} provides additional information for those who
+\item \hyperref[sec:org100973d]{For VPerl Designers} provides additional information for those who
 originally use vperl for daily coding.
 Differences with vperl are summarized there.
 
-\item \hyperref[sec:orgd0f6b8a]{formal syntax} is the complete formal syntax of mhdl.
+\item \hyperref[sec:org6da58d3]{formal syntax} is the complete formal syntax of mhdl.
 \end{itemize}
 
 \section{download and bug report}
-\label{sec:org82d3a87}
+\label{sec:org91a272a}
 \texttt{mhdlc} is publically available at \url{https://github.com/xinmeng/metahdl}.
 if you find any bug of mhdlc, ambiguous contents or typo in this
 document, please file issue at github. 
 
 \chapter{Basic Concepts}
-\label{sec:org1d2056c}
+\label{sec:org146795b}
 RTL designs are not like other programming, there are few local
 variables.  In addition to physical resources occupation semantics,
 RTL variables also represent nets or connections.  Physical elements
@@ -155,21 +155,21 @@ Ports and variable declarations are dynamically updated according to
 logic configuration.
 
 \chapter{Syntax}
-\label{sec:org7e8768d}
+\label{sec:org20d8ddb}
 mhdl selectively inherits synthesizable syntax of SystemVerilog,
 eliminates unnecessary variants, extends module instantiation syntax,
 add new syntax for flip-flop and FSM.  Verilog or SystemVerilog
 designers will find it quite intuitive to use mhdl syntax.  In the rest
 of this chapter, major syntax are presented with examples, refer to
-\hyperref[sec:orgd0f6b8a]{Formal Syntax} for complete syntax.
+\hyperref[sec:org6da58d3]{Formal Syntax} for complete syntax.
 
 
 \section{Compilation Unit}
-\label{sec:orgc1e5281}
+\label{sec:org27f4329}
 A \texttt{.mhdl} file contains one module body.  There is no \texttt{module} header
 and no \texttt{endmodule}: the module name is the file base name, and it can
 be overridden by the \texttt{modname} control variable (see
-\hyperref[sec:org79b9c61]{User Control}).  Ports,
+\hyperref[sec:org4101770]{User Control}).  Ports,
 nets and registers are inferred from the code blocks, so most files
 need no declarations at all.
 
@@ -179,7 +179,7 @@ module instantiations, generate constructs, raw code and compiler
 commands.  The preprocessor runs first and produces the source text
 that the body parser sees; `include pulls another file into the token
 stream, `define and the MetaHDL directives expand in place (see
-\hyperref[sec:org1563e04]{Preprocessor}), and
+\hyperref[sec:orgb52807f]{Preprocessor}), and
 \texttt{metahdl parse "..."} splices additional source text into the body.
 
 \begin{lstlisting}[language=verilog,label= ,caption={A complete mhdl module},captionpos=b,firstnumber=1,numbers=left]
@@ -201,7 +201,7 @@ endff
 \end{lstlisting}
 
 \section{Declarations}
-\label{sec:orga12e6ea}
+\label{sec:org4c52508}
 Declarations are optional and constrain inference.  A declared signal
 keeps the declared direction, type and width; a signal that is never
 declared gets its direction from how it is used (read, written or
@@ -210,7 +210,7 @@ Automatic declarations make most RTL code shorter, while explicit
 declarations document intent and are required for port validation.
 
 \subsection{Port declarations}
-\label{sec:org8a03665}
+\label{sec:orga6f74ca}
 Ports are declared with \texttt{input}, \texttt{output} or \texttt{inout}, followed by an
 optional data type and optional packed dimensions.  One declaration
 may name several signals separated by commas.
@@ -224,7 +224,7 @@ inout  wire          pad;
 \end{lstlisting}
 
 \subsection{Internal signals}
-\label{sec:org7387987}
+\label{sec:org25e0d09}
 \texttt{nonport} declares an internal signal that must never become a port,
 with optional packed dimensions.  Without \texttt{nonport} a signal with both
 a driver and a sink would already be internal; the declaration fixes
@@ -239,7 +239,7 @@ assign idle = (state == 4'd0);
 \end{lstlisting}
 
 \subsection{Forced port declarations}
-\label{sec:org3657aaf}
+\label{sec:orgfed677b}
 Inference decides a port direction from usage: a signal that is only
 read inside the module is an input, a signal that is only written is
 an output.  When the intended direction differs, \texttt{force} fixes it
@@ -253,7 +253,7 @@ assign status_out = status;
 \end{lstlisting}
 
 \subsection{Data types and arrays}
-\label{sec:orgd0a492b}
+\label{sec:org3c6877d}
 mhdl accepts the synthesizable SystemVerilog type system: the
 four-state \texttt{logic} and \texttt{reg}, the two-state \texttt{bit}, integer types, net
 types such as \texttt{wire}, user types from \texttt{typedef}, packages and
@@ -272,8 +272,67 @@ assign quad     = lanes[0];
 assign taps[2]  = {lanes[1], lanes[0]};
 \end{lstlisting}
 
+\subsection{Struct and union member references}
+\label{sec:org4b648d3}
+A signal declared with a named packed struct or union type can be
+referenced member by member: \texttt{signal.field} selects one member,
+\texttt{signal.hdr.sub} walks a nested type, and a packed selection may
+precede the member (\texttt{frames[i].hdr.len}).  The reference contributes
+the packed width of the selected member, so it sizes the logic it
+feeds exactly like a plain net.
+
+Member widths are resolved from the type layout recorded in the
+module database: nested named and inline struct, union and enum
+members and package-scoped types all contribute.  The base signal
+must be declared with a named type the database knows; an undeclared
+net carries no type declaration and the reference passes through
+without width evidence (see
+\hyperref[sec:org17191ab]{Known Limitations}).  Member references
+are emitted verbatim, on the right-hand side and as assignment
+targets alike; every member write counts as a driver of the base net
+for the multiple-driver check.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Packed struct types (package and module in \texttt{msg\_sink.sv})},captionpos=b,firstnumber=1,numbers=left]
+package msg_pkg;
+  typedef enum logic [1:0] { IDLE = 2'd0, RUN = 2'd1 } state_e;
+  typedef struct packed {
+    logic [15:0] addr;
+    logic [7:0]  len;
+  } hdr_t;
+  typedef struct packed {
+    hdr_t    hdr;
+    state_e  state;
+    logic    last;
+  } msg_t;
+endpackage
+
+module msg_sink
+  import msg_pkg::*;
+  (
+  input  msg_t  msg,
+  output hdr_t  echo
+);
+endmodule
+\end{lstlisting}
+
+\begin{lstlisting}[language=verilog,label= ,caption={Reading nested members (\texttt{struct\_demo.mhdl})},captionpos=b,firstnumber=1,numbers=left]
+input  msg_pkg::msg_t msg_in;
+output msg_pkg::hdr_t echo;
+
+msg_sink u (
+  .msg(msg_in),
+  .echo(echo)
+);
+
+nonport [15:0] addr;               // width of msg_in.hdr.addr
+nonport [1:0]  state;              // width of msg_in.state
+
+assign addr  = msg_in.hdr.addr;
+assign state = msg_in.state;
+\end{lstlisting}
+
 \subsection{Parameters}
-\label{sec:org40d8c0e}
+\label{sec:org6a2823e}
 \texttt{parameter} and \texttt{localparam} declare compile-time constants.  Their
 values participate in port, net and instance width expressions; a
 parameterized module keeps the expressions symbolic and a wrapper
@@ -288,8 +347,47 @@ input  [ADDR_W-1:0] addr;
 output [WIDTH-1:0]  data;
 \end{lstlisting}
 
+\section{Packages}
+\label{sec:orgae3cfcf}
+A \texttt{package ... endpackage} declaration in the body is copied to the
+generated file before the module, and \texttt{import pkg::*;} and
+\texttt{import pkg::item;} statements are accepted.  Imported \texttt{localparam}
+constants fold into declaration ranges, parameter values and traced
+instance widths; an ambiguous wildcard name stays unbound.  A
+qualified constant such as \texttt{cfg\_pkg::WIDTH} is usable without an
+import and keeps its qualified spelling in the generated range, while
+an imported name is printed bare with the synthesized \texttt{import}.
+
+Package typedefs are usable as declaration types.  A module that
+mentions a type owned by a package (a package-qualified declaration
+or a typed instance port) receives one \texttt{import <package>::*;} per
+owning package in the generated source, and the declarations print
+the unqualified type name.  The package declaration itself must be
+visible: keep it in the SystemVerilog file of an instantiated module
+(the module lookup loads that file) or list the source file on the
+command line.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Package constants and an import (package in the same file)},captionpos=b,firstnumber=1,numbers=left]
+package cfg_pkg;
+  localparam WIDTH = 8;
+endpackage
+
+import cfg_pkg::*;
+
+input  [WIDTH-1:0] din;
+output [WIDTH-1:0] dout;
+
+assign dout = din;
+\end{lstlisting}
+
+The generated module keeps the package declaration, re-emits the
+import inside the module body and folds \texttt{WIDTH} to 8 in the port
+ranges.  Package-scoped struct and enum types follow the same rule;
+the struct example above shows the synthesized
+\texttt{import msg\_pkg::*;}.
+
 \section{Combinational Logic}
-\label{sec:org7bd3a66}
+\label{sec:org99a551d}
 There are two and \textbf{only two} code blocks in mhdl for combinational
 logic:
 
@@ -317,7 +415,7 @@ assign o2 = enabled ? i1 : i2;
 \end{lstlisting}
 
 \section{Sequential Logic}
-\label{sec:org9d4d9f0}
+\label{sec:orge6ae46c}
 There are two code blocks for sequential logic:
 
 \begin{enumerate}
@@ -329,7 +427,7 @@ The \texttt{ff-endff} block removes the repetition of the register name
 between the reset branch and the data branch.  The header optionally
 names the clock and the reset; when they are omitted, the EVARs
 \texttt{clock} and \texttt{reset} are used (defaults \texttt{clock} and \texttt{reset\_n}, see
-\hyperref[sec:org79b9c61]{User Control}).  Each item
+\hyperref[sec:org4101770]{User Control}).  Each item
 has a target expression, a data expression and an optional reset
 value.  An item without a reset value is not reset.
 
@@ -358,7 +456,7 @@ so a single item can update several bits of a register.  \texttt{always\_ff}
 remains available for designs that prefer the explicit always block.
 
 \section{FSM}
-\label{sec:org0295fec}
+\label{sec:orgac08f13}
 FSM code blocks keep the state encoding out of the source.  The header
 names the FSM and optionally the clock and reset:
 
@@ -451,7 +549,7 @@ end
 \end{lstlisting}
 
 \section{Module Instantiation}
-\label{sec:org2c57c01}
+\label{sec:org5a6f0e0}
 mhdl extends SystemVerilog instantiation so that the common cases need
 less typing.  The instance name and the connection list are optional,
 and connection rules can fill the list from port names.
@@ -500,8 +598,75 @@ The default instance name is \texttt{x\_<module>}; repeated default names
 receive a numeric suffix (\texttt{x\_ram\_2}, \ldots{}) so the generated names stay
 unique.
 
+\section{Interfaces}
+\label{sec:orga98bbbd}
+SystemVerilog interfaces connect a group of related signals between
+modules.  The interface definition stays in SystemVerilog; the
+compiler reads it through the module database (an \texttt{-ib} tree) or from
+a source file listed on the command line, and validates the modport a
+consumer requires.  The definition must be reachable: keep it in the
+file named after an instantiated module (the lookup finds a module by
+its source file stem), or pass the interface source explicitly.
+
+An interface instance is declared with the interface type, with or
+without parentheses: \texttt{bus\_if bus;} or \texttt{bus\_if bus();}.  The instance
+is emitted before the module instances, and a connection is a simple
+instance name, either explicit (\texttt{.bus(bus)}) or through the default
+same-name rule.  A name that is not declared is not an error: the
+connection propagates upward as an enclosure interface port carrying
+the child port's type and modport, so the enclosing module exposes
+\texttt{bus\_if.slave\_mp bus;} and an upper level connects or propagates it
+further.  Interface arrays are sized by their constant-folded
+dimensions.
+
+A member of a declared instance is referenced hierarchically,
+\texttt{bus.req}.  IEEE Std 1800-2017 25.10 makes that access legal
+regardless of the modport, so only the member name is checked.
+Through an inferred interface port the modport is enforced instead:
+reading a member the modport declares \texttt{input} and writing one it
+declares \texttt{output} are allowed; the opposite directions are rejected
+with \texttt{mhdl::infer.interface-member-direction}.  One member level is
+resolved, and the interface declaration supplies the member's width
+(see \hyperref[sec:org17191ab]{Known Limitations} for the remaining
+boundaries).
+
+\begin{lstlisting}[language=verilog,label= ,caption={Interface definition and consumer (\texttt{bus\_user.sv})},captionpos=b,firstnumber=1,numbers=left]
+interface bus_if;
+  logic req;
+  logic ack;
+
+  modport slave_mp  (input  req, output ack);
+  modport master_mp (output req, input  ack);
+endinterface
+
+module bus_user (bus_if.slave_mp bus);
+endmodule
+\end{lstlisting}
+
+\begin{lstlisting}[language=verilog,label= ,caption={Declared interface instance (\texttt{iface\_demo.mhdl})},captionpos=b,firstnumber=1,numbers=left]
+bus_if bus;
+
+bus_user u ();
+
+assign bus.req = req;
+assign ack = bus.ack;
+\end{lstlisting}
+
+\begin{lstlisting}[language=verilog,label= ,caption={Propagated interface port (\texttt{iface\_prop.mhdl})},captionpos=b,firstnumber=1,numbers=left]
+bus_user u ();
+
+assign req_seen = bus.req;        // slave_mp input: readable
+assign bus.ack  = ack_drv;        // slave_mp output: writable
+\end{lstlisting}
+
+The first top declares its own instance and drives the modport input
+hierarchically; the second declares nothing, so the generated module
+exposes \texttt{bus\_if.slave\_mp bus;} and the modport directions apply.  The
+Verilog-2001 output mode cannot represent interface ports (see
+\hyperref[sec:org17191ab]{Known Limitations}).
+
 \section{Generate Constructs}
-\label{sec:orgbb19904}
+\label{sec:orgb10513e}
 Generate constructs follow SystemVerilog: a \texttt{generate ... endgenerate}
 region, \texttt{for} loops, \texttt{if} and \texttt{case} constructs, and \texttt{genvar}
 declarations.  mhdl members, including declarations, instances,
@@ -543,8 +708,100 @@ for (genvar k = 0; k < 2; k++) begin : g_dup
 end
 \end{lstlisting}
 
+\subsection{Variable scope and port inference}
+\label{sec:orga077cb8}
+Where a variable is declared decides whether it can become a port.
+A module-level declaration takes part in the single module-wide width
+and direction inference: one net backs every block instance, its
+width joins the constraints of all iterations, and it appears in the
+port list exactly like a signal that never enters a generate block.
+A declaration inside a generate block belongs to the block instance
+instead.  It is emitted inside the block (a \texttt{nonport} becomes a
+\texttt{logic} there), every iteration owns a distinct net, its width may
+mention the genvar, and it never appears in the module port list.
+Referencing such a name from outside its block is rejected with
+\texttt{mhdl::infer.generate-cross-block-reference}: the outside reference
+would otherwise create an unrelated implicit net next to the
+per-iteration one.  An undeclared ff target inside a loop is
+iteration-local storage too; it is declared inside the block and
+never becomes a port.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Module-level and block-local declarations},captionpos=b,firstnumber=1,numbers=left]
+parameter N = 4;
+
+genvar i;
+
+input  [7:0] din;
+input        en;
+output [7:0] q;
+
+nonport [N-1:0] picked;            // module-level net, shared
+
+for (i = 0; i < N; i++) begin : g_lane
+  nonport seen;                    // one net per block instance
+  assign seen = din[i] & en;
+  assign picked[i] = seen;
+end
+
+assign q = picked;
+\end{lstlisting}
+
+The generated module has the ports \texttt{din}, \texttt{en} and \texttt{q} only; \texttt{picked}
+is an internal module-level net and \texttt{seen} is declared inside
+\texttt{g\_lane}, once per iteration.
+
+Undeclared instance-connection nets inside a loop follow a middle
+rule.  They start as iteration-local storage; when the local width
+solve proves that the width and packed shape do not mention the
+genvar, the net is promoted to the enclosing module and ordinary
+direction inference turns it into a port shared by every iteration.
+A genvar-dependent width, such as the output of a parameterized
+child, cannot be spelled outside the block and keeps the net
+block-local.  A generate \texttt{if} or \texttt{case} branch outside a loop is a
+single instance, so its undeclared connection nets always infer
+enclosing module ports.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Promoted and block-local connection nets},captionpos=b,firstnumber=1,numbers=left]
+parameter N = 4;
+
+genvar i;
+
+input  [7:0] din;
+output [7:0] q;
+
+for (i = 0; i < N; i++) begin : g_lane
+  lane_cell u (.din(cell_en), .dout());
+  lane_cell #(.W(i + 1)) v (.din(din[i:0]), .dout(lane_q));
+  assign q[i] = lane_q[i] & cell_en;
+end
+\end{lstlisting}
+
+Here \texttt{cell\_en} is a scalar net independent of the genvar, so the
+enclosing module gains the input port \texttt{cell\_en}; \texttt{lane\_q} has the
+genvar-dependent width \texttt{W = i + 1} and stays a \texttt{logic [i:0]} inside
+the block.  Declaring a connection net at module level always wins:
+the declaration is used, no promotion is attempted, and no duplicate
+net is created.
+
+Only instance connections are lifted this way.  An undeclared name
+used by a plain \texttt{assign} inside a loop is not brought into module
+inference: a read stays an undeclared identifier in the generated
+module, a write is not counted as a driver, and no port is inferred
+from the block use.  Declare such a net at module level for a shared
+or exported net, or inside the block for per-iteration storage (see
+\hyperref[sec:org17191ab]{Known Limitations}).
+
+\begin{lstlisting}[language=verilog,label= ,caption={A generated local cannot cross its block},captionpos=b,firstnumber=1,numbers=left]
+for (i = 0; i < N; i++) begin : g_lane
+  nonport seen;
+  assign seen = din[i];
+end
+
+assign q[0] = seen;      // error: generated name referenced outside its block
+\end{lstlisting}
+
 \section{Parameter Tracing}
-\label{sec:org2abdc94}
+\label{sec:org489426e}
 mhdl enables designers to creates parameterized module in two ways:
 \begin{enumerate}
 \item Write parameterized module in MetaHDl from draft.
@@ -663,7 +920,7 @@ endmodule
 
 
 \section{Raw Code and Compiler Commands}
-\label{sec:org3a3f304}
+\label{sec:org194d9d8}
 \texttt{rawcode ... endrawcode} passes text through to the generated file
 unchanged.  It is intended for constructs that the compiler does not
 need to understand, such as technology primitives, attributes or
@@ -676,31 +933,104 @@ rawcode
 endrawcode
 \end{lstlisting}
 
-Three commands control the compiler from the source:
+\subsection{Compiler commands}
+\label{sec:orgc14acb5}
+Compiler commands share the form \texttt{metahdl ...;}.  They may be
+written at the compilation-unit level or among the members of a module,
+and the preprocessor expands macros inside them before the parser sees
+them, so they can be selected with conditional compilation.  Commands
+are not supported inside a generate construct: an activated generate
+body rejects them with \texttt{mhdl::infer.generate-unsupported}, and a
+pass-through branch copies them into the generated source verbatim
+(see \hyperref[sec:org17191ab]{Known Limitations}).
 
-\begin{itemize}
-\item \texttt{metahdl message "text";} prints a message on stderr while compiling;
-\item \texttt{metahdl exit;} stops compilation with exit code 1;
-\item \texttt{metahdl parse "text";} parses the string as mhdl source and splices
-its members into the module body at that position.  Macros and
-include paths of the containing file apply inside the injected text.
-\end{itemize}
+\begin{longtable}{|l|p{.58\textwidth}|}
+\caption{Compiler commands  \label{tab:com_cmds}}
+\\[0pt]
+\hline
+\rowcolor{ThemeColor}\tableheader{Form} & \tableheader{Behavior}\\[0pt]
+\hline
+\endfirsthead
+\multicolumn{2}{l}{Continued from previous page} \\[0pt]
+\hline
 
-\begin{lstlisting}[language=verilog,label= ,caption={Compiler commands},captionpos=b,firstnumber=1,numbers=left]
+\rowcolor{ThemeColor}\tableheader{Form} & \tableheader{Behavior }\\[0pt]
+
+\hline
+\endhead
+\hline\multicolumn{2}{r}{Continued on next page} \\
+\endfoot
+\endlastfoot
+\hline
+metahdl message "text"; & Print \texttt{text} on stderr with the source location and continue.\\[0pt]
+metahdl exit; & Stop compilation at this statement; the process exits with code 1.\\[0pt]
+metahdl parse "text"; & Parse \texttt{text} as mhdl source and splice its members into the module body at this position.\\[0pt]
+ & Macros and include paths of the containing file apply inside the injected text.\\[0pt]
+metahdl var = value; & Assign control variable \texttt{var}.  An MVAR assignment applies to the whole module (the last\\[0pt]
+ & assignment wins); an EVAR assignment takes effect from this point on.\\[0pt]
+metahdl + var; & Enable a boolean control variable; same as \texttt{metahdl var = true;}.\\[0pt]
+metahdl - var; & Disable a boolean control variable; same as \texttt{metahdl var = false;}.\\[0pt]
+metahdl var; & Accepted but does nothing; the compiler warns \texttt{mhdl::infer.control-noop}.\\[0pt]
+\hline
+\end{longtable}
+
+The complete variable list is below; meaning, defaults and the
+MVAR/EVAR scoping rules are described in
+\hyperref[sec:org4101770]{User Control}.
+
+\begin{longtable}{|l|c|c|p{.5\textwidth}|}
+\caption{Control variables  \label{tab:com_ctrl_vars}}
+\\[0pt]
+\hline
+\rowcolor{ThemeColor}\tableheader{Name} & \tableheader{Scope} & \tableheader{Type} & \tableheader{Accepted values}\\[0pt]
+\hline
+\endfirsthead
+\multicolumn{4}{l}{Continued from previous page} \\[0pt]
+\hline
+
+\rowcolor{ThemeColor}\tableheader{Name} & \tableheader{Scope} & \tableheader{Type} & \tableheader{Accepted values }\\[0pt]
+
+\hline
+\endhead
+\hline\multicolumn{4}{r}{Continued on next page} \\
+\endfoot
+\endlastfoot
+\hline
+modname & MVAR & string & Non-empty scalar: a string literal or an identifier.\\[0pt]
+outfile & MVAR & string & Non-empty scalar: a string literal or an identifier.\\[0pt]
+portchk & MVAR & boolean & \texttt{true}, \texttt{false}, \texttt{1} or \texttt{0}.\\[0pt]
+hierachydepth & MVAR & positive int & An integer greater than zero.\\[0pt]
+clock & EVAR & string & Non-empty scalar: a string literal or an identifier.\\[0pt]
+reset & EVAR & string & Non-empty scalar: a string literal or an identifier.\\[0pt]
+relaxedfsm & EVAR & boolean & \texttt{true}, \texttt{false}, \texttt{1} or \texttt{0}.\\[0pt]
+exitonwarning & EVAR & boolean & \texttt{true}, \texttt{false}, \texttt{1} or \texttt{0}.\\[0pt]
+exitonlintwarning & EVAR & boolean & \texttt{true}, \texttt{false}, \texttt{1} or \texttt{0}.\\[0pt]
+\hline
+\end{longtable}
+
+Misuse is reported as a warning and compilation continues:
+\texttt{mhdl::driver.unknown-control} for a name that is not in the table,
+\texttt{mhdl::driver.control-type} when \texttt{+} or \texttt{-} is applied to a non-boolean
+variable or when a value is not a scalar,
+\texttt{mhdl::driver.control-value} for a boolean or integer value outside
+the accepted set or for an empty string, and
+\texttt{mhdl::infer.control-noop} for a bare \texttt{metahdl var;} statement.
+
+\begin{lstlisting}[language=verilog,label= ,caption={Using compiler commands},captionpos=b,firstnumber=1,numbers=left]
 `if WIDTH > 64
 metahdl message "width exceeds the supported range";
 metahdl exit;
 `endif
 
+metahdl + portchk;
+metahdl relaxedfsm = false;
+metahdl hierachydepth = 32;
+
 metahdl parse "nonport spare; assign spare = din[0];";
 \end{lstlisting}
 
-Variable assignments (\texttt{metahdl name = value}, \texttt{metahdl + var},
-\texttt{metahdl - var}) and the full control variable list are described in
-\hyperref[sec:org79b9c61]{User Control}.
-
 \chapter{Preprocessor}
-\label{sec:org1563e04}
+\label{sec:orgb52807f}
 The preprocessor runs before the parser.  It works on one line at a
 time: it handles directives, expands macros and MetaHDL variables, and
 selects the source text that survives conditional compilation.  The
@@ -718,7 +1048,7 @@ and ignored.  MetaHDL adds integer variables, \texttt{`let}, \texttt{`if}, \text
 \texttt{`foreach}, \texttt{`while} and \texttt{`switch}.
 
 \section{Macros and Includes}
-\label{sec:orgf04f032}
+\label{sec:orga118897}
 A macro is defined with \texttt{`define} and used as \texttt{`name}; function-like
 macros take arguments in the SystemVerilog form.  \texttt{`undef} removes one
 macro, \texttt{`undefineall} removes every macro, and \texttt{`include} searches the
@@ -738,7 +1068,7 @@ assign dout = `MAX(din, `WIDTH'd0);
 \end{lstlisting}
 
 \section{Conditional Compilation}
-\label{sec:org39efb21}
+\label{sec:org2509ee6}
 \texttt{`ifdef}, \texttt{`ifndef}, \texttt{`elsif}, \texttt{`else} and \texttt{`endif} select source text
 from macro definitions, exactly as in SystemVerilog.  MetaHDL adds
 \texttt{`if} for expression conditions.  Its branch is taken when the integer
@@ -766,7 +1096,7 @@ nonport [7:0] narrow;
 \end{lstlisting}
 
 \section{MetaHDL Variables}
-\label{sec:org6187204}
+\label{sec:orgcf96a69}
 \texttt{`let} declares an integer or real variable:
 \texttt{`let name = expression}.  A trailing semicolon is optional.  The
 variable is referenced as \texttt{`name} and expands to its numeric value.
@@ -808,7 +1138,7 @@ Integral results print without a fractional part; other results print
 six fractional digits.  Macro expansion depth is limited to 16 levels.
 
 \section{Repeat Directives}
-\label{sec:orgcbcc22d}
+\label{sec:org80799ec}
 \texttt{`for} repeats a region of source:
 \texttt{`for (variable = init; condition; step) ... `endfor}.  The variable
 is assigned before the first iteration, the condition is checked before
@@ -856,7 +1186,7 @@ closes the outer loop.  A single loop may run at most 1,000,000
 iterations; exceeding the limit is an error.
 
 \section{Switch Directive}
-\label{sec:org9e50a68}
+\label{sec:org5a693e9}
 \texttt{`switch (expression) ... `endswitch} selects one group of source
 lines.  The body consists of \texttt{`case} labels, an optional \texttt{`default}
 label and \texttt{`breaksw} separators.  A \texttt{`case} label lists one or more
@@ -882,7 +1212,7 @@ variables.
 \end{lstlisting}
 
 \section{Token Concatenation}
-\label{sec:orgc61730c}
+\label{sec:org6c98a08}
 MetaHDL keeps the legacy \texttt{::} concatenation operator.  An unescaped
 \texttt{::} between a token produced by a macro or variable expansion (or by
 an earlier paste) and the following token concatenates the two into one
@@ -899,7 +1229,7 @@ assign y_`idx::_out = din[3:0];
 \end{lstlisting}
 
 \section{Limits and Diagnostics}
-\label{sec:org8fdf185}
+\label{sec:org4c3a6ef}
 MetaHDL directives are recognized only at the beginning of a line; a
 \texttt{`name} elsewhere in the line is a macro or variable expansion.  Loop
 and switch bodies are collected lexically, so a directive terminator
@@ -910,7 +1240,7 @@ iterations.  Malformed headers, missing terminators, unbalanced
 reported with the source location of the directive.
 
 \chapter{User Control}
-\label{sec:org79b9c61}
+\label{sec:org4101770}
 mhdl provides control syntax start with keyword \texttt{metahdl}, which
 interfaces with and controls the runtime behavior of compiler.
 Designers' controls are passed to compiler via variable assignments
@@ -939,7 +1269,7 @@ compiler treat sections differently.  So the minimum granularity of
 EVAR is section divided by EVAR assignments.
 
 \section{Variable List}
-\label{sec:org76fa718}
+\label{sec:org754df83}
 Following is the complete list of all compiler variables can be assigned
 by user control syntax, variable type (boolean or string) and variable
 scope (MVAR or EVAR) are listed with variable name.
@@ -968,7 +1298,7 @@ portchk & MVAR & boolean & false & Enable/Disable port validation for module.\\[
 hierachydepth & MVAR & postitive int & 300 & Maximum level of module instantiation.\\[0pt]
 clock & EVAR & string & clock & Default clock name used for \texttt{ff-endff} and \texttt{fsm-endfsm}\\[0pt]
 reset & EVAR & string & reset\_n & Default reset name used for \texttt{ff-endff} and \texttt{fsm-endfsm}\\[0pt]
-relexedfsm & EVAR & boolean & true & Set severity of connectivity/reachability error checked in FSM. If it is true, relaxed FSM programming mode is enabled, all dead states or unreachable states are acceptable, compiler only reports warning when such states are encountered, and continues processing. if it is false, FSM programming is in strict mode, any dead state or unreachable state is considered to be fatal error, compiler will report error and stop processing if such state is checked.\\[0pt]
+relaxedfsm & EVAR & boolean & true & Set severity of connectivity/reachability error checked in FSM. If it is true, relaxed FSM programming mode is enabled, all dead states or unreachable states are acceptable, compiler only reports warning when such states are encountered, and continues processing. if it is false, FSM programming is in strict mode, any dead state or unreachable state is considered to be fatal error, compiler will report error and stop processing if such state is checked.\\[0pt]
 exitonwarning & EVAR & boolean & false & Set severity of \emph{normal parsing warning}, such as width mismatch. If it is true, compiler exits on any warning.\\[0pt]
 exitonlintwarning & EVAR & boolean & false & Warning from port validation, multiple driver checking are categorized as lint warning. If this variable is set to true, compiler will exit on any lint warning.\\[0pt]
 \hline
@@ -976,7 +1306,7 @@ exitonlintwarning & EVAR & boolean & false & Warning from port validation, multi
 
 
 \section{Example}
-\label{sec:org6f01c96}
+\label{sec:orgf530398}
 demonstrates user control syntax with code configuration.
 
 \begin{itemize}
@@ -1038,14 +1368,14 @@ endff
 
 
 \chapter{Compiler Usage}
-\label{sec:orge795a7f}
+\label{sec:org0a9eae0}
 \texttt{slang-mhdlc} is the compiler executable.  It has two working modes:
 compiler mode translates MetaHDL sources to SystemVerilog or Verilog,
 and design-analysis mode hands the command line to the Python netlist
 analysis package.
 
 \section{Working Modes}
-\label{sec:orgd2e7af6}
+\label{sec:orge3fecaa}
 \begin{verbatim}
 slang-mhdlc [options] file [file ...]
 slang-mhdlc design-analysis-mode [--python PATH] [args ...]
@@ -1059,7 +1389,7 @@ first argument \texttt{design-analysis-mode}; it replaces the process with
 through.
 
 \section{Compiler Mode}
-\label{sec:org9365415}
+\label{sec:org9db9609}
 The compiler mode command line is:
 
 \begin{verbatim}
@@ -1119,6 +1449,8 @@ The recognized options are listed below.  Options are case sensitive;
 \texttt{-{}-{}macro-case-modifier} &  & Wrap \texttt{unique} / \texttt{priority} case statements in an \texttt{ifdef USE\_UNIQUE} block.\\[0pt]
 \texttt{-{}-{}eliminate-case-modifier} &  & Remove \texttt{unique} / \texttt{priority} case modifiers from Verilog output.\\[0pt]
 \texttt{-{}-{}force-width-output} &  & Attach an explicit range to every generated signal, even when the source omits it.\\[0pt]
+\texttt{-{}-{}warn-width-mismatch} &  & Report assignments whose right-hand side is wider than the selected left-hand side (\texttt{mhdl::infer.width-mismatch}). This is the compiler-mode default.\\[0pt]
+\texttt{-{}-{}no-warn-width-mismatch} &  & Disable the width-mismatch truncation warning.\\[0pt]
 \texttt{-{}-{}preserve-postpp-file} &  & Write the post-preprocessed source as \texttt{<source>.postpp} next to the output.\\[0pt]
 \texttt{-{}-{}no-sanity-check} & name & Disable the named sanity check. Accepted for compatibility; currently no effect.\\[0pt]
 \texttt{+dump2D+} &  & Accepted for compatibility; currently has no effect.\\[0pt]
@@ -1139,6 +1471,18 @@ skipped.  The \texttt{-env} option displays the environment variables that
 the legacy compiler used; \texttt{METAHDL\_OUTPUT\_PATH} is reported but the
 output directory is selected by \texttt{-o}.
 
+An assignment is context-determined: a right-hand side wider than the
+selected left-hand side silently truncates the value.  Compiler mode
+reports these truncations by default as warning
+\texttt{mhdl::infer.width-mismatch}, including when the left-hand side width
+comes from its select uses (\texttt{assign a[7:0] = 16'hdead;}) or a narrower
+selected slice (\texttt{assign w[0+:2] = 8'hff;}); a whole-net conflict with an
+explicitly declared net is already covered by the legacy
+\texttt{width-conflict} warning.  \texttt{-{}-{}no-warn-width-mismatch} disables the
+width-mismatch reports and \texttt{-{}-{}warn-width-mismatch} restores them.
+Instances and concatenation targets are never reported: their widths
+are connection-checked or per-operand.
+
 \begin{lstlisting}[language=csh,label= ,caption={Compiler mode examples},captionpos=b,firstnumber=1,numbers=left]
 # Compile one module from the rtl tree into build/
 slang-mhdlc -mb rtl -o build rtl/top.mhdl
@@ -1154,7 +1498,7 @@ slang-mhdlc -mb rtl -o build -CL rtl/top.mhdl
 \end{lstlisting}
 
 \section{Design Analysis Mode}
-\label{sec:org1b1a5a7}
+\label{sec:orgc773e8f}
 Design-analysis mode is a launcher for the Python package shipped with
 slang-mhdlc.  The package builds a netlist once and answers repeated
 queries from an interactive shell or an NDJSON server.
@@ -1220,7 +1564,7 @@ slang-mhdlc design-analysis-mode --attach /tmp/netlist.sock status
 \end{lstlisting}
 
 \section{For VPerl Designers}
-\label{sec:org639b2d5}
+\label{sec:org100973d}
 \begin{enumerate}
 \item \texttt{\&Depend} is no longer needed since automatically resolves
 dependency.
@@ -1244,13 +1588,13 @@ connect syntax.
 
 
 \chapter{Known Limitations}
-\label{sec:org7a04df6}
+\label{sec:org17191ab}
 The constructs below are outside the current support envelope.  Each
 item states whether the compiler rejects it with a diagnostic or lets
 it pass through without the usual inference and validation guarantees.
 
 \section{Port and Interface Inference}
-\label{sec:org9c5e843}
+\label{sec:org05e7863}
 \begin{itemize}
 \item An interface connection must be a simple instance name.  An indexed
 or compound connection, such as \texttt{.bus(bus[k])} inside a generate
@@ -1295,10 +1639,21 @@ interface instance name.
   ...);}) is instantiated with an empty connection list: the actual
 connections are dropped from the generated source without a
 diagnostic, producing \texttt{name inst();}.
+\item An undeclared net referenced by a plain \texttt{assign} inside an active
+generate loop is not lifted into module-level inference.  A pure
+read stays an undeclared identifier in the generated module, a
+write inside the block is not counted as a driver (a separate
+module-level read can even infer the net as an input port), and no
+port is inferred from the block use.  Declare the net at module
+level for a shared/exported net, or inside the block for
+per-iteration storage.  Undeclared instance-connection nets are the
+exception: they are promoted to the enclosing module when their
+width does not use the genvar (see
+\hyperref[sec:orgb10513e]{Generate Constructs}).
 \end{itemize}
 
 \section{Typed Nets}
-\label{sec:org1b9bf9d}
+\label{sec:orgc181b25}
 \begin{itemize}
 \item A typed internal net is emitted as a variable rather than a net.
 Connecting such a net to an instance \texttt{inout} port therefore fails
@@ -1308,7 +1663,7 @@ top-level \texttt{inout} port is supported and emitted as
 \end{itemize}
 
 \section{Output Modes}
-\label{sec:org8980d53}
+\label{sec:org24e0322}
 \begin{itemize}
 \item The Verilog-2001 output cannot represent interface ports.  A module
 with interface ports fails compilation in that mode with
@@ -1316,7 +1671,7 @@ with interface ports fails compilation in that mode with
 \end{itemize}
 
 \section{IP Base Files}
-\label{sec:org78f68f0}
+\label{sec:org99b1a75}
 \begin{itemize}
 \item For files found through \texttt{-ib} the compiler parses module and
 interface headers plus package/typedef/interface declarations only;
@@ -1331,7 +1686,7 @@ modules.
 \end{itemize}
 
 \section{Data and Type Declarations}
-\label{sec:orged82138}
+\label{sec:orgeb069f3}
 \begin{itemize}
 \item An unqualified enumeration label used in an expression (for example
 \texttt{if (state == GREEN)}) is treated as a net and promoted to an input
@@ -1355,7 +1710,7 @@ and part-select addressing are supported.
 \end{itemize}
 
 \section{Processes}
-\label{sec:org68b0f69}
+\label{sec:orge15dc6d}
 \begin{itemize}
 \item An \texttt{always\_ff} process with several event controls is emitted
 as-is, and the generated SystemVerilog violates IEEE Std 1800-2017
@@ -1363,8 +1718,20 @@ as-is, and the generated SystemVerilog violates IEEE Std 1800-2017
 plain \texttt{always} process with the same sensitivity list is accepted.
 \end{itemize}
 
+\section{Compiler Commands}
+\label{sec:org68f80f7}
+\begin{itemize}
+\item Compiler commands belong at the compilation-unit level or among the
+members of a module.  Inside a generate construct an activated body
+rejects them with \texttt{mhdl::infer.generate-unsupported}, but a branch
+whose body contains only plain SystemVerilog and \texttt{rawcode} members
+stays pass-through and copies the command into the generated source
+verbatim instead of running it.  Keep \texttt{metahdl} commands outside
+generate constructs.
+\end{itemize}
+
 \section{Predefined Macros and Pragmas}
-\label{sec:org366d091}
+\label{sec:org9fd067a}
 \begin{itemize}
 \item The predefined \texttt{SYNTHESIS} and \texttt{SYSTEMVERILOG} macros are not
 defined.  Conditionals such as \texttt{`ifdef SYNTHESIS} therefore take the
@@ -1377,6 +1744,6 @@ Pragma comments in statement or case-header position are preserved.
 \end{itemize}
 
 \chapter{Formal Syntax}
-\label{sec:orgd0f6b8a}
+\label{sec:org6da58d3}
 \input{formal_syntax.tex}
 \end{document}
