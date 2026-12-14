@@ -779,8 +779,9 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 
   infer::InferredModule inferred;
   try {
-    inferred = infer::inferModule(*unit, variables.modname, moduleDb_,
-                                  &packageConstants_);
+    inferred = infer::inferModule(
+        *unit, variables.modname, moduleDb_, &packageConstants_,
+        infer::InferOptions{.warnWidthMismatch = opt_.warnWidthMismatch});
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.infer", "inference failed for module '" + variables.modname +

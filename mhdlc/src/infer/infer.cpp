@@ -10,6 +10,7 @@
 
 #include "mhdlc/infer/type_oracle.hh"
 #include "mhdlc/infer/params.hh"
+#include "slang/syntax/SyntaxPrinter.h"
 
 namespace mhdlc::infer {
 namespace {
@@ -2320,7 +2321,8 @@ const InferredPort* InferredModule::findPort(std::string_view name) const {
 
 InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& moduleName,
                            const ModuleDB& db,
-                           const PackageConstants* externalPackages) {
+                           const PackageConstants* externalPackages,
+                           const InferOptions& options) {
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
 
@@ -3042,6 +3044,70 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
           "net '" + name + "' is connected to instance ports with widths " +
               it->second->fixed->toString() + " and " + constraint.fixed->toString(),
           constraint.location));
+    }
+  }
+
+  // Width-mismatch lint (`--no-warn-width-mismatch` disables it in compiler
+  // mode): a context-determined assignment whose right-hand side is wider than
+  // the left-hand side silently truncates the value. The legacy whole-net
+  // `width-conflict` warning above stays unconditional; this check additionally
+  // covers select-derived widths and narrower selected slices. The API default
+  // is off so a pure Verilog design analysis can stay quiet; the driver turns
+  // it on for compiler mode.
+  if (options.warnWidthMismatch) {
+    std::set<std::string> reportedMismatches;
+    for (const auto& constraint : constraints) {
+      if (!constraint.lhs || constraint.fixed || constraint.sliceWidth ||
+          constraint.concatTarget)
+        continue;
+      // Generated iterations keep their own local width tables; their nets are
+      // not part of the module-level analysis.
+      if (constraint.scope && constraint.scope->isGenerateScope())
+        continue;
+      const Scope& scope =
+          constraint.scope ? *constraint.scope : *result.ir.moduleScope;
+      const WidthExpr rhs = inferWidth(*constraint.rhs, scope);
+      if (!rhs.isConstant())
+        continue;
+      const WidthExpr lhsBits = inferWidth(*constraint.lhs, scope);
+      if (!lhsBits.isConstant() || rhs.value <= lhsBits.value)
+        continue;
+      for (const auto& name : constraint.targets) {
+        if (!widths.contains(name) || reportedConflicts.contains(name) ||
+            !reportedMismatches.insert(name).second)
+          continue;
+        // A select on an unpacked array addresses a whole element; the packed
+        // select rule would mistake it for a one-bit slice. Procedure locals
+        // have no module-level declaration to check, so they stay quiet too.
+        if (scope.resolve(name) == NameClass::Local)
+          continue;
+        const DeclIR* decl = directionDecl(result.ir, name);
+        if (decl && !decl->unpackedDimsText.empty())
+          continue;
+        const slang::SourceLocation location =
+            constraint.location.valid()
+                ? constraint.location
+                : constraint.lhs->getFirstToken().location();
+        // Spell the lvalue as written (`b[0]`, not `b`): the net name alone
+        // hides which slice the assignment actually writes.
+        slang::syntax::SyntaxPrinter lhsPrinter;
+        lhsPrinter.printExcludingLeadingComments(*constraint.lhs);
+        std::string lhsText = lhsPrinter.str();
+        while (!lhsText.empty() &&
+               std::isspace(static_cast<unsigned char>(lhsText.front())))
+          lhsText.erase(lhsText.begin());
+        while (!lhsText.empty() &&
+               std::isspace(static_cast<unsigned char>(lhsText.back())))
+          lhsText.pop_back();
+        result.diagnostics.push_back(Diagnostic::warning(
+            "mhdl::infer.width-mismatch",
+            "right-hand side of the assignment to '" + lhsText + "' is " +
+                std::to_string(rhs.value) +
+                " bit(s) but the selected left-hand side is " +
+                std::to_string(lhsBits.value) +
+                " bit(s); the value is truncated",
+            location));
+      }
     }
   }
 

@@ -24,6 +24,7 @@ struct Options {
   bool noLineDirective = false;     // -L
   bool verilog = false;             // -verilog
   bool forceWidthOutput = false;
+  bool warnWidthMismatch = true; // --no-warn-width-mismatch disables
   CaseModifier caseModifier = CaseModifier::Propagate;
   std::string debug;  // -d pp|parse|infer|emit
   std::string python; // design-analysis-mode: --python

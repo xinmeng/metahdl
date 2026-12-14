@@ -408,6 +408,16 @@ struct InferredModule {
   const InferredPort* findPort(std::string_view name) const;
 };
 
+/// Inference lints at the API level. The compiler enables width-mismatch
+/// reporting by default; callers that want a quiet analysis leave it off.
+struct InferOptions {
+  /// Report assignments whose right-hand side is wider than the left-hand
+  /// side, which silently truncates the value. The legacy whole-net
+  /// `width-conflict` warning stays unconditional; this option additionally
+  /// covers select-derived widths and narrower selected slices.
+  bool warnWidthMismatch = false;
+};
+
 /// Runs the inference engine over an implicit MetaHDL module body.
 ///
 /// This is the W3 entry point consumed by W4 lowering. ModuleDB is queried for
@@ -415,6 +425,7 @@ struct InferredModule {
 /// treated as opaque.
 InferredModule inferModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const std::string& moduleName, const mhdlc::ModuleDB& db,
-                           const PackageConstants* externalPackages = nullptr);
+                           const PackageConstants* externalPackages = nullptr,
+                           const InferOptions& options = {});
 
 } // namespace mhdlc::infer

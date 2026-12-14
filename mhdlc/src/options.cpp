@@ -134,6 +134,14 @@ options:
              This option forces width attached to every signal in generated codes, even when
              designers deliberately ommit width on a bus variable.
 
+  --warn-width-mismatch
+             Report an assignment whose right-hand side is wider than the selected
+             left-hand side, which silently truncates the value. This is the default
+             in compiler mode; the warning code is [mhdl::infer.width-mismatch].
+
+  --no-warn-width-mismatch
+             Disable the width-mismatch truncation warning.
+
   -verilog   Generate Verilog 2001 standard code. 'case' statement has three different outputs
              controlled by following three options:
 
@@ -242,6 +250,10 @@ Options parseCommandLine(int argc, char** argv) {
       opt.dump2D = true;
     else if (arg == "--force-width-output")
       opt.forceWidthOutput = true;
+    else if (arg == "--warn-width-mismatch")
+      opt.warnWidthMismatch = true;
+    else if (arg == "--no-warn-width-mismatch")
+      opt.warnWidthMismatch = false;
     else if (arg == "-verilog")
       opt.verilog = true;
     else if (!arg.empty() && arg[0] == '-')
