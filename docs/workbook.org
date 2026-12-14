@@ -3266,3 +3266,10 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 - 未提交的工作区改动不会进入发布包（从 HEAD 打包）。
 - 命名随后调整为 metahdl_<YYYYMMDD>_<git短hash>（git rev-parse --short=6），
   替代最初的 <YYYYMMDD>_<rev-list 计数>。
+
+* 开发记录（2026-12-14）：build.sh 依赖齐全时跳过系统包安装
+- 现象：check_dependency.sh 已全部通过，非 root 机器上 build.sh 仍执行
+  dnf install 并索取 sudo 密码（install_base_packages 无条件执行）。
+- 修复：新增 base_packages_ok（make/gcc/g++/ninja/git/tar/xz 与 curl 或
+  wget），齐全时跳过系统包安装、无需 root；缺项仍按原逻辑 apt/dnf 安装。
+- build/README.md 一键构建一节同步说明；bash -n 与分支行为用桩函数验证。

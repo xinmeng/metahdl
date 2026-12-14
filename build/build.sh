@@ -12,7 +12,8 @@
 #
 # 支持 Ubuntu/Debian（apt）与 RHEL/CentOS 系（dnf/yum）。
 # CentOS Linux 8 已 EOL，脚本自动改用国内 vault 镜像（阿里云/清华/中科大/华为）。
-# 需要 root 权限安装系统包（有 sudo 则自动使用）。依赖齐全时可用普通用户构建。
+# 需要 root 权限安装系统包（有 sudo 则自动使用）；基础工具链已齐全时跳过
+# 系统包安装，普通用户即可构建。
 #
 # 环境变量:
 #   MHDLC_CENTOS_VAULT_MIRROR  CentOS 8 vault 镜像前缀覆盖（默认自动探测）
@@ -212,7 +213,16 @@ EOF
 }
 
 # -------------------------------------------------------------- 安装系统包
+base_packages_ok() {
+  have make && have gcc && have g++ && have ninja && have git &&
+    have tar && have xz && { have curl || have wget; }
+}
+
 install_base_packages() {
+  if base_packages_ok; then
+    log "基础工具链已齐全，跳过系统包安装（无需 root）"
+    return 0
+  fi
   case "$PM" in
     apt)
       log "apt: 安装基础工具链"

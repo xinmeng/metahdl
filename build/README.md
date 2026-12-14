@@ -121,7 +121,9 @@ build/build.sh --jobs 8   # 指定并行度
 GCC Toolset 安装（含 CentOS 8 从 AlmaLinux 8.9 vault 取 gcc-toolset-13）、
 Python >= 3.9（CentOS 8 自动装 python39）、CMake >= 3.28（distro 版本过旧
 时下载官方二进制到 `/opt/cmake`）、Ninja 配置与编译，最后可选运行回归。
-需要 root 权限安装系统包（有 sudo 会自动使用）。
+需要 root 权限安装系统包（有 sudo 会自动使用）；make/gcc/g++/ninja/git/tar/xz
+与 curl 或 wget 已齐全时跳过系统包安装，普通用户即可构建（`ensure_compiler`
+仍需 GCC >= 12，`ensure_cmake` 需要 CMake >= 3.28，否则仍会尝试安装）。
 
 ## 构建
 
