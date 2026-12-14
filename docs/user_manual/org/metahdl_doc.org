@@ -1242,7 +1242,9 @@ inside a disabled ~`ifdef~ branch still counts as a terminator.
 Expansion depth is limited to 16 and each loop to 1,000,000
 iterations.  Malformed headers, missing terminators, unbalanced
 ~`case~, ~`default~ or ~`breaksw~ tokens, and invalid expressions are
-reported with the source location of the directive.
+reported with the source location of the directive.  A numeric literal
+with an invalid digit names both the digit and the literal as written,
+for example ~expected binary digit '7' in constant '3'b7'~.
 
 * User Control
 :PROPERTIES:

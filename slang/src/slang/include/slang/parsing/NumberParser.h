@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cmath>
+#include <string>
 
 #include "slang/diagnostics/Diagnostics.h"
 #include "slang/diagnostics/NumericDiags.h"
@@ -192,6 +193,9 @@ private:
     BumpAllocator& alloc;
     SmallVector<logic_t> digits;
     SmallVector<char> text;
+    /// Size and base spelling of the current vector literal ("3'b", "'h", ...),
+    /// kept so digit diagnostics can print the constant as written.
+    std::string literalPrefix;
 };
 
 } // namespace slang::parsing

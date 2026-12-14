@@ -38,6 +38,13 @@ void NumberParser::startVector(Token baseToken, Token sizeToken) {
     digits.clear();
     text.clear();
 
+    // Keep the literal's size and base spelling so a bad digit can be reported
+    // together with the constant as the user wrote it.
+    literalPrefix.clear();
+    if (sizeToken)
+        literalPrefix.append(sizeToken.rawText());
+    literalPrefix.append(baseToken.rawText());
+
     NumericTokenFlags baseFlags = baseToken.numericFlags();
     literalBase = baseFlags.base();
     signFlag = baseFlags.isSigned();
@@ -89,7 +96,8 @@ int NumberParser::append(Token token, bool isFirst) {
                 else if (isBinaryDigit(c))
                     addDigit(logic_t(getDigitValue(c)), 2);
                 else if (c != '_') {
-                    addDiag(diag::BadBinaryDigit, location + index);
+                    addDiag(diag::BadBinaryDigit, location + index)
+                        << c << (literalPrefix + std::string(text.begin(), text.end()));
                     return -1;
                 }
                 index++;

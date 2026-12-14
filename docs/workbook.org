@@ -3435,3 +3435,20 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
     inline / preserve。
 - 手册：编译器命令表新增 metahdl var default 行与说明；include_mode 段落与
   User Control 变量列表补充 default；PDF 重建。
+
+* 开发记录（2026-12-14）：BadBinaryDigit 打印非法位与常量
+- 现象：`define B 3'b7 经 `B 展开后报
+  "mod_4.mhdl:12:0: error: expected binary digit [BadBinaryDigit]"，
+  信息量不足（既无非法字符也无字面量；位置落在宏使用行）。
+- slang 侧：diagnostics.txt 的 BadBinaryDigit 改为
+  "expected binary digit '{}' in constant '{}'"；NumberParser 在
+  startVector 记录 size+base 原文（literalPrefix），append 遇非法位时
+  传入该字符与 literalPrefix+已收集 digits，消息形如
+  "expected binary digit '7' in constant '3'b7'"。诊断位置语义不变
+  （宏体内字面量仍指向使用点）。
+- 测试：preprocessor_syntax 新增负例 mhdl/bad_binary_digit.mhdl
+  （define B 3'b7 + `B），expect_error 锁定
+  "2:0: error: expected binary digit '7' in constant '3'b7' [BadBinaryDigit]"；
+  先红后绿，套件 9/9。直接字面量场景（assign x = 3'b7;）冒烟输出
+  1:15 的同类消息。
+- 手册：Limits and Diagnostics 增加该消息示例；PDF 重建。
