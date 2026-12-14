@@ -13,10 +13,11 @@
 #
 # Contents: the tracked sources and user documentation needed to build and
 # use the compiler (mhdlc/, vendored slang/, build/ helpers, scripts/, the
-# user manual and the analysis-mode protocol document). Development-only
+# user manual PDF and the analysis-mode protocol document). Development-only
 # material is left out: tests/, AGENTS.md, .gitignore, docs/plans/,
-# docs/specs/ and docs/workbook.org. The archive is taken from HEAD, so
-# uncommitted working-tree changes are not released.
+# docs/specs/, docs/workbook.org, and everything under docs/user_manual
+# except metahdl_doc.pdf. The archive is taken from HEAD, so uncommitted
+# working-tree changes are not released.
 
 set -euo pipefail
 
@@ -58,6 +59,11 @@ rm -rf "$STAGE/$NAME/tests" \
        "$STAGE/$NAME/docs/plans" \
        "$STAGE/$NAME/docs/specs"
 rm -f "$STAGE/$NAME/docs/workbook.org"
+
+# Only the user manual PDF ships; its org/tex sources, examples and the
+# legacy tex material stay in the repository.
+find "$STAGE/$NAME/docs/user_manual" -mindepth 1 -maxdepth 1 \
+     ! -name metahdl_doc.pdf -exec rm -rf {} +
 
 tar -C "$STAGE" -czf "$TARBALL" "$NAME"
 

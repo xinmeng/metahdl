@@ -3346,3 +3346,10 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   hash 仍为 HEAD 的 6 位短 hash，可用 RELEASE_REV 覆盖。
 - 验证：scripts/release.sh 输出到临时目录试运行，产物
   20261214_1453_424f82.tar.gz，顶层目录同名，4199 files / 25M。
+
+* 开发记录（2026-12-14）：发布包中 docs/user_manual 只保留 metahdl_doc.pdf
+- release.sh 打包后清理 docs/user_manual 下除 metahdl_doc.pdf 以外的全部内容
+  （org/tex 源、example/、intro.pptx、bison-upgrade.md、legacy tex 手册）；
+  docs/server_protocol.json 仍随包发布。
+- 验证：输出到临时目录，4199 → 4151 files（24M），归档中 docs/user_manual
+  仅剩 metahdl_doc.pdf。
