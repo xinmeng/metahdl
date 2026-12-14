@@ -3255,3 +3255,12 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 - svug c08_macros 与 dwc-macro-include 改用 --no-annotate-macros（两者
   禁止输出中出现宏名/反引号）。
 - 完整 ctest 43/43 通过。
+
+* 开发记录（2026-12-14）：发布打包脚本
+- scripts/release.sh：从 HEAD 生成 <YYYYMMDD>_<rev-list-count>.tar.gz，
+  默认输出 <metahdl src>/release（可用参数或 MHDLC_RELEASE_DIR 覆盖）；
+  顶层目录与压缩包同名。
+- 内容：mhdlc/、vendored slang/、build/、scripts/、docs/user_manual、
+  docs/server_protocol.json；排除 tests/、AGENTS.md、顶层 .gitignore、
+  docs/plans、docs/specs、docs/workbook.org，以及所有未跟踪文件与构建产物。
+- 未提交的工作区改动不会进入发布包（从 HEAD 打包）。
