@@ -1,4 +1,7 @@
 /tests/
-/build/
+/build/*
+!/build/README.md
+!/build/build.sh
+!/build/check_dependency.sh
 __pycache__/
 *.pyc
