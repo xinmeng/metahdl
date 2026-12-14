@@ -3339,3 +3339,10 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   slang::VersionInfo。
 - 测试：options_test 新增 versionText 精确断言（先红后绿）。
 - 手册：--version 行补充输出示例，PDF 重建（92 页）。
+
+* 开发记录（2026-12-14）：发布包命名改为 <YYYYMMDD>_<hhmm>_<git短hash>
+- release.sh 的产物与顶层目录名由 metahdl_<YYYYMMDD>_<hash> 改为
+  <YYYYMMDD>_<hhmm>_<hash>：时间取打包时刻（date +%Y%m%d_%H%M，本地时区），
+  hash 仍为 HEAD 的 6 位短 hash，可用 RELEASE_REV 覆盖。
+- 验证：scripts/release.sh 输出到临时目录试运行，产物
+  20261214_1453_424f82.tar.gz，顶层目录同名，4199 files / 25M。
