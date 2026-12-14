@@ -6,9 +6,9 @@
 #
 # The output directory defaults to <metahdl source root>/release
 # (/Users/zh0019/works/m/metahdl/src/release here); MHDLC_RELEASE_DIR or the
-# first argument overrides it. Creates <output-dir>/<YYYYMMDD>_<revision>.tar.gz
-# where <revision> is the git commit count of HEAD (override with
-# RELEASE_REV=<n>). The archive holds one top-level directory of the same
+# first argument overrides it. Creates <output-dir>/metahdl_<YYYYMMDD>_<hash>.tar.gz
+# where <hash> is the 6-character git hash of HEAD (override with
+# RELEASE_REV=<hash>). The archive holds one top-level directory of the same
 # base name.
 #
 # Contents: the tracked sources and user documentation needed to build and
@@ -42,8 +42,8 @@ git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || {
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
-REV="${RELEASE_REV:-$(git -C "$ROOT" rev-list --count HEAD)}"
-NAME="$(date +%Y%m%d)_${REV}"
+REV="${RELEASE_REV:-$(git -C "$ROOT" rev-parse --short=6 HEAD)}"
+NAME="metahdl_$(date +%Y%m%d)_${REV}"
 TARBALL="$OUT/$NAME.tar.gz"
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/mhdlc-release.XXXXXX")"
