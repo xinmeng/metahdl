@@ -1016,7 +1016,10 @@ macro, ~`undefineall~ removes every macro, and ~`include~ searches the
 include path: the ~-I~ directories in command-line order, then the
 ~-mb~ and ~-ib~ trees with all their subdirectories, then the
 directories listed in ~METAHDL_SEARCH_PATH~.  Macros may also be
-defined from the command line with ~-D~.
+defined from the command line with ~-D~.  In generated code every
+remaining expansion is annotated with the original call by default
+(see Section [[#sec:compiler-usage][Compiler Usage]]);
+~--no-annotate-macros~ disables the annotation.
 
 #+caption: Macros and include
 #+begin_src verilog -n
@@ -1386,6 +1389,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--warn-width-mismatch~ |         | Report assignments whose right-hand side is wider than the selected left-hand side (~mhdl::infer.width-mismatch~). This is the compiler-mode default. |
 | ~--no-warn-width-mismatch~ |      | Disable the width-mismatch truncation warning.                                    |
 | ~--preserve-postpp-file~ |         | Write the post-preprocessed source as ~<source>.postpp~ next to the output.       |
+| ~--no-annotate-macros~ |          | Do not annotate macro expansions with their original call text; annotations are on by default. |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
@@ -1415,6 +1419,13 @@ explicitly declared net is already covered by the legacy
 width-mismatch reports and ~--warn-width-mismatch~ restores them.
 Instances and concatenation targets are never reported: their widths
 are connection-checked or per-operand.
+
+By default every macro expansion that survives into the generated code
+is preceded by a block comment with the original call and its location:
+~/*[file.mhdl:line] `MACRO(args) */~.  The call text is collapsed to a
+single line, nested expansions are attributed to the outermost call,
+and only the first token of an expansion carries the comment.
+~--no-annotate-macros~ restores plain output.
 
 #+caption: Compiler mode examples
 #+begin_src shell -n

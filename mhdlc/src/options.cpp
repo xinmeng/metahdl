@@ -142,6 +142,10 @@ options:
   --no-warn-width-mismatch
              Disable the width-mismatch truncation warning.
 
+  --no-annotate-macros
+             Do not annotate macro expansions with their original call text
+             as comments in the generated code. Annotations are on by default.
+
   -verilog   Generate Verilog 2001 standard code. 'case' statement has three different outputs
              controlled by following three options:
 
@@ -254,6 +258,8 @@ Options parseCommandLine(int argc, char** argv) {
       opt.warnWidthMismatch = true;
     else if (arg == "--no-warn-width-mismatch")
       opt.warnWidthMismatch = false;
+    else if (arg == "--no-annotate-macros")
+      opt.annotateMacros = false;
     else if (arg == "-verilog")
       opt.verilog = true;
     else if (!arg.empty() && arg[0] == '-')

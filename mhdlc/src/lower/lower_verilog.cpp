@@ -786,9 +786,11 @@ std::string tokenText(const slang::parsing::Token& token, const EmitContext& ctx
 }
 
 void appendToken(std::string& out, const slang::parsing::Token& token,
-                 const EmitContext& ctx, TypeContext typeContext) {
+                 const EmitContext& ctx, TypeContext typeContext,
+                 MacroAnnotator& annotator) {
   for (const auto& trivia : token.trivia())
     out += trivia.getRawText();
+  out += annotator.commentFor(token);
   if (token.isMissing())
     return;
   // Generate substitution is a token-level rename: only real identifier tokens
@@ -803,16 +805,19 @@ void appendToken(std::string& out, const slang::parsing::Token& token,
 }
 
 void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx,
-                TypeContext typeContext, std::string_view nsName);
+                TypeContext typeContext, std::string_view nsName,
+                MacroAnnotator& annotator);
 
 /// Prints a `goto T;` statement as `<nsName> = T;`, keeping the goto keyword's
 /// leading trivia so the replacement stays on its original line. The target
 /// state label is mapped through the generate substitution like every other
 /// identifier of a synthesized chunk.
 void appendGotoReplacement(std::string& out, const MetaHDLGotoStatementSyntax& go,
-                           std::string_view nsName, const EmitContext& ctx) {
+                           std::string_view nsName, const EmitContext& ctx,
+                           MacroAnnotator& annotator) {
   for (const auto& trivia : go.keyword.trivia())
     out += trivia.getRawText();
+  out += annotator.commentFor(go.keyword);
   out += nsName;
   out += " = ";
   out += mapGeneratedName(ctx, go.target.valueText());
@@ -843,7 +848,8 @@ bool isCaseModifier(const slang::parsing::Token& token) {
 /// the modifier token and the case expression, is replaced by the legacy
 /// multi-line `ifdef block; the case items and `endcase` follow unchanged.
 void appendMacroCaseStatement(std::string& out, const CaseStatementSyntax& statement,
-                              const EmitContext& ctx, std::string_view nsName) {
+                              const EmitContext& ctx, std::string_view nsName,
+                              MacroAnnotator& annotator) {
   const slang::parsing::Token modifier = statement.uniqueOrPriority;
   std::string prefix;
   std::string indent;
@@ -857,7 +863,7 @@ void appendMacroCaseStatement(std::string& out, const CaseStatementSyntax& state
   for (uint32_t i = 0; i < statement.getChildCount(); ++i) {
     if (const SyntaxNode* child = statement.childNode(i)) {
       if (!afterModifier || headerDone)
-        appendNode(out, *child, ctx, TypeContext::Variable, nsName);
+        appendNode(out, *child, ctx, TypeContext::Variable, nsName, annotator);
       continue;
     }
     const slang::parsing::Token token = statement.childToken(i);
@@ -865,7 +871,7 @@ void appendMacroCaseStatement(std::string& out, const CaseStatementSyntax& state
       if (token.kind == modifier.kind && token.location() == modifier.location())
         afterModifier = true;
       else
-        appendToken(out, token, ctx, TypeContext::Variable);
+        appendToken(out, token, ctx, TypeContext::Variable, annotator);
       continue;
     }
     if (!headerDone) {
@@ -873,23 +879,24 @@ void appendMacroCaseStatement(std::string& out, const CaseStatementSyntax& state
         headerDone = true;
       continue;
     }
-    appendToken(out, token, ctx, TypeContext::Variable);
+    appendToken(out, token, ctx, TypeContext::Variable, annotator);
   }
 }
 
 /// Prints a case statement, applying the configured modifier policy to its
 /// optional `unique`/`priority` token.
 void appendCaseStatement(std::string& out, const CaseStatementSyntax& statement,
-                         const EmitContext& ctx, std::string_view nsName) {
+                         const EmitContext& ctx, std::string_view nsName,
+                         MacroAnnotator& annotator) {
   const slang::parsing::Token modifier = statement.uniqueOrPriority;
   if (isCaseModifier(modifier) && ctx.caseModifier() == CaseModifier::Macro) {
-    appendMacroCaseStatement(out, statement, ctx, nsName);
+    appendMacroCaseStatement(out, statement, ctx, nsName, annotator);
     return;
   }
 
   for (uint32_t i = 0; i < statement.getChildCount(); ++i) {
     if (const SyntaxNode* child = statement.childNode(i)) {
-      appendNode(out, *child, ctx, TypeContext::Variable, nsName);
+      appendNode(out, *child, ctx, TypeContext::Variable, nsName, annotator);
       continue;
     }
     const slang::parsing::Token token = statement.childToken(i);
@@ -897,24 +904,28 @@ void appendCaseStatement(std::string& out, const CaseStatementSyntax& statement,
         token.location() == modifier.location()) {
       for (const auto& trivia : token.trivia())
         out += trivia.getRawText();
+      out += annotator.commentFor(token);
       out += caseModifierText(token.rawText(), ctx.caseModifier());
       continue;
     }
-    appendToken(out, token, ctx, TypeContext::Variable);
+    appendToken(out, token, ctx, TypeContext::Variable, annotator);
   }
 }
 
 void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx,
-                TypeContext typeContext, std::string_view nsName) {
+                TypeContext typeContext, std::string_view nsName,
+                MacroAnnotator& annotator) {
   // FSM state bodies replace `goto` with a next-state assignment (Task 29).
   if (!nsName.empty() && node.kind == SyntaxKind::MetaHDLGotoStatement) {
-    appendGotoReplacement(out, node.as<MetaHDLGotoStatementSyntax>(), nsName, ctx);
+    appendGotoReplacement(out, node.as<MetaHDLGotoStatementSyntax>(), nsName, ctx,
+                          annotator);
     return;
   }
 
   if (ctx.verilog()) {
     if (node.kind == SyntaxKind::CaseStatement) {
-      appendCaseStatement(out, node.as<CaseStatementSyntax>(), ctx, nsName);
+      appendCaseStatement(out, node.as<CaseStatementSyntax>(), ctx, nsName,
+                          annotator);
       return;
     }
     if (node.kind == SyntaxKind::FunctionPrototype) {
@@ -926,10 +937,10 @@ void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx
           appendNode(out, *child, ctx,
                      child == prototype.returnType ? TypeContext::FunctionReturn
                                                    : typeContext,
-                     nsName);
+                     nsName, annotator);
           continue;
         }
-        appendToken(out, node.childToken(i), ctx, typeContext);
+        appendToken(out, node.childToken(i), ctx, typeContext, annotator);
       }
       return;
     }
@@ -942,10 +953,10 @@ void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx
           appendNode(out, *child, ctx,
                      child == port.header ? TypeContext::SubroutinePort
                                           : typeContext,
-                     nsName);
+                     nsName, annotator);
           continue;
         }
-        appendToken(out, node.childToken(i), ctx, typeContext);
+        appendToken(out, node.childToken(i), ctx, typeContext, annotator);
       }
       return;
     }
@@ -953,10 +964,10 @@ void appendNode(std::string& out, const SyntaxNode& node, const EmitContext& ctx
 
   for (uint32_t i = 0; i < node.getChildCount(); ++i) {
     if (const SyntaxNode* child = node.childNode(i)) {
-      appendNode(out, *child, ctx, typeContext, nsName);
+      appendNode(out, *child, ctx, typeContext, nsName, annotator);
       continue;
     }
-    appendToken(out, node.childToken(i), ctx, typeContext);
+    appendToken(out, node.childToken(i), ctx, typeContext, annotator);
   }
 }
 
@@ -995,20 +1006,36 @@ std::string macroCaseHeaderText(std::string_view modifier,
   return out;
 }
 
+namespace {
+
+MacroAnnotator makeMacroAnnotator(const EmitContext& ctx) {
+  if (ctx.options.annotateMacros && ctx.sourceManager)
+    return MacroAnnotator(*ctx.sourceManager);
+  return MacroAnnotator();
+}
+
+} // namespace
+
 std::string dialectText(const SyntaxNode& node, const EmitContext& ctx) {
   // Byte-identical pass-through when no generate substitution is active; the
-  // token printer is only needed to rename generate-local identifiers.
-  if (!ctx.verilog() && ctx.generateSubst == nullptr)
+  // token printer is only needed to rename generate-local identifiers or to
+  // insert macro-annotation comments.
+  if (!ctx.verilog() && ctx.generateSubst == nullptr) {
+    if (ctx.options.annotateMacros && ctx.sourceManager)
+      return annotatedSyntaxText(node, *ctx.sourceManager);
     return syntaxText(node);
+  }
+  MacroAnnotator annotator = makeMacroAnnotator(ctx);
   std::string out;
-  appendNode(out, node, ctx, TypeContext::Variable, {});
+  appendNode(out, node, ctx, TypeContext::Variable, {}, annotator);
   return out;
 }
 
 std::string dialectTextWithGoto(const SyntaxNode& node, std::string_view nsName,
                                 const EmitContext& ctx) {
+  MacroAnnotator annotator = makeMacroAnnotator(ctx);
   std::string out;
-  appendNode(out, node, ctx, TypeContext::Variable, nsName);
+  appendNode(out, node, ctx, TypeContext::Variable, nsName, annotator);
   return out;
 }
 

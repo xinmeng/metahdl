@@ -3230,3 +3230,28 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   gcc-toolset-13 13.1.1、cmake 3.28.6，编译 -j 3；ctest 43/43 通过
   （dwc-macros skipped；analysis-regression / analysis-python 因无
   Python 3.12 与 netlist build 打印 SKIP，rc=0；analysis-dispatch 通过）。
+
+* 开发记录（2026-12-14）：宏展开原文注解（默认开启）
+** 功能
+- 编译 .mhdl 时，凡展开后仍保留在生成代码中的宏，默认在展开文本前输出
+  注释 `/*[file.mhdl:line] 原始调用 */`；`--no-annotate-macros` 关闭。
+- 嵌套宏回溯到最外层调用；多行调用折叠空白；`*/` 转义；同一展开只在
+  首个 token 前标注一次。
+** 实现
+- Options::annotateMacros 默认 true；options.cpp 解析
+  --no-annotate-macros 并更新 -h 文本。
+- lower::MacroAnnotator：isMacroLoc/isMacroArgLoc 判定，getExpansionRange
+  逐层回溯，getSourceText 取调用原文；状态按一次打印过程去重。
+- SV 直出路径用 annotatedSyntaxText（复刻 SyntaxPrinter 的逐 token
+  打印，仅在注释插入时自行打印 trivia）；Verilog/CST 重打印路径在
+  appendToken/appendGotoReplacement/大小写修饰符处插入。
+- 合成表达式（expressionText）与声明合成段不注解：只覆盖按原文回写的
+  token，避免干扰合成行。
+** 测试与基线
+- 新增 options 测试（默认开启、--no-annotate-macros 关闭）与 e2e 测试
+  （SV、Verilog 两条路径，嵌套只标注外层，关闭后无注释）。
+- 快照更新：golden/preproc、preprocess-expand/expand、
+  preprocessor-syntax 的 foreach_directive/let_if/loops/std_macros。
+- svug c08_macros 与 dwc-macro-include 改用 --no-annotate-macros（两者
+  禁止输出中出现宏名/反引号）。
+- 完整 ctest 43/43 通过。

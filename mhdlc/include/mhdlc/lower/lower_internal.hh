@@ -42,6 +42,25 @@ struct EmitContext {
   CaseModifier caseModifier() const { return options.caseModifier; }
 };
 
+/// Produces the `/*[file:line] original call */` comment printed before a
+/// macro expansion. Stateful across one printing pass: only the first token
+/// of each outermost expansion is annotated, so the comment is not repeated
+/// for every expanded token.
+class MacroAnnotator {
+public:
+  MacroAnnotator() = default;
+  explicit MacroAnnotator(const slang::SourceManager& sourceManager)
+      : sourceManager_(&sourceManager) {}
+
+  /// Comment to insert right before @a token's text (surrounding spaces
+  /// included), or an empty string when nothing should be inserted.
+  std::string commentFor(const slang::parsing::Token& token);
+
+private:
+  const slang::SourceManager* sourceManager_ = nullptr;
+  std::optional<slang::SourceRange> lastRange_;
+};
+
 /// One synthesized declaration line. Declarations are emitted sorted by
 /// @c sortKey, which mirrors mhdlc's alphabetical symbol table.
 struct DeclEntry {
@@ -76,6 +95,11 @@ std::string expressionText(const slang::syntax::ExpressionSyntax& expr);
 /// available to the lowering entry point, so tokens are printed with their
 /// raw text (the same result as SyntaxPrinter without a SourceManager).
 std::string syntaxText(const slang::syntax::SyntaxNode& node);
+
+/// Like syntaxText, but inserts the MacroAnnotator comment before the first
+/// token of each outermost macro expansion.
+std::string annotatedSyntaxText(const slang::syntax::SyntaxNode& node,
+                                const slang::SourceManager& sourceManager);
 
 /// Prints @a node for @a ctx.dialect, preserving trivia.
 ///

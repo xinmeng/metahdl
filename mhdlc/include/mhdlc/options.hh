@@ -25,6 +25,7 @@ struct Options {
   bool verilog = false;             // -verilog
   bool forceWidthOutput = false;
   bool warnWidthMismatch = true; // --no-warn-width-mismatch disables
+  bool annotateMacros = true;    // --no-annotate-macros disables
   CaseModifier caseModifier = CaseModifier::Propagate;
   std::string debug;  // -d pp|parse|infer|emit
   std::string python; // design-analysis-mode: --python

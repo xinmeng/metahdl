@@ -408,6 +408,106 @@ std::string syntaxText(const slang::syntax::SyntaxNode& node) {
   return printer.str();
 }
 
+std::string MacroAnnotator::commentFor(const slang::parsing::Token& token) {
+  if (!sourceManager_)
+    return {};
+  const slang::SourceLocation location = token.location();
+  if (!location.valid())
+    return {};
+  if (!sourceManager_->isMacroLoc(location) &&
+      !sourceManager_->isMacroArgLoc(location)) {
+    lastRange_.reset();
+    return {};
+  }
+
+  // Walk out of nested macro expansions to the invocation in a real file.
+  slang::SourceRange range = sourceManager_->getExpansionRange(location);
+  for (int depth = 0; depth < 64; ++depth) {
+    const auto kind = sourceManager_->getBufferKind(range.start().buffer());
+    if (kind != slang::SourceManager::BufferKind::Macro &&
+        kind != slang::SourceManager::BufferKind::MacroArg)
+      break;
+    range = sourceManager_->getExpansionRange(range.start());
+  }
+  if (!range.start().valid())
+    return {};
+  if (lastRange_ && *lastRange_ == range)
+    return {};
+  lastRange_ = range;
+
+  if (range.start().buffer() != range.end().buffer())
+    return {};
+  const std::string_view text = sourceManager_->getSourceText(range.start().buffer());
+  const size_t begin = range.start().offset();
+  const size_t end = range.end().offset();
+  if (begin >= end || end > text.size())
+    return {};
+
+  // Collapse whitespace runs and escape a comment terminator.
+  std::string call;
+  bool pendingSpace = false;
+  for (char c : text.substr(begin, end - begin)) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      pendingSpace = !call.empty();
+      continue;
+    }
+    if (pendingSpace)
+      call += ' ';
+    pendingSpace = false;
+    call += c;
+  }
+  if (call.empty())
+    return {};
+  for (size_t pos = 0; (pos = call.find("*/", pos)) != std::string::npos;
+       pos += 3)
+    call.replace(pos, 2, "* /");
+
+  std::string_view fileName = sourceManager_->getFileName(range.start());
+  const size_t slash = fileName.find_last_of("/\\");
+  if (slash != std::string_view::npos)
+    fileName.remove_prefix(slash + 1);
+  return " /*[" + std::string(fileName) + ":" +
+         std::to_string(sourceManager_->getLineNumber(range.start())) + "] " +
+         call + " */ ";
+}
+
+namespace {
+
+void printAnnotated(slang::syntax::SyntaxPrinter& printer,
+                    const slang::syntax::SyntaxNode& node,
+                    MacroAnnotator& annotator) {
+  for (size_t i = 0, count = node.getChildCount(); i < count; ++i) {
+    if (const slang::syntax::SyntaxNode* child = node.childNode(i)) {
+      printAnnotated(printer, *child, annotator);
+      continue;
+    }
+    const slang::parsing::Token token = node.childToken(i);
+    if (!token)
+      continue;
+    std::string comment = annotator.commentFor(token);
+    if (comment.empty()) {
+      printer.print(token);
+      continue;
+    }
+    for (const auto& trivia : token.trivia())
+      printer.print(trivia);
+    printer.append(comment);
+    if (!token.isMissing())
+      printer.append(token.rawText());
+  }
+}
+
+} // namespace
+
+std::string annotatedSyntaxText(const slang::syntax::SyntaxNode& node,
+                                const slang::SourceManager& sourceManager) {
+  slang::syntax::SyntaxPrinter printer;
+  printer.setSquashNewlines(false);
+  MacroAnnotator annotator(sourceManager);
+  printAnnotated(printer, node, annotator);
+  return printer.str();
+}
+
 std::string expressionText(const slang::syntax::ExpressionSyntax& expr) {
   // Exclude the leading trivia of the expression's first token: comments and
   // newlines there belong to the surrounding construct (e.g. the comment after
