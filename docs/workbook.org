@@ -3273,3 +3273,40 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 - 修复：新增 base_packages_ok（make/gcc/g++/ninja/git/tar/xz 与 curl 或
   wget），齐全时跳过系统包安装、无需 root；缺项仍按原逻辑 apt/dnf 安装。
 - build/README.md 一键构建一节同步说明；bash -n 与分支行为用桩函数验证。
+
+* 开发记录（2026-12-14）：修复宏变量作为字面量位宽数字时的假 Overflow 警告
+- 现象：任何 N'd`var（如 8'd`i、11'd`nid_0）每展开一次报一条
+  VectorLiteralOverflow（64 bits needed），输出本身正确；真实工程有千余处。
+- 根因：MetaHDLDirectives.cpp createMetaHDLNumberToken 为替换值固定构造
+  64 位 SVInt；slang 的数字解析器把该 token 的值宽度当作数字位宽，
+  64 > 声明位宽（如 8）即告警。空格/排版无关（静态 8 'd 27 不告警）。
+- 修复：构造后 shrinkToFit() 并按无符号（与词法器产物一致）。
+- 回归：mhdl_parser_test 新增 8'd`i 在 `for 中展开的诊断为空用例（先红后绿）；
+  用户新增 preprocessor_syntax/mhdl/for_directive{,_2}.mhdl 编译后无诊断。
+
+* 开发记录（2026-12-14）：`for 循环体支持旧式 `` 拼接操作符
+- 现象：for_directive_2.mhdl 在 `for 体内用 8'd`i`` :（legacy mpp 的显式
+  拼接写法），每个迭代报 MacroOpsOutsideDefinition；只有 `foreach 的
+  appendSubstituted 合并了 MacroPaste，`for 体经通用流水线回放时会漏到
+  handleDirectives。
+- 修复：nextProcessedCore 对 .mhdl 缓冲的 MacroPaste 令牌不再走宏操作符
+  诊断，交给 MetaHDL 包装层；nextMetaProcessed 把 `` 当显式拼接分隔符
+  （能拼成一个 token 就拼，否则删除；无左侧 token 时直接丢弃）。
+- 回归：mhdl_pp_test 新增 `for 体 M`i``_unit → M0_unit 用例（先红后绿）；
+  preprocessor_syntax 新增 for_directive、for_directive_2 快照（7/7 通过）。
+
+* 开发记录（2026-12-14）：宏展开注释改为源内可动态控制
+- 命令行：--no-annotate-macros 换成 --annotate-macro 0|1，默认 0（关闭）。
+- 新 EVAR 布尔控制 annotate_macro：从赋值位置起生效（false 关闭、true 打开），
+  CLI 值只是缺省；源内可覆盖任一方向。语法同时接受
+  metahdl annotate_macro = false; 与不带 = 的 metahdl annotate_macro false;
+  （parser 在名字后无 = 时把剩余表达式当值；+/- 形式同样支持）。
+- 实现：ModuleIR::boolControlAtLocation 按源位置查询（EVAR 语义，跨缓冲回退
+  到最终值）；MacroAnnotator 在最外层宏调用点判定；EmitContext 增加 module
+  指针，两个公共 lower 入口设置。控制语句本身照旧不进入生成代码。
+- 测试：options（默认 0、--annotate-macro 1/0）、metahdl-vars（无 = 写法）、
+  e2e 动态开关（SV+Verilog，含 CLI 默认 1 + 源内 false）；golden/preprocess_expand
+  /preprocessor_syntax 快照去掉默认注释；svug c08_macros 与 dwc-macro-include
+  脚本去掉旧选项。完整 ctest 43/43。
+- 手册：选项表、Compiler commands 表（新增无 = 形式）、控制变量表、
+  Macro annotation 段落与示例；PDF 重建（92 页）并同步 docs/user_manual。

@@ -93,6 +93,7 @@ struct MetaHDLVariables {
 
   BooleanControlTimeline exitOnWarning;
   BooleanControlTimeline exitOnLintWarning;
+  BooleanControlTimeline annotateMacro;
 
   /// True when a warning at @a location must become a fatal exit.
   bool warningIsFatal(slang::SourceLocation location) const;

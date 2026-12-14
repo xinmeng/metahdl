@@ -435,6 +435,16 @@ std::string MacroAnnotator::commentFor(const slang::parsing::Token& token) {
     return {};
   lastRange_ = range;
 
+  // `metahdl annotate_macro` is an EVAR: the call site of the expansion
+  // decides. The CLI setting is the default where no control precedes it.
+  bool enabled = defaultEnabled_;
+  if (module_) {
+    if (const auto value = module_->boolControlAtLocation("annotate_macro", range.start()))
+      enabled = *value;
+  }
+  if (!enabled)
+    return {};
+
   if (range.start().buffer() != range.end().buffer())
     return {};
   const std::string_view text = sourceManager_->getSourceText(range.start().buffer());
@@ -500,10 +510,11 @@ void printAnnotated(slang::syntax::SyntaxPrinter& printer,
 } // namespace
 
 std::string annotatedSyntaxText(const slang::syntax::SyntaxNode& node,
-                                const slang::SourceManager& sourceManager) {
+                                const slang::SourceManager& sourceManager,
+                                const infer::ModuleIR* module, bool defaultEnabled) {
   slang::syntax::SyntaxPrinter printer;
   printer.setSquashNewlines(false);
-  MacroAnnotator annotator(sourceManager);
+  MacroAnnotator annotator(sourceManager, module, defaultEnabled);
   printAnnotated(printer, node, annotator);
   return printer.str();
 }
@@ -957,7 +968,9 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                                  const infer::InferredModule& inferred,
                                  const Options& opt,
                                  const slang::SourceManager* sourceManager) {
-  return lowerModule(unit, inferred, EmitContext{Dialect::SystemVerilog, opt, sourceManager});
+  EmitContext ctx{Dialect::SystemVerilog, opt, sourceManager};
+  ctx.module = &inferred.ir;
+  return lowerModule(unit, inferred, ctx);
 }
 
 } // namespace mhdlc::lower

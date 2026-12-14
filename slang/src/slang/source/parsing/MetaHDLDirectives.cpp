@@ -975,6 +975,10 @@ Token Preprocessor::nextMetaProcessed() {
 
         Token token = takeToken();
         if (!state.hasLag) {
+            // Legacy mpp spells explicit concatenation as ``; outside a macro
+            // definition it is an operator with nothing to splice here.
+            if (token.kind == TokenKind::MacroPaste && isMetaHDLColon(token))
+                continue;
             if (isPasteCandidate(token)) {
                 state.lagToken = token;
                 auto extent = fileExtentOf(token);
@@ -1031,6 +1035,25 @@ Token Preprocessor::nextMetaProcessed() {
 
             // The separator is deleted without leaving anything for the
             // parser; emit the left token and put the right-hand token back.
+            Token result = state.lagToken;
+            state.clearLag();
+            state.lookahead.push_back(right);
+            return result;
+        }
+
+        // The legacy mpp `` paste operator has no meaning outside a macro
+        // definition; in a MetaHDL buffer it is an explicit concatenation
+        // separator (`for bodies are replayed through this pipeline, so the
+        // foreach-only merge in appendSubstituted never sees them).
+        if (token.kind == TokenKind::MacroPaste && isMetaHDLColon(token)) {
+            Token right = takeToken();
+            while (right.kind == TokenKind::MacroPaste && isMetaHDLColon(right))
+                right = takeToken();
+
+            if (pasteWith(right))
+                continue;
+
+            // Nothing spliceable on the right; drop the operator like `::`.
             Token result = state.lagToken;
             state.clearLag();
             state.lookahead.push_back(right);
@@ -1224,9 +1247,13 @@ Token Preprocessor::createMetaHDLNumberToken(std::string_view rawText, double va
                      std::nullopt);
     }
 
+    // Match a lexed literal: slang's number parser takes this value's width as
+    // the width of the digits, so a fixed 64-bit value would make `N'd`var
+    // look like an overflow of the declared size.
     auto intValue = (uint64_t)(int64_t)value;
-    return Token(alloc, TokenKind::IntegerLiteral, trivia, text, location,
-                 SVInt(64, intValue, true));
+    SVInt svInt(64, intValue, false);
+    svInt.shrinkToFit();
+    return Token(alloc, TokenKind::IntegerLiteral, trivia, text, location, svInt);
 }
 
 bool Preprocessor::readMetaHDLLine(SmallVector<Token>& tokens) {

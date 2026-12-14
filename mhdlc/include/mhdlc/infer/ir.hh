@@ -551,6 +551,13 @@ struct ModuleIR {
   /// Returns nullopt when no effective assignment precedes @a order, so the
   /// caller's default applies.
   std::optional<bool> boolControlAt(std::string_view name, size_t order) const;
+
+  /// Value of an EVAR in effect at @a location (EVAR semantics: assignments
+  /// apply from their own source position on). Bare statements never change
+  /// the value. Locations in a different buffer than the module (an include)
+  /// cannot be compared by offset, so they get the final value of the module.
+  std::optional<bool> boolControlAtLocation(std::string_view name,
+                                            slang::SourceLocation location) const;
 };
 
 /// Maps an input/output/inout/ref token to a PortDir. Unknown tokens map to

@@ -37,6 +37,9 @@ struct EmitContext {
   /// parameters and subroutines) spelled exactly as written while
   /// @c generateSubst renames the generate-local ones.
   const infer::ModuleIR* generateModule = nullptr;
+  /// Module being emitted. The macro annotator reads the `metahdl
+  /// annotate_macro` timeline from it (source-position EVAR semantics).
+  const infer::ModuleIR* module = nullptr;
 
   bool verilog() const { return dialect == Dialect::Verilog2001; }
   CaseModifier caseModifier() const { return options.caseModifier; }
@@ -49,15 +52,20 @@ struct EmitContext {
 class MacroAnnotator {
 public:
   MacroAnnotator() = default;
-  explicit MacroAnnotator(const slang::SourceManager& sourceManager)
-      : sourceManager_(&sourceManager) {}
+  MacroAnnotator(const slang::SourceManager& sourceManager, const infer::ModuleIR* module,
+                 bool defaultEnabled)
+      : sourceManager_(&sourceManager), module_(module), defaultEnabled_(defaultEnabled) {}
 
   /// Comment to insert right before @a token's text (surrounding spaces
-  /// included), or an empty string when nothing should be inserted.
+  /// included), or an empty string when nothing should be inserted. The
+  /// `metahdl annotate_macro` control is consulted at the outermost call site
+  /// of the expansion, falling back to @c defaultEnabled.
   std::string commentFor(const slang::parsing::Token& token);
 
 private:
   const slang::SourceManager* sourceManager_ = nullptr;
+  const infer::ModuleIR* module_ = nullptr;
+  bool defaultEnabled_ = false;
   std::optional<slang::SourceRange> lastRange_;
 };
 
@@ -97,9 +105,12 @@ std::string expressionText(const slang::syntax::ExpressionSyntax& expr);
 std::string syntaxText(const slang::syntax::SyntaxNode& node);
 
 /// Like syntaxText, but inserts the MacroAnnotator comment before the first
-/// token of each outermost macro expansion.
+/// token of each outermost macro expansion whose call site has annotation
+/// enabled (@a module supplies the `metahdl annotate_macro` timeline;
+/// @a defaultEnabled applies where the source says nothing).
 std::string annotatedSyntaxText(const slang::syntax::SyntaxNode& node,
-                                const slang::SourceManager& sourceManager);
+                                const slang::SourceManager& sourceManager,
+                                const infer::ModuleIR* module, bool defaultEnabled);
 
 /// Prints @a node for @a ctx.dialect, preserving trivia.
 ///

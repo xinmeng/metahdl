@@ -744,7 +744,8 @@ void addControl(ModuleIR& ir, const MetaHDLControlStatementSyntax& stmt, size_t 
   if (stmt.op) {
     control.op = stmt.op.kind == parsing::TokenKind::Plus ? ControlIR::Op::Plus : ControlIR::Op::Minus;
   }
-  else if (stmt.equals) {
+  else if (stmt.equals || stmt.value) {
+    // The legacy spelling allows the value without `=`.
     control.op = ControlIR::Op::Assign;
     control.value = stmt.value;
   }
@@ -1175,6 +1176,32 @@ std::optional<bool> ModuleIR::boolControlAt(std::string_view name,
     if (const std::optional<bool> value = controlBoolValue(control))
       result = *value;
   }
+  return result;
+}
+
+std::optional<bool> ModuleIR::boolControlAtLocation(std::string_view name,
+                                                    slang::SourceLocation location) const {
+  std::optional<bool> result;
+  std::optional<bool> finalValue;
+  bool sameBuffer = false;
+  const slang::BufferID buffer = location.valid() ? location.buffer() : slang::BufferID();
+
+  for (const auto& control : controls) {
+    if (control.name != name)
+      continue;
+    const std::optional<bool> value = controlBoolValue(control);
+    if (!value)
+      continue;
+    finalValue = value;
+    if (buffer && control.location.valid() && control.location.buffer() == buffer) {
+      sameBuffer = true;
+      if (control.location.offset() <= location.offset())
+        result = value;
+    }
+  }
+
+  if (!sameBuffer)
+    return finalValue;
   return result;
 }
 

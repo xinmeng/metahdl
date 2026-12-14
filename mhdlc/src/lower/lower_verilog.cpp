@@ -1009,8 +1009,8 @@ std::string macroCaseHeaderText(std::string_view modifier,
 namespace {
 
 MacroAnnotator makeMacroAnnotator(const EmitContext& ctx) {
-  if (ctx.options.annotateMacros && ctx.sourceManager)
-    return MacroAnnotator(*ctx.sourceManager);
+  if (ctx.sourceManager)
+    return MacroAnnotator(*ctx.sourceManager, ctx.module, ctx.options.annotateMacros);
   return MacroAnnotator();
 }
 
@@ -1021,8 +1021,9 @@ std::string dialectText(const SyntaxNode& node, const EmitContext& ctx) {
   // token printer is only needed to rename generate-local identifiers or to
   // insert macro-annotation comments.
   if (!ctx.verilog() && ctx.generateSubst == nullptr) {
-    if (ctx.options.annotateMacros && ctx.sourceManager)
-      return annotatedSyntaxText(node, *ctx.sourceManager);
+    if (ctx.sourceManager)
+      return annotatedSyntaxText(node, *ctx.sourceManager, ctx.module,
+                                 ctx.options.annotateMacros);
     return syntaxText(node);
   }
   MacroAnnotator annotator = makeMacroAnnotator(ctx);
@@ -1044,7 +1045,9 @@ std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const Options& opt,
                            const slang::SourceManager* sourceManager) {
   validateVerilogSupport(unit, inferred);
-  return lowerModule(unit, inferred, EmitContext{Dialect::Verilog2001, opt, sourceManager});
+  EmitContext ctx{Dialect::Verilog2001, opt, sourceManager};
+  ctx.module = &inferred.ir;
+  return lowerModule(unit, inferred, ctx);
 }
 
 } // namespace mhdlc::lower

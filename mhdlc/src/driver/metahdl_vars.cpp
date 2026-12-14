@@ -36,6 +36,8 @@ std::optional<VariableKind> variableKind(std::string_view name) {
     return VariableKind::BoolEvar;
   if (name == "exitonlintwarning")
     return VariableKind::BoolEvar;
+  if (name == "annotate_macro")
+    return VariableKind::BoolEvar;
   return std::nullopt;
 }
 
@@ -194,7 +196,9 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
 
     const bool hasOperator = control.op.kind == slang::parsing::TokenKind::Plus ||
                              control.op.kind == slang::parsing::TokenKind::Minus;
-    const bool hasAssignment = control.equals.kind == slang::parsing::TokenKind::Equals;
+    // The `=` is optional in the legacy spelling: `metahdl var value;`.
+    const bool hasAssignment =
+        control.equals.kind == slang::parsing::TokenKind::Equals || control.value != nullptr;
 
     // `metahdl name;` is accepted by the parser but has no effect (legacy
     // reported a warning; keeping it quiet avoids noise in existing fixtures).
@@ -225,6 +229,8 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
           recordBoolean(&result.exitOnWarning, control.name.location(), value, order);
         else if (name == "exitonlintwarning")
           recordBoolean(&result.exitOnLintWarning, control.name.location(), value, order);
+        else if (name == "annotate_macro")
+          recordBoolean(&result.annotateMacro, control.name.location(), value, order);
       }
       continue;
     }
@@ -276,6 +282,8 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
           recordBoolean(&result.exitOnWarning, control.name.location(), *value, order);
         else if (name == "exitonlintwarning")
           recordBoolean(&result.exitOnLintWarning, control.name.location(), *value, order);
+        else if (name == "annotate_macro")
+          recordBoolean(&result.annotateMacro, control.name.location(), *value, order);
         break;
       }
       case VariableKind::IntMvar: {

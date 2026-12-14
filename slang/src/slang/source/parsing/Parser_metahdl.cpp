@@ -261,7 +261,8 @@ MemberSyntax& Parser::parseMetaHDLControlStatement(AttrList attributes) {
         }
     }
 
-    // metahdl var; | metahdl + var; | metahdl - var; | metahdl var = value;
+    // metahdl var; | metahdl + var; | metahdl - var;
+    // metahdl var = value; | metahdl var value;
     Token op;
     if (peek(TokenKind::Plus) || peek(TokenKind::Minus))
         op = consume();
@@ -272,6 +273,10 @@ MemberSyntax& Parser::parseMetaHDLControlStatement(AttrList attributes) {
     ExpressionSyntax* value = nullptr;
     if (peek(TokenKind::Equals)) {
         equals = consume();
+        value = &parseExpression();
+    }
+    else if (!peek(TokenKind::Semicolon)) {
+        // Legacy mpp also accepts the value without `=`.
         value = &parseExpression();
     }
 

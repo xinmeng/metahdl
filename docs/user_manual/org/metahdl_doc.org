@@ -942,6 +942,7 @@ pass-through branch copies them into the generated source verbatim
 |                             | Macros and include paths of the containing file apply inside the injected text.                 |
 | metahdl var = value;        | Assign control variable ~var~.  An MVAR assignment applies to the whole module (the last         |
 |                             | assignment wins); an EVAR assignment takes effect from this point on.                           |
+| metahdl var value;          | Same as ~metahdl var = value;~; the ~=~ is optional (legacy spelling).                          |
 | metahdl + var;              | Enable a boolean control variable; same as ~metahdl var = true;~.                              |
 | metahdl - var;              | Disable a boolean control variable; same as ~metahdl var = false;~.                            |
 | metahdl var;                | Accepted but does nothing; the compiler warns ~mhdl::infer.control-noop~.                       |
@@ -965,6 +966,8 @@ MVAR/EVAR scoping rules are described in
 | relaxedfsm        | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
 | exitonwarning     | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
 | exitonlintwarning | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| annotate_macro    | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.  Turn the macro-expansion comments of                                |
+|                   |       |                | [[#sec:compiler-usage][Compiler Usage]] on or off from this point on.                              |
 |-------------------+-------+----------------+------------------------------------------------------------------------------------|
 
 Misuse is reported as a warning and compilation continues:
@@ -1016,10 +1019,12 @@ macro, ~`undefineall~ removes every macro, and ~`include~ searches the
 include path: the ~-I~ directories in command-line order, then the
 ~-mb~ and ~-ib~ trees with all their subdirectories, then the
 directories listed in ~METAHDL_SEARCH_PATH~.  Macros may also be
-defined from the command line with ~-D~.  In generated code every
-remaining expansion is annotated with the original call by default
-(see Section [[#sec:compiler-usage][Compiler Usage]]);
-~--no-annotate-macros~ disables the annotation.
+defined from the command line with ~-D~.  In generated code a
+remaining expansion can be annotated with the original call (see
+Section [[#sec:compiler-usage][Compiler Usage]]): ~--annotate-macro 1~
+enables the annotation for the whole compilation, and the
+~metahdl annotate_macro~ control turns it on or off from its position
+in the source.
 
 #+caption: Macros and include
 #+begin_src verilog -n
@@ -1389,7 +1394,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--warn-width-mismatch~ |         | Report assignments whose right-hand side is wider than the selected left-hand side (~mhdl::infer.width-mismatch~). This is the compiler-mode default. |
 | ~--no-warn-width-mismatch~ |      | Disable the width-mismatch truncation warning.                                    |
 | ~--preserve-postpp-file~ |         | Write the post-preprocessed source as ~<source>.postpp~ next to the output.       |
-| ~--no-annotate-macros~ |          | Do not annotate macro expansions with their original call text; annotations are on by default. |
+| ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
@@ -1420,12 +1425,33 @@ width-mismatch reports and ~--warn-width-mismatch~ restores them.
 Instances and concatenation targets are never reported: their widths
 are connection-checked or per-operand.
 
-By default every macro expansion that survives into the generated code
-is preceded by a block comment with the original call and its location:
-~/*[file.mhdl:line] `MACRO(args) */~.  The call text is collapsed to a
-single line, nested expansions are attributed to the outermost call,
-and only the first token of an expansion carries the comment.
-~--no-annotate-macros~ restores plain output.
+With ~--annotate-macro 1~ every macro expansion that survives into the
+generated code is preceded by a block comment with the original call
+and its location: ~/*[file.mhdl:line] `MACRO(args) */~.  The call text
+is collapsed to a single line, nested expansions are attributed to the
+outermost call, and only the first token of an expansion carries the
+comment.  Annotations are off by default (~--annotate-macro 0~).
+
+The ~metahdl annotate_macro~ control variable refines the setting from
+inside the source: it is an EVAR, so each assignment applies from its
+own position to the rest of the file.  The command-line value is only
+the default for sections that no control precedes, which means a source
+can ~metahdl annotate_macro true;~ even when the compilation started
+with ~0~ (and turn it back off later):
+
+#+caption: Enabling annotations for one section
+#+begin_src verilog -n
+assign o = a[`MSB:`LSB];          // no comment with --annotate-macro 0
+metahdl annotate_macro true;
+assign p = a[`MSB:`LSB];          // /*[top.mhdl:3] `MSB */ ...
+metahdl annotate_macro false;
+assign q = a[`MSB:`LSB];          // plain again
+#+end_src
+
+The ~=~ in ~metahdl var = value;~ may be omitted (~metahdl annotate_macro
+true;~); ~metahdl + annotate_macro;~ and ~metahdl - annotate_macro;~
+are accepted as well.  The controls themselves never appear in the
+generated code.
 
 #+caption: Compiler mode examples
 #+begin_src shell -n

@@ -346,6 +346,12 @@ Token Preprocessor::nextProcessedCore() {
     if (inMacroBody)
         return token;
 
+    // MetaHDL spells explicit concatenation as `` at source level (legacy
+    // mpp); the MetaHDL wrapper consumes it as a paste separator instead of
+    // reporting a macro operator outside a definition.
+    if (token.kind == TokenKind::MacroPaste && isMetaHDLBuffer())
+        return token;
+
     switch (token.kind) {
         // If we found a directive token, process it and pull another. We don't want
         // to return directives to the caller; we handle them ourselves and turn them

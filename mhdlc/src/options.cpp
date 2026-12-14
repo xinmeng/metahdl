@@ -142,9 +142,10 @@ options:
   --no-warn-width-mismatch
              Disable the width-mismatch truncation warning.
 
-  --no-annotate-macros
-             Do not annotate macro expansions with their original call text
-             as comments in the generated code. Annotations are on by default.
+  --annotate-macro 0|1
+             Annotate macro expansions with their original call text as comments in
+             the generated code. The default is 0 (off); a `metahdl annotate_macro'
+             control in the source turns it on or off from its position on.
 
   -verilog   Generate Verilog 2001 standard code. 'case' statement has three different outputs
              controlled by following three options:
@@ -258,8 +259,12 @@ Options parseCommandLine(int argc, char** argv) {
       opt.warnWidthMismatch = true;
     else if (arg == "--no-warn-width-mismatch")
       opt.warnWidthMismatch = false;
-    else if (arg == "--no-annotate-macros")
-      opt.annotateMacros = false;
+    else if (arg == "--annotate-macro") {
+      const std::string value = requireValue(argc, argv, i, arg);
+      if (value != "0" && value != "1")
+        throw UsageError("invalid value '" + value + "' for --annotate-macro (expected 0 or 1)");
+      opt.annotateMacros = value == "1";
+    }
     else if (arg == "-verilog")
       opt.verilog = true;
     else if (!arg.empty() && arg[0] == '-')
