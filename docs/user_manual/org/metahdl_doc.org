@@ -968,14 +968,16 @@ MVAR/EVAR scoping rules are described in
 | exitonlintwarning | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
 | annotate_macro    | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.  Turn the macro-expansion comments of                                |
 |                   |       |                | [[#sec:compiler-usage][Compiler Usage]] on or off from this point on.                              |
+| include_mode      | MVAR  | enum           | ~inline~ or ~preserve~.  Keep ~`include~ directives in the generated output instead of          |
+|                   |       |                | inlining the included text; ~inline~ is the default (see [[#macros-and-includes][Macros and Includes]]).         |
 |-------------------+-------+----------------+------------------------------------------------------------------------------------|
 
 Misuse is reported as a warning and compilation continues:
 ~mhdl::driver.unknown-control~ for a name that is not in the table,
 ~mhdl::driver.control-type~ when ~+~ or ~-~ is applied to a non-boolean
 variable or when a value is not a scalar,
-~mhdl::driver.control-value~ for a boolean or integer value outside
-the accepted set or for an empty string, and
+~mhdl::driver.control-value~ for a boolean, integer or enum value
+outside the accepted set or for an empty string, and
 ~mhdl::infer.control-noop~ for a bare ~metahdl var;~ statement.
 
 #+caption: Using compiler commands
@@ -1013,6 +1015,9 @@ and ignored.  MetaHDL adds integer variables, ~`let~, ~`if~, ~`for~,
 ~`foreach~, ~`while~ and ~`switch~.
 
 ** Macros and Includes
+:PROPERTIES:
+:CUSTOM_ID: macros-and-includes
+:END:
 A macro is defined with ~`define~ and used as ~`name~; function-like
 macros take arguments in the SystemVerilog form.  ~`undef~ removes one
 macro, ~`undefineall~ removes every macro, and ~`include~ searches the
@@ -1035,6 +1040,26 @@ in the source.
 
 input [`WIDTH-1:0] din;
 assign dout = `MAX(din, `WIDTH'd0);
+#+end_src
+
+The ~include_mode~ control chooses how an ~`include~ directive appears
+in the generated code.  In the default ~inline~ mode the included file
+is expanded during parsing and its constructs are lowered together with
+the module.  After ~metahdl include_mode preserve;~ the generated file
+keeps one ~`include "file"~ line at the top for every include that was
+active in the source, and constructs parsed from the included buffers
+are not printed again; macros and typedefs from those files are still
+visible to the compiler itself.  The setting is module-wide: the last
+assignment wins, matching the MVAR rules.  The ~--include-mode~
+command-line option changes the default for sources that do not set the
+control; a control in the source always overrides the command line.
+
+#+caption: Preserving include directives in the generated code
+#+begin_src verilog -n
+metahdl include_mode preserve;
+`include "defs.vh"
+
+input [`WIDTH-1:0] din;
 #+end_src
 
 ** Conditional Compilation
@@ -1258,6 +1283,7 @@ scope (MVAR or EVAR) are listed with variable name.
 | relaxedfsm        | EVAR  | boolean       | true           | Set severity of connectivity/reachability error checked in FSM. If it is true, relaxed FSM programming mode is enabled, all dead states or unreachable states are acceptable, compiler only reports warning when such states are encountered, and continues processing. if it is false, FSM programming is in strict mode, any dead state or unreachable state is considered to be fatal error, compiler will report error and stop processing if such state is checked. |
 | exitonwarning     | EVAR  | boolean       | false          | Set severity of /normal parsing warning/, such as width mismatch. If it is true, compiler exits on any warning.                                                                                                                                                                                                                                                                                                                                                          |
 | exitonlintwarning | EVAR  | boolean       | false          | Warning from port validation, multiple driver checking are categorized as lint warning. If this variable is set to true, compiler will exit on any lint warning.                                                                                                                                                                                                                                                                                                         |
+| include_mode      | MVAR  | enum          | inline         | Keep ~`include~ directives in the generated code instead of inlining the included text. Values are ~inline~ (default) and ~preserve~.                                                                                                                                                                                                                                                                                                                                    |
 |-------------------+-------+---------------+----------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 
 
@@ -1358,6 +1384,15 @@ lines and lines starting with ~#~ are ignored.  Inputs ending in
 and are available for instantiation.  Any other extension is an
 error.
 
+All input files of one invocation share a single preprocessing
+session, processed in command-line (and file-list) order: macros
+created with `` `define `` and MetaHDL variables created with
+`` `let `` in an earlier file remain visible in later files, exactly
+as with the legacy compiler, until redefined or removed with
+`` `undef ``.  A common definitions file can therefore be listed once
+before the files that use it; alternatively each file can include it
+with `` `include `` and guard the contents with `` `ifndef ``.
+
 Generated files are written under the ~-o~ directory (default the
 current directory), mirroring the source directory structure below
 ~-mb~.  The output file name comes from the source file name; the
@@ -1395,6 +1430,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--no-warn-width-mismatch~ |      | Disable the width-mismatch truncation warning.                                    |
 | ~--preserve-postpp-file~ |         | Write the post-preprocessed source as ~<source>.postpp~ next to the output.       |
 | ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
+| ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it for that module (see [[#macros-and-includes][Macros and Includes]]). |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |

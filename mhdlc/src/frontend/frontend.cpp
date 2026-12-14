@@ -1,5 +1,6 @@
 #include "mhdlc/frontend/frontend.hh"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -46,73 +47,15 @@ void printSeverityLabel(std::string_view severity) {
                  severity.data());
 }
 
-ParsedMetaHDLFile::ParsedMetaHDLFile(std::string path, std::string text,
-                                     const Options& opt) :
-    path_(std::move(path)), text_(std::move(text)), opt_(opt) {
-  // The display name controls slang's dialect detection; it must keep the
-  // .mhdl suffix. Include paths and -D macros are handed to the preprocessor so
-  // `include and `ifdef behave like the legacy compiler.
-  //
-  // Disable slang's "proximate" file names: without this, diagnostics and the
-  // `-CL` / `line` paths are rendered relative to the current directory (e.g.
-  // `../../..` from the build directory), which is not a stable reference back
-  // to the source. The driver already passes the resolved source path.
-  sourceManager_.setDisableProximatePaths(true);
-  slang::SourceBuffer buffer = sourceManager_.assignText(path_, text_);
+namespace {
 
-  slang::Bag ppOptions;
-  slang::parsing::PreprocessorOptions preprocessorOptions;
-  preprocessorOptions.predefines = opt.defines;
-  for (const auto& include : opt.includePaths)
-    preprocessorOptions.additionalIncludePaths.emplace_back(include);
-  ppOptions.set(preprocessorOptions);
-
-  preprocessor_ = std::make_unique<slang::parsing::Preprocessor>(
-      sourceManager_, alloc_, diagnostics_, ppOptions);
-  preprocessor_->pushSource(buffer);
-
-  slang::Bag parserOptions;
-  parserOptions.set(slang::parsing::ParserOptions{.metaHDLMode = true});
-  parser_ = std::make_unique<slang::parsing::Parser>(*preprocessor_, parserOptions);
-}
-
-std::unique_ptr<ParsedMetaHDLFile> ParsedMetaHDLFile::parse(const std::string& path,
-                                                            const Options& opt) {
-  std::ifstream input(path, std::ios::binary);
-  if (!input)
-    throw std::runtime_error("cannot read source file '" + path + "'");
-  std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-
-  auto parsed = std::unique_ptr<ParsedMetaHDLFile>(
-      new ParsedMetaHDLFile(path, std::move(text), opt));
-  auto& unit = parsed->parser_->parseMetaHDLCompilationUnit();
-  parsed->unit_ = &unit;
-  if (unit.members.size() == 1 &&
-      unit.members[0]->kind == slang::syntax::SyntaxKind::MetaHDLModule)
-    parsed->module_ = &unit.members[0]->as<slang::syntax::MetaHDLModuleSyntax>();
-  return parsed;
-}
-
-bool ParsedMetaHDLFile::hasErrors() const { return mhdlc::hasErrors(diagnostics_); }
-
-std::string ParsedMetaHDLFile::postProcessedText() const {
-  // Use a private set of slang objects: the second preprocessor must not append
-  // diagnostics to this file's parse or disturb its SourceManager.
-  slang::SourceManager sourceManager;
-  sourceManager.setDisableProximatePaths(true);
-  slang::BumpAllocator alloc;
-  slang::Diagnostics diagnostics;
-
-  slang::Bag ppOptions;
-  slang::parsing::PreprocessorOptions preprocessorOptions;
-  preprocessorOptions.predefines = opt_.defines;
-  for (const auto& include : opt_.includePaths)
-    preprocessorOptions.additionalIncludePaths.emplace_back(include);
-  ppOptions.set(preprocessorOptions);
-
-  slang::parsing::Preprocessor preprocessor(sourceManager, alloc, diagnostics, ppOptions);
-  preprocessor.pushSource(sourceManager.assignText(path_, text_));
-
+/// Serializes the tokens produced by @a preprocessor for the source buffer
+/// pushed into it last: printable trivia, token raw text and, optionally,
+/// `line directives anchored to the source. Drains the preprocessor to
+/// EndOfFile.
+std::string renderExpandedOutput(slang::parsing::Preprocessor& preprocessor,
+                                 slang::SourceManager& sourceManager,
+                                 bool lineDirectives) {
   // Only printable trivia is emitted. Directives (including the MetaHDL `let`,
   // `for`, `if`, ... forms) and skipped tokens are preprocessor bookkeeping
   // whose raw text is empty; disabled branches must not reappear either.
@@ -150,7 +93,6 @@ std::string ParsedMetaHDLFile::postProcessedText() const {
   // emitted for the first token and whenever the emitted text no longer lines
   // up with the token's source line (loop replay, include files, skipped
   // directives). `-L` disables them, matching generated-output behavior.
-  const bool lineDirectives = opt_.lineDirective && !opt_.noLineDirective;
   bool wroteToken = false;
   std::string lastFile;
 
@@ -195,6 +137,151 @@ std::string ParsedMetaHDLFile::postProcessedText() const {
     wroteToken = true;
   }
   return result;
+}
+
+} // namespace
+
+MetaHDLCompileSession::MetaHDLCompileSession(const Options& opt) : opt_(opt) {
+  // The display name controls slang's dialect detection; it must keep the
+  // .mhdl suffix. Include paths and -D macros are handed to the preprocessor so
+  // `include and `ifdef behave like the legacy compiler.
+  //
+  // Disable slang's "proximate" file names: without this, diagnostics and the
+  // `-CL` / `line` paths are rendered relative to the current directory (e.g.
+  // `../../..` from the build directory), which is not a stable reference back
+  // to the source. The driver already passes the resolved source path.
+  sourceManager_.setDisableProximatePaths(true);
+
+  slang::Bag ppOptions;
+  slang::parsing::PreprocessorOptions preprocessorOptions;
+  preprocessorOptions.predefines = opt_.defines;
+  for (const auto& include : opt_.includePaths)
+    preprocessorOptions.additionalIncludePaths.emplace_back(include);
+  ppOptions.set(preprocessorOptions);
+
+  preprocessor_ = std::make_unique<slang::parsing::Preprocessor>(
+      sourceManager_, alloc_, diagnostics_, ppOptions);
+}
+
+std::unique_ptr<ParsedMetaHDLFile> MetaHDLCompileSession::parseFile(
+    const std::string& path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    throw std::runtime_error("cannot read source file '" + path + "'");
+  std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+
+  auto parsed = std::unique_ptr<ParsedMetaHDLFile>(
+      new ParsedMetaHDLFile(path, std::move(text), *this));
+
+  slang::SourceBuffer buffer = sourceManager_.assignText(parsed->path_, parsed->text_);
+  parsed->rootBuffer_ = buffer;
+  const size_t firstDiagnostic = diagnostics_.size();
+  preprocessor_->pushSource(buffer);
+
+  slang::Bag parserOptions;
+  parserOptions.set(slang::parsing::ParserOptions{.metaHDLMode = true});
+  slang::parsing::Parser parser(*preprocessor_, parserOptions);
+  auto& unit = parser.parseMetaHDLCompilationUnit();
+  parsed->unit_ = &unit;
+  if (unit.members.size() == 1 &&
+      unit.members[0]->kind == slang::syntax::SyntaxKind::MetaHDLModule)
+    parsed->module_ = &unit.members[0]->as<slang::syntax::MetaHDLModuleSyntax>();
+
+  // The shared preprocessor accumulates diagnostics for the whole invocation;
+  // expose the slice produced while this file was parsed.
+  for (size_t i = firstDiagnostic; i < diagnostics_.size(); ++i)
+    parsed->diagnostics_.push_back(diagnostics_[i]);
+
+  // Metadata covers the includes encountered while parsing this file only.
+  // Keep the directives written in the main source; a directive expanded from
+  // an included file lives in that file's buffer and is dropped with the
+  // included content in preserve mode.
+  auto metadata = preprocessor_->getMetadata();
+  for (const auto& include : metadata.includeDirectives) {
+    if (!include.syntax)
+      continue;
+    const slang::SourceLocation location = include.syntax->directive.location();
+    if (!location.valid() || location.buffer() != buffer.id)
+      continue;
+    std::string_view spelling = include.syntax->fileName.rawText();
+    std::string text("`include ");
+    if (!spelling.empty() && (spelling.front() == '"' || spelling.front() == '<'))
+      text.append(spelling);
+    else
+      text += '"' + std::string(include.path) + '"';
+    parsed->includes_.push_back(IncludeEvent{location.offset(), std::move(text)});
+  }
+  std::stable_sort(parsed->includes_.begin(), parsed->includes_.end(),
+                   [](const IncludeEvent& a, const IncludeEvent& b) {
+                     return a.offset < b.offset;
+                   });
+
+  if (opt_.preservePostppFile) {
+    parsed->postppText_ = renderPostProcessed(parsed->path_, parsed->text_);
+    parsed->hasPostppText_ = true;
+  }
+  return parsed;
+}
+
+std::string MetaHDLCompileSession::renderPostProcessed(std::string_view name,
+                                                       std::string_view text) {
+  if (!postppPreprocessor_) {
+    postppSourceManager_.setDisableProximatePaths(true);
+    slang::Bag ppOptions;
+    slang::parsing::PreprocessorOptions preprocessorOptions;
+    preprocessorOptions.predefines = opt_.defines;
+    for (const auto& include : opt_.includePaths)
+      preprocessorOptions.additionalIncludePaths.emplace_back(include);
+    ppOptions.set(preprocessorOptions);
+    postppPreprocessor_ = std::make_unique<slang::parsing::Preprocessor>(
+        postppSourceManager_, postppAlloc_, postppDiagnostics_, ppOptions);
+  }
+  // The shadow chain consumes every parsed file in the same order as the real
+  // session, so the dump of a later file sees the earlier files' macros.
+  auto buffer = postppSourceManager_.assignText(name, text);
+  postppPreprocessor_->pushSource(buffer);
+  return renderExpandedOutput(*postppPreprocessor_, postppSourceManager_,
+                              opt_.lineDirective && !opt_.noLineDirective);
+}
+
+ParsedMetaHDLFile::ParsedMetaHDLFile(std::string path, std::string text,
+                                     MetaHDLCompileSession& session) :
+    session_(&session), path_(std::move(path)), text_(std::move(text)),
+    opt_(session.options()) {}
+
+std::unique_ptr<ParsedMetaHDLFile> ParsedMetaHDLFile::parse(const std::string& path,
+                                                            const Options& opt) {
+  auto session = std::make_unique<MetaHDLCompileSession>(opt);
+  auto file = session->parseFile(path);
+  file->ownedSession_ = std::move(session);
+  return file;
+}
+
+bool ParsedMetaHDLFile::hasErrors() const { return mhdlc::hasErrors(diagnostics_); }
+
+std::string ParsedMetaHDLFile::postProcessedText() const {
+  if (hasPostppText_)
+    return postppText_;
+
+  // No session capture (private session built without the flag): rebuild an
+  // isolated pipeline that must not disturb this file's parse or diagnostics.
+  slang::SourceManager sourceManager;
+  sourceManager.setDisableProximatePaths(true);
+  slang::BumpAllocator alloc;
+  slang::Diagnostics diagnostics;
+
+  slang::Bag ppOptions;
+  slang::parsing::PreprocessorOptions preprocessorOptions;
+  preprocessorOptions.predefines = opt_.defines;
+  for (const auto& include : opt_.includePaths)
+    preprocessorOptions.additionalIncludePaths.emplace_back(include);
+  ppOptions.set(preprocessorOptions);
+
+  slang::parsing::Preprocessor preprocessor(sourceManager, alloc, diagnostics,
+                                            ppOptions);
+  preprocessor.pushSource(sourceManager.assignText(path_, text_));
+  return renderExpandedOutput(preprocessor, sourceManager,
+                              opt_.lineDirective && !opt_.noLineDirective);
 }
 
 std::string formatSourceLocation(const slang::SourceManager& sourceManager,

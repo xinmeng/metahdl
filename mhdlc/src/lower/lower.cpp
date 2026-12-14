@@ -654,12 +654,24 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                         const infer::InferredModule& inferred,
                         const EmitContext& ctx) {
   std::string out;
+  // Preserve include mode: replay the source file's `include directives at the
+  // top of the output and drop every construct parsed out of an included
+  // buffer below, so downstream tools expand the includes themselves.
+  if (ctx.preserveIncludes && ctx.includeLayout) {
+    for (const auto& event : ctx.includeLayout->events) {
+      out += event.text;
+      out += '\n';
+    }
+    if (!ctx.includeLayout->events.empty())
+      out += '\n';
+  }
   // Packages are file-scope constructs: hoist every top-level package verbatim
   // above the module so package declarations and their imports are legal
   // SystemVerilog (I3). The body loop skips them as synthesized members.
   std::string fileScope;
   for (const auto* member : unit.members) {
-    if (!member || member->kind != slang::syntax::SyntaxKind::PackageDeclaration)
+    if (!member || includedMember(*member, ctx) ||
+        member->kind != slang::syntax::SyntaxKind::PackageDeclaration)
       continue;
     std::string chunk = dialectText(*member, ctx);
     if (fileScope.empty())
@@ -681,7 +693,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   // package was hoisted there.
   std::string timeUnits;
   for (const auto* member : unit.members) {
-    if (!member || member->kind != slang::syntax::SyntaxKind::TimeUnitsDeclaration)
+    if (!member || includedMember(*member, ctx) ||
+        member->kind != slang::syntax::SyntaxKind::TimeUnitsDeclaration)
       continue;
     std::string chunk = dialectText(*member, ctx);
     if (timeUnits.empty())
@@ -703,7 +716,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   // import at its point of declaration.
   bool anyImport = false;
   for (const auto* member : unit.members) {
-    if (!member || member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
+    if (!member || includedMember(*member, ctx) ||
+        member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
       continue;
     std::string chunk = dialectText(*member, ctx);
     chunk = std::string(stripLeadingNewlines(chunk));
@@ -724,7 +738,7 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   // / W4b own generate lowering), so only top-level members are collected here.
   std::vector<DeclEntry> extraDecls;
   for (const auto* member : unit.members) {
-    if (!member ||
+    if (!member || includedMember(*member, ctx) ||
         (member->kind != slang::syntax::SyntaxKind::MetaHDLFSMStatement &&
          member->kind != slang::syntax::SyntaxKind::MetaHDLFSMNCStatement))
       continue;
@@ -767,15 +781,18 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       leading = std::string(stripLeadingNewlines(leading));
 
     std::string body;
-    for (size_t i = 0; i < inferred.interfaceInstances.size(); ++i) {
-      const infer::InferredInterfaceInstance& instance =
-          inferred.interfaceInstances[i];
+    bool firstPrinted = true;
+    for (const infer::InferredInterfaceInstance& instance :
+         inferred.interfaceInstances) {
+      if (instance.syntax && includedMember(*instance.syntax, ctx))
+        continue;
       // The first declaration's leading comments come from the synthesized
       // chunk's leading trivia; the others keep their own comment trivia.
-      if (i != 0 && instance.syntax)
+      if (!firstPrinted && instance.syntax)
         appendLeadingComments(body, kModuleIndent,
                               instance.syntax->getFirstToken(),
                               /* skipFirstLine */ false);
+      firstPrinted = false;
       appendLineDirective(body, ctx, instance.location);
       appendInterfaceInstance(body, instance, ctx);
     }
@@ -787,6 +804,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   for (const auto* member : unit.members) {
     const size_t memberOrder = fallbackOrder++;
     if (!member)
+      continue;
+    if (includedMember(*member, ctx))
       continue;
     if (isSynthesizedMemberImpl(*member, inferred.ir)) {
       // A trailing comment after the previous output chunk is carried by this
@@ -967,9 +986,15 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
 std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                                  const infer::InferredModule& inferred,
                                  const Options& opt,
-                                 const slang::SourceManager* sourceManager) {
+                                 const slang::SourceManager* sourceManager,
+                                 const IncludeLayout* includeLayout) {
   EmitContext ctx{Dialect::SystemVerilog, opt, sourceManager};
   ctx.module = &inferred.ir;
+  ctx.includeLayout = includeLayout;
+  // The command line sets the default; the source control overrides it.
+  ctx.preserveIncludes = opt.includeMode == IncludeMode::Preserve;
+  if (const auto mode = inferred.ir.controlText("include_mode"))
+    ctx.preserveIncludes = *mode == "preserve";
   return lowerModule(unit, inferred, ctx);
 }
 

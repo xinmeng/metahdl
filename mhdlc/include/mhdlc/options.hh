@@ -8,6 +8,10 @@ namespace mhdlc {
 
 enum class CaseModifier { Propagate, Macro, Eliminate };
 
+/// Default handling of `include in the generated code. The source control
+/// `metahdl include_mode` overrides the command-line default.
+enum class IncludeMode { Inline, Preserve };
+
 struct Options {
   std::vector<std::string> files;
   std::vector<std::string> fileLists;    // -f
@@ -26,6 +30,7 @@ struct Options {
   bool forceWidthOutput = false;
   bool warnWidthMismatch = true; // --no-warn-width-mismatch disables
   bool annotateMacros = false;   // --annotate-macro 0|1; source controls refine it
+  IncludeMode includeMode = IncludeMode::Inline; // --include-mode; source control overrides
   CaseModifier caseModifier = CaseModifier::Propagate;
   std::string debug;  // -d pp|parse|infer|emit
   std::string python; // design-analysis-mode: --python

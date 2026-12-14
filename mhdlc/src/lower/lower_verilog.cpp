@@ -381,9 +381,11 @@ void validateVerilogDeclarations(const infer::InferredModule& inferred) {
   }
 }
 
-void validateVerilogParameters(const MetaHDLModuleSyntax& unit) {
+void validateVerilogParameters(const MetaHDLModuleSyntax& unit,
+                               const EmitContext& ctx) {
   for (const auto* member : unit.members) {
-    if (!member || member->kind != SyntaxKind::ParameterDeclarationStatement)
+    if (!member || includedMember(*member, ctx) ||
+        member->kind != SyntaxKind::ParameterDeclarationStatement)
       continue;
     auto& statement = member->as<ParameterDeclarationStatementSyntax>();
     if (statement.parameter->kind != SyntaxKind::TypeParameterDeclaration) {
@@ -663,16 +665,17 @@ void validateVerilogGenerates(const infer::InferredModule& inferred) {
 }
 
 void validateVerilogSupport(const MetaHDLModuleSyntax& unit,
-                            const infer::InferredModule& inferred) {
+                            const infer::InferredModule& inferred,
+                            const EmitContext& ctx) {
   validateVerilogInterfaces(inferred);
   validateVerilogTypedConstructs(inferred, unit);
   validateVerilogDeclarations(inferred);
-  validateVerilogParameters(unit);
+  validateVerilogParameters(unit, ctx);
   validateVerilogBodies(inferred);
   validateVerilogGenerates(inferred);
 
   for (const auto* member : unit.members) {
-    if (!member)
+    if (!member || includedMember(*member, ctx))
       continue;
     // Packages are hoisted to file scope in SystemVerilog mode; Verilog-2001
     // has no package spelling at all. Check before the synthesized-member skip
@@ -1043,10 +1046,16 @@ std::string dialectTextWithGoto(const SyntaxNode& node, std::string_view nsName,
 std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const infer::InferredModule& inferred,
                            const Options& opt,
-                           const slang::SourceManager* sourceManager) {
-  validateVerilogSupport(unit, inferred);
+                           const slang::SourceManager* sourceManager,
+                           const IncludeLayout* includeLayout) {
   EmitContext ctx{Dialect::Verilog2001, opt, sourceManager};
   ctx.module = &inferred.ir;
+  ctx.includeLayout = includeLayout;
+  // The command line sets the default; the source control overrides it.
+  ctx.preserveIncludes = opt.includeMode == IncludeMode::Preserve;
+  if (const auto mode = inferred.ir.controlText("include_mode"))
+    ctx.preserveIncludes = *mode == "preserve";
+  validateVerilogSupport(unit, inferred, ctx);
   return lowerModule(unit, inferred, ctx);
 }
 

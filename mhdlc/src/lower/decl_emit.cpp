@@ -14,9 +14,10 @@ namespace {
 constexpr int kBodyIndent = 3;
 
 bool hasWildcardImport(const slang::syntax::MetaHDLModuleSyntax& unit,
-                       std::string_view package) {
+                       std::string_view package, const EmitContext& ctx) {
   for (const auto* member : unit.members) {
-    if (!member || member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
+    if (!member || includedMember(*member, ctx) ||
+        member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
       continue;
     auto& decl = member->as<slang::syntax::PackageImportDeclarationSyntax>();
     for (const auto* item : decl.items) {
@@ -252,10 +253,11 @@ std::string portDeclaration(const infer::InferredPort& port, const Options& opt,
 /// option in W4a (full CST fidelity is Task 31).
 void appendTypeParameters(std::string& out, const infer::InferredModule& inferred,
                           const slang::syntax::MetaHDLModuleSyntax& unit,
-                          std::vector<std::string>& handled) {
+                          std::vector<std::string>& handled, const EmitContext& ctx) {
   using namespace slang::syntax;
   for (const auto* member : unit.members) {
-    if (!member || member->kind != SyntaxKind::ParameterDeclarationStatement)
+    if (!member || includedMember(*member, ctx) ||
+        member->kind != SyntaxKind::ParameterDeclarationStatement)
       continue;
     auto& statement = member->as<ParameterDeclarationStatementSyntax>();
     auto& parameter = *statement.parameter;
@@ -293,7 +295,7 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   for (const auto& package : inferred.packageImports) {
     // An explicit source `import pkg::*;` is hoisted above this section; do
     // not duplicate it. A specific-item import still needs the wildcard.
-    if (hasWildcardImport(unit, package))
+    if (hasWildcardImport(unit, package, ctx))
       continue;
     appendLine(out, kBodyIndent, "import " + package + "::*;");
     anyImport = true;
@@ -308,7 +310,7 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   // before emission. Skipping the re-print here keeps a programming error from
   // leaking invalid source.
   if (!ctx.verilog()) {
-    appendTypeParameters(out, inferred, unit, handledParams);
+    appendTypeParameters(out, inferred, unit, handledParams, ctx);
     anyParameter = !handledParams.empty();
   }
 
@@ -355,7 +357,7 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
     bool anyTypedef = false;
     if (inferred.ir.moduleScope) {
       for (const auto& declaration : inferred.ir.moduleScope->localTypedefs()) {
-        if (!declaration.syntax)
+        if (!declaration.syntax || includedMember(*declaration.syntax, ctx))
           continue;
         appendReindented(out, kBodyIndent, syntaxText(*declaration.syntax));
         anyTypedef = true;

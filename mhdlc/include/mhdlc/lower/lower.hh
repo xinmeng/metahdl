@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "mhdlc/infer/infer.hh"
 #include "mhdlc/options.hh"
@@ -14,6 +16,23 @@ class SourceManager;
 } // namespace slang
 
 namespace mhdlc::lower {
+
+/// Source layout of one MetaHDL file's `include directives, consumed by the
+/// preserve include mode (`metahdl include_mode preserve;`).
+///
+/// @c root is the buffer of the main source file. Members whose first token
+/// lives in any other buffer came from an include and are dropped from the
+/// generated output; @c events replays the directives at the top instead, so
+/// downstream tools expand them on their own.
+struct IncludeLayout {
+  struct Event {
+    size_t offset = 0;
+    std::string text;
+  };
+
+  slang::BufferID root;
+  std::vector<Event> events;
+};
 
 /// A fatal lowering diagnostic.
 ///
@@ -63,7 +82,8 @@ private:
 std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                                  const infer::InferredModule& inferred,
                                  const Options& opt,
-                                 const slang::SourceManager* sourceManager = nullptr);
+                                 const slang::SourceManager* sourceManager = nullptr,
+                                 const IncludeLayout* includeLayout = nullptr);
 
 /// Verilog-2001 lowering (Task 32).
 ///
@@ -80,6 +100,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
 std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const infer::InferredModule& inferred,
                            const Options& opt,
-                           const slang::SourceManager* sourceManager = nullptr);
+                           const slang::SourceManager* sourceManager = nullptr,
+                           const IncludeLayout* includeLayout = nullptr);
 
 } // namespace mhdlc::lower

@@ -150,6 +150,13 @@ options:
              the generated code. The default is 0 (off); a `metahdl annotate_macro'
              control in the source turns it on or off from its position on.
 
+  --include-mode=inline|preserve
+             Default handling of `include in the generated code. 'inline' (the
+             default) lowers the included constructs together with the module;
+             'preserve' keeps the `include directives and drops the included
+             constructs from the output. A `metahdl include_mode' control in the
+             source overrides the command-line value for that module.
+
   -verilog   Generate Verilog 2001 standard code. 'case' statement has three different outputs
              controlled by following three options:
 
@@ -267,6 +274,18 @@ Options parseCommandLine(int argc, char** argv) {
       if (value != "0" && value != "1")
         throw UsageError("invalid value '" + value + "' for --annotate-macro (expected 0 or 1)");
       opt.annotateMacros = value == "1";
+    }
+    else if (arg == "--include-mode" || startsWith(arg, "--include-mode=")) {
+      const std::string value = arg == "--include-mode"
+                                    ? requireValue(argc, argv, i, arg)
+                                    : arg.substr(std::string("--include-mode=").size());
+      if (value == "inline")
+        opt.includeMode = IncludeMode::Inline;
+      else if (value == "preserve")
+        opt.includeMode = IncludeMode::Preserve;
+      else
+        throw UsageError("invalid value '" + value +
+                         "' for --include-mode (expected inline or preserve)");
     }
     else if (arg == "-verilog")
       opt.verilog = true;

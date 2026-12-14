@@ -15,6 +15,7 @@ enum class VariableKind {
   IntMvar,
   StringEvar,
   BoolEvar,
+  EnumMvar,
 };
 
 std::optional<VariableKind> variableKind(std::string_view name) {
@@ -38,6 +39,8 @@ std::optional<VariableKind> variableKind(std::string_view name) {
     return VariableKind::BoolEvar;
   if (name == "annotate_macro")
     return VariableKind::BoolEvar;
+  if (name == "include_mode")
+    return VariableKind::EnumMvar;
   return std::nullopt;
 }
 
@@ -214,7 +217,7 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
 
     if (hasOperator) {
       if (!isBooleanKind(*kind)) {
-        failType("a boolean");
+        failType(*kind == VariableKind::EnumMvar ? "an inline|preserve" : "a boolean");
         continue;
       }
       const bool value = control.op.kind == slang::parsing::TokenKind::Plus;
@@ -284,6 +287,17 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
           recordBoolean(&result.exitOnLintWarning, control.name.location(), *value, order);
         else if (name == "annotate_macro")
           recordBoolean(&result.annotateMacro, control.name.location(), *value, order);
+        break;
+      }
+      case VariableKind::EnumMvar: {
+        // Module-wide setting: lowering reads the last assignment from the
+        // IR; the driver only validates the spelling here.
+        if (*text != "inline" && *text != "preserve") {
+          addDiagnostic(result.diagnostics, "mhdl::driver.control-value",
+                        "control variable '" + name +
+                            "' requires inline|preserve, got '" + *text + "'",
+                        control.name.location());
+        }
         break;
       }
       case VariableKind::IntMvar: {

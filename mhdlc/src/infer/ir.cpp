@@ -1205,6 +1205,15 @@ std::optional<bool> ModuleIR::boolControlAtLocation(std::string_view name,
   return result;
 }
 
+std::optional<std::string> ModuleIR::controlText(std::string_view name) const {
+  std::optional<std::string> result;
+  for (const auto& control : controls) {
+    if (control.name == name && control.op == ControlIR::Op::Assign && !control.text.empty())
+      result = control.text;
+  }
+  return result;
+}
+
 ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleName,
                        const ModuleDB& db) {
   // Typed declarations are resolved while the IR is built, so load every

@@ -558,6 +558,11 @@ struct ModuleIR {
   /// cannot be compared by offset, so they get the final value of the module.
   std::optional<bool> boolControlAtLocation(std::string_view name,
                                             slang::SourceLocation location) const;
+
+  /// Last assigned text of the control @a name (`metahdl name = inline;` or
+  /// the legacy spelling without `=`), or nullopt. Enum-valued controls such
+  /// as include_mode are module-wide, so only the final assignment counts.
+  std::optional<std::string> controlText(std::string_view name) const;
 };
 
 /// Maps an input/output/inout/ref token to a PortDir. Unknown tokens map to

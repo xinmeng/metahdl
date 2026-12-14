@@ -3353,3 +3353,53 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   docs/server_protocol.json 仍随包发布。
 - 验证：输出到临时目录，4199 → 4151 files（24M），归档中 docs/user_manual
   仅剩 metahdl_doc.pdf。
+
+* 开发记录（2026-12-14）：一次调用内所有输入文件共享预处理会话
+- 问题：`mhdlc inc.mhdl mod_1.mhdl mod_2.mhdl` 时，inc.mhdl 里的
+  `define A 对后续文件不可见（UnknownDirective），而 legacy wx 的 vpp 用
+  进程级全局宏表（vpp.l 的 Defines_Table），一次调用内跨文件生效。
+- 实现：新增 MetaHDLCompileSession（frontend）：driver 每次调用创建一次，
+  按处理顺序对每个输入 pushSource 后各建 Parser 解析各自的 compilation
+  unit；`define / `undef / `ifdef 及 MetaHDL `let / EVAR 状态随共享
+  Preprocessor 延续。每文件诊断按共享引擎的起止区间切片暴露；
+  --preserve-postpp-file 改用一条影子预处理器链按同一顺序重放，后文件的
+  postpp 仍包含前文件定义的宏。
+- 测试：e2e_compile_test 新增 multi-file 用例（inc 定义 A 与 IW，两个 mod
+  使用；先红后绿）；real-mhdl 基线更新一行（pcie_mini_top.mhdl 的依赖文件
+  现在能看到顶层 include 的 DFT 宏，错误码从 UnknownDirective 变为
+  mhdl::infer.instance-width-conflict）。完整 ctest 43/43。
+- 手册：Compiler Mode 增加共享预处理会话说明；PDF 重建（92 页）。
+
+* 开发记录（2026-12-14）：include_mode 变量与 --include-mode 选项
+- 需求：新增 MetaHDL 变量 include_mode（inline|preserve，默认 inline，
+  可随源控制）；随后增加 --include-mode=inline|preserve 命令行默认值，
+  源内控制优先于命令行。
+- 语义：module 级、后赋值生效。inline（默认）与旧行为一致：include 内容
+  在 parse 时展开并随模块一起 lower。preserve：生成文件顶部按源顺序保留
+  每一条本文件的 `include "file"`（活动 include，条件编译未命中者不出现），
+  被包含 buffer 解析出的成员不再输出；宏/typedef 在编译期仍然可见。
+- 实现：
+  - metahdl_vars：VariableKind::EnumEvar，include_mode 取值校验
+    （mhdl::driver.control-value；+/- 报 control-type）。
+  - IR：ModuleIR::controlText(name) 返回最后一次 Assign 的文本。
+  - frontend：parseFile 记录 rootBuffer 与 IncludeEvent{offset,text}；
+    text 取 IncludeDirectiveSyntax.fileName 原文（非引号/尖括号形式时回退
+    为 quoted include.path），仅保留主源文件 buffer 内的指令，按 offset 排序。
+  - lower：IncludeLayout{root, events} 作为可选参数传入
+    lowerToSystemVerilog/lowerToVerilog；EmitContext.preserveIncludes =
+    命令行默认，被 controlText("include_mode") 覆盖。preserve 时：
+    lowerModule 顶部重放 include 行；所有 unit.members 循环
+    （package/timeunit/import/FSM 收集/主体、decl_emit 的
+    wildcard-import/type-parameter、Verilog 校验）跳过
+    includedMember()（首 token buffer ≠ root）；模块级 localtypedef
+    输出同样跳过；接口实例组按语法位置过滤。
+- 测试（均先红后绿）：
+  - e2e_compile_test [include-mode]：源内 preserve 输出 include 行且无
+    typedef；默认 inline 无 include 行且 typedef 在；CLI preserve 对无控制
+    语句的源生效；源内 inline 覆盖 CLI preserve。
+  - metahdl_vars_test：include_mode 接受 inline/preserve，非法值报
+    control-value，+ 报 control-type。
+  - options_test：默认 Inline；--include-mode=preserve 与
+    --include-mode preserve 均可；非法值抛 UsageError。
+  - 冒烟：build/mhdlc --include-mode=preserve 对 /tmp 用例输出 include 行、
+    typedef 被抑制；无选项时行为与旧版一致。

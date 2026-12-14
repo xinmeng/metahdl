@@ -40,10 +40,25 @@ struct EmitContext {
   /// Module being emitted. The macro annotator reads the `metahdl
   /// annotate_macro` timeline from it (source-position EVAR semantics).
   const infer::ModuleIR* module = nullptr;
+  /// Include layout of the source file; null when the driver has none.
+  const IncludeLayout* includeLayout = nullptr;
+  /// True when `metahdl include_mode preserve;` is in effect.
+  bool preserveIncludes = false;
 
   bool verilog() const { return dialect == Dialect::Verilog2001; }
   CaseModifier caseModifier() const { return options.caseModifier; }
 };
+
+/// True when @a member originated in an included file while include
+/// preservation is on. Such members are not printed: the replayed `include
+/// directive brings the content back in downstream tools.
+inline bool includedMember(const slang::syntax::MemberSyntax& member,
+                           const EmitContext& ctx) {
+  if (!ctx.preserveIncludes || !ctx.includeLayout)
+    return false;
+  const slang::SourceLocation location = member.getFirstToken().location();
+  return location.valid() && location.buffer() != ctx.includeLayout->root;
+}
 
 /// Produces the `/*[file:line] original call */` comment printed before a
 /// macro expansion. Stateful across one printing pass: only the first token

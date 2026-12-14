@@ -181,6 +181,10 @@ private:
   const Options& opt_;
   InputResolver& resolver_;
   ModuleDB& moduleDb_;
+  /// Shared by all MetaHDL inputs of this invocation: `define / `undef and
+  /// MetaHDL directive state carry from one file to the next, matching the
+  /// legacy process-wide preprocessor tables.
+  std::unique_ptr<MetaHDLCompileSession> parseSession_;
   /// Legacy-compatible include search path (`-I` + mb/ib trees +
   /// METAHDL_SEARCH_PATH); shared by the .mhdl frontend and IB parsing.
   std::vector<std::string> preprocessorPaths_;
@@ -661,10 +665,15 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   std::unique_ptr<ParsedMetaHDLFile> parsed;
   try {
     // The .mhdl frontend gets the full legacy include search path; the
-    // source-file resolver deliberately keeps its -I-only list.
-    Options parseOptions = opt_;
-    parseOptions.includePaths = preprocessorPaths_;
-    parsed = ParsedMetaHDLFile::parse(path, parseOptions);
+    // source-file resolver deliberately keeps its -I-only list. One session
+    // is shared by every input file of this invocation so macros and MetaHDL
+    // directive state carry across files in processing order.
+    if (!parseSession_) {
+      Options parseOptions = opt_;
+      parseOptions.includePaths = preprocessorPaths_;
+      parseSession_ = std::make_unique<MetaHDLCompileSession>(parseOptions);
+    }
+    parsed = parseSession_->parseFile(path);
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.parse", e.what());
@@ -798,11 +807,21 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     return false;
   }
 
+  // Hand the source's `include layout to lowering. It only takes effect under
+  // `metahdl include_mode preserve;`; inline mode ignores it.
+  lower::IncludeLayout includeLayout;
+  includeLayout.root = parsed->rootBuffer().id;
+  includeLayout.events.reserve(parsed->includes().size());
+  for (const auto& include : parsed->includes())
+    includeLayout.events.push_back({include.offset, include.text});
+
   std::string text;
   try {
     text = opt_.verilog
-               ? lower::lowerToVerilog(*unit, inferred, opt_, &parsed->sourceManager())
-               : lower::lowerToSystemVerilog(*unit, inferred, opt_, &parsed->sourceManager());
+               ? lower::lowerToVerilog(*unit, inferred, opt_, &parsed->sourceManager(),
+                                       &includeLayout)
+               : lower::lowerToSystemVerilog(*unit, inferred, opt_,
+                                             &parsed->sourceManager(), &includeLayout);
   }
   catch (const lower::LowerError& e) {
     reportLowerError(e, parsed->sourceManager());
