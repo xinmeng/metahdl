@@ -3122,3 +3122,111 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 
 验证：PDF 重编 91 页（表 3.1/3.2、Listing 3.29 渲染正常，长表跨页
 续排）并同步到 `docs/user_manual/metahdl_doc.pdf`。
+
+* 开发记录（2026-12-14）：Linux 构建依赖、CentOS 8 实测与 tests 独立仓库
+
+** 新增构建辅助（build/，git-ignored）
+- `build/README.md`：Linux 依赖说明与各发行版安装方式。
+- `build/check_dependency.sh`：检查 CMake >= 3.28、C++20 编译探针
+  （std::span + std::hash<std::filesystem::path>）、Ninja/make、
+  Python >= 3.9、pthread 与 vendored 源码。
+- `build/build.sh`：一键安装依赖并构建。自动识别 apt/dnf；CentOS 8 EOL
+  时切换 vault 镜像（aliyun/tuna/ustc/huawei）；安装 GCC Toolset、
+  Python 3.9、CMake 3.28 官方二进制（/opt/cmake）；并行度按内存估算
+  min(nproc, MemGB/2)（8 GB 容器为 3）；`--test` 运行 ctest。
+
+** CentOS 8（Docker 容器 eda2，aarch64）实测
+- 容器为 CentOS Linux 8.4；官方 mirrorlist 已 EOL（vault.centos.org 在本
+  网络 HTTP 403），改用 mirrors.aliyun.com/centos-vault/8.5.2111
+  （tuna/ustc/huawei 亦可达）。新增 /etc/yum.repos.d/mhdlc-vault.repo，
+  安装时用 `--disablerepo=* --enablerepo=mhdlc-*`。
+- 编译器下限修正为 GCC 12：vault 的 gcc-toolset-10（GCC 10）在
+  `<source_location>` 失败；gcc-toolset-11（11.2.1）在
+  `slang/util/Hash.h` 的 `std::hash<std::filesystem::path>` 失败
+  （libstdc++ 12 才提供该特化）。最终从 el8 vault
+  （vault.almalinux.org/8.9 或 dl.rockylinux.org/vault/rocky/8.9）安装
+  gcc-toolset-13（13.1.1）成功。
+- Python：syntax_gen.py 使用 str.removesuffix，需 >= 3.9；CentOS 8 的
+  python3 是 3.6，安装 python39 并以 -DPython_EXECUTABLE 指定。
+- 内存：8 GB 容器下 `-j15` 触发 cc1plus OOM（单进程峰值约 1.7 GB）；
+  build.sh 默认 -j3，构建通过。
+- toolset 的 enable 脚本在 `set -u` 下引用未定义变量（dynpath64），
+  build.sh 在 source 前后临时 set +u / set -u。
+- 已安装 toolset 不出现在 `dnf list available`，build.sh 先检查
+  /opt/rh/gcc-toolset-N/enable 再尝试安装。
+
+** 测试树修正与独立仓库（tests/）
+- 由 macOS 拷入容器时 bsdtar 产生 752 个 AppleDouble `._*` 文件，
+  autogen runner 将其当作用例导致失败；清理后通过（Linux 侧拷贝建议
+  设置 COPYFILE_DISABLE=1）。
+- mhdl_parser_test.cpp：`CHECK(literal.value.intValue() == 255)` →
+  `CHECK(static_cast<bool>(...))`（SVInt 比较返回 logic_t，Catch2 宏在
+  GCC 下编译失败）。
+- tests/slang-mhdlc/CMakeLists.txt：dwc-macros 增加 SKIP_RETURN_CODE 4
+  （缺 DWC 语料时 Catch2 以 4 退出，ctest 以前误报 Failed，现为 Skipped）。
+- tests/ 已初始化独立 git 仓库（main；278902a 初始导入 913 文件/22 MB；
+  504472e 忽略 top_integration/.quickcheck*、.backup_95P）。父仓库仍通过
+  `/tests/` 忽略该目录。入库内容排除 build/、log/、sv 输出、生成的 .f
+  与 x16 运行产物；slang-mhdlc/unit/sv 为输入 fixture 目录予以保留。
+
+** 验证
+- 容器内 GCC 13.1.1：`slang-mhdlc 0.1.0` 构建成功；ctest 41/41
+  （40 passed，dwc-macros skipped）；golden 37 例、SVUG 71 passed /
+  11 skipped；autogen 通过。
+- `build/check_dependency.sh`：启用 gcc-toolset-13 后全部 ok（rc=0）；
+  未启用时正确报 FAIL（系统 GCC 8.5 探针失败）。
+- `build/build.sh --test`：从干净 build 目录一键完成依赖检查、构建与
+  回归（41/41）。GCC 11 模拟路径在 slang 编译期失败，据此把最低版本
+  修正为 GCC 12。
+
+* 开发记录（2026-12-14）：design-analysis 依赖检查与 analysis mode 回归
+
+** 依赖检查（build/check_dependency.sh）
+- 新增 design-analysis 段：探测 Python >= 3.12（$SLANG_MHDLC_PYTHON 优先，
+  再 python3.14/13/12/python3），检查 slang_mhdlc_py 可导入（含源码目录
+  PYTHONPATH 回退）、pyslang / pyslang_netlist 导入、Python.h 开发头文件
+  与 vendored slang/src/nanobind。
+- 编译器本身不依赖这些，缺项默认 [warn]；`--require-analysis` 升级为
+  [FAIL]（供 CI 使用）。README 增加“design-analysis 模式依赖（可选）”一节。
+- 验证：macOS（python3.12，绑定未安装）默认 rc=0 且 3 条 warn；
+  `--require-analysis` 时 rc=1；-h 正常。
+
+** analysis mode 回归测试集（tests/slang-analysis/）
+- 新增 fixtures/basic.sv、fixtures/generate.sv 与 run_test.sh：通过
+  `slang-mhdlc design-analysis-mode`
+  启动 NDJSON server，再用 --attach 一次性调用覆盖 status/find/drivers
+  （含 bit range）/loads/fan_in/fan_out/path/sensitivity/registers/ports/
+  params/hierarchy/node(by id)、generate 层次
+  （gtop.g[0].u / gtop.g[1].u）、未知方法 / eval 禁用错误、shutdown 与
+  socket 文件清理；共 25 项检查。
+- 绑定探测顺序：SLANG_ANALYSIS_PYTHONPATH 覆盖；否则从
+  SLANG_NETLIST_BUILD（默认 slang/src/slang-netlist/build）拼
+  bindings/python、_deps/slang-build/lib、nanobind_backend 与源码
+  python 目录。Python >= 3.12 或绑定不可用时打印 SKIP 并退出 0。
+- run_python_tests.sh 增加 SKIP 语义（无 netlist build、无
+  python-shell-tests、或 build 配置来自旧源码路径时）。
+- 目录遵循 tests/slang-mhdlc 的 run_test.sh + build/ 规范：Makefile
+  引用 ../slang-mhdlc/runner_build.mk，run_test.sh 支持 --clean/--build、
+  默认使用本目录 build/slang-mhdlc（缺失时 make build 从主构建复制），
+  运行产物（socket、JSON、server 日志）写入本目录 log/，二者均被
+  tests/.gitignore 的 **/build/、**/log/ 忽略；CMake 以
+  `run_test.sh --build` 注册。
+- CMake 注册 analysis-regression（TIMEOUT 180）与 analysis-python
+  （TIMEOUT 300）。
+
+** 验证
+- tests/slang-analysis/run_test.sh --build：25/25 [ok]，rc=0（约 3.3 s）；
+  SKIP 路径（伪造解释器）rc=0；未知选项 rc=2。
+- `ctest -R analysis`：3/3 通过（analysis-python 因本机 netlist build
+  仍指向重组前源码路径而 SKIP）。
+
+** CentOS 8 容器复验（eda2，aarch64）
+- check_dependency.sh：修正后可用 /opt/cmake/bin/cmake（build.sh 安装位，
+  新 shell 不在 PATH）；源入 gcc-toolset-13 后全部 [ok]，仅 design-analysis
+  报“未找到 Python >= 3.12”警告，rc=0；--require-analysis 时 rc=1（预期，
+  CentOS 8 无 3.12）。
+- 容器副本补齐 vendored slang/src/nanobind 与 slang/src/json。
+- build/build.sh --test：vault 镜像（aliyun）、python39 3.9.6、
+  gcc-toolset-13 13.1.1、cmake 3.28.6，编译 -j 3；ctest 43/43 通过
+  （dwc-macros skipped；analysis-regression / analysis-python 因无
+  Python 3.12 与 netlist build 打印 SKIP，rc=0；analysis-dispatch 通过）。

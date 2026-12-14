@@ -12,6 +12,7 @@
 | C++ 编译器 | GCC 12 或 Clang 17 | 编译（C++20） | vendored slang 使用 `std::hash<std::filesystem::path>`，libstdc++ 自 GCC 12 才提供（GCC 10/11 实测失败）；另有 `std::span`、concepts 等 C++20 特性 |
 | Ninja | 任意 | 构建生成器 | 也可用 GNU make，配置时改 `-G "Unix Makefiles"` |
 | Python 3 | ≥ 3.9 | 配置/生成期 | slang 的 `scripts/syntax_gen.py` 使用 3.9+ 语法（`str.removesuffix`）；只编编译器不需要开发头文件 |
+| Python（design-analysis） | ≥ 3.12 | analysis 模式运行时 | 仅 `design-analysis-mode` 需要，见下文；缺项默认只警告 |
 | pthread | 系统自带 | 编译/运行时 | `SLANG_USE_THREADS=ON`，CMake `find_package(Threads)` |
 | Git | 可选 | 版本戳 | 离线构建不下载依赖，没有 git 也能配置 |
 | ccache | 可选 | 加速重编译 | CMake 自动探测 |
@@ -147,22 +148,55 @@ vendored）：
 ctest --test-dir build --output-on-failure
 ```
 
+## design-analysis 模式依赖（可选）
+
+`slang-mhdlc design-analysis-mode` 只做子进程派发，实际执行
+`<python> -m slang_mhdlc_py`（解释器优先级：`--python` >
+`SLANG_MHDLC_PYTHON` > `python3`）。用于回归的运行时需要：
+
+| 组件 | 要求 | 说明 |
+|---|---|---|
+| Python | ≥ 3.12 | `slang-netlist` 的 `requires-python = ">=3.12"` |
+| `slang_mhdlc_py` | 可导入 | `pip install ./slang/src/slang-netlist`，或把 `slang/src/slang-netlist/python` 加入 `PYTHONPATH` |
+| `pyslang` / `pyslang_netlist` | 可导入 | nanobind 编译的原生绑定；安装上面的包时一并构建 |
+| `nanobind-backend` | 可导入 | split 模式运行库（pip 依赖自动安装）；缺失时 `import pyslang` 失败 |
+| Python 开发头文件 | `Python.h` | 仅构建绑定需要（`python3.12-dev` / `python3.12-devel`） |
+| nanobind 源码 | vendored | 离线构建绑定用，`slang/src/nanobind` |
+
+构建绑定的 C++ 要求与编译器相同（CMake ≥ 3.28、GCC ≥ 12 / Clang ≥ 17）。
+`pip install` 走 scikit-build-core，需要联网拉取构建依赖；离线时改用
+CMake 配置 `slang/src/slang-netlist`，加 `-DENABLE_PY_BINDINGS=ON` 并用
+`FETCHCONTENT_SOURCE_DIR_{FMT,CATCH2,JSON,SLANG,NANOBIND}` 指向
+`slang/src/` 下的 vendored 源码。
+
+`build/check_dependency.sh` 会检查上述各项；编译器本身不依赖它们，缺项
+默认只记为警告，加 `--require-analysis` 后升级为失败（CI 用）。只编编译器
+时不需要 Python 3.12。
+
 ## 自检脚本
 
 ```bash
-build/check_dependency.sh
+build/check_dependency.sh                      # design-analysis 缺项仅警告
+build/check_dependency.sh --require-analysis   # analysis 模式也视为必需
 ```
 
 逐项检查 CMake 版本、C++20 编译器（实际编译并运行一个含 `std::span` 与
 `std::hash<std::filesystem::path>` 的探针）、Ninja/make、Python 3（≥ 3.9）、
-pthread 与 vendored 源码是否齐全；缺失时打印对应发行版的安装提示并以非零
-状态退出。
+pthread、vendored 源码是否齐全，以及 design-analysis 模式的 Python ≥ 3.12、
+`slang_mhdlc_py`/`pyslang`/`pyslang_netlist` 导入、Python 开发头文件与
+vendored nanobind；缺失时打印对应发行版的安装提示并以非零状态退出。
+
+analysis 模式回归：`ctest --test-dir build -R analysis` 运行
+`analysis-dispatch`（子进程派发）、`analysis-regression`（端到端查询与
+shutdown/socket 清理）与 `analysis-python`（vendored python-shell 单测）。
+后两者在 Python ≥ 3.12 或绑定不可用时打印 SKIP 并视为通过。
 
 ## 备注
 
 - design-analysis 模式（`slang-mhdlc design-analysis-mode ...`）会执行
   `python3 -m slang_mhdlc_py`；该 Python 包（`slang/src/slang-netlist`）要求
-  Python >= 3.12。仅编译编译器本身不需要 3.12。
+  Python >= 3.12。仅编译编译器本身不需要 3.12，详见上文
+  “design-analysis 模式依赖”。
 - 离线构建的前提是 vendored 目录完整；不要打开
   `-DSLANG_USE_SYSTEM_FMT/BOOST/TOMLPLUSPLUS=ON`，除非系统库版本满足
   fmt 12 / boost 1.87 / tomlplusplus 3.4。

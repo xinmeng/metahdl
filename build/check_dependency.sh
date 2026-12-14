@@ -2,18 +2,31 @@
 #
 # check_dependency.sh -- 检查编译 slang-mhdlc 所需的系统依赖。
 #
-# 用法: build/check_dependency.sh
+# 用法: build/check_dependency.sh [--require-analysis]
+#    --require-analysis  把 design-analysis 模式的缺项从警告升级为失败
 # 退出码: 0 = 必需依赖满足; 1 = 有缺失或版本不足。
 #
 # 检查项: CMake >= 3.28、C++20 编译器 (GCC >= 12 / Clang >= 17，实际编译并
 # 运行一个含 std::span 与 std::hash<std::filesystem::path> 的探针)、Ninja 或
-# make、Python 3 (>= 3.9)、pthread、vendored 源码目录。
+# make、Python 3 (>= 3.9)、pthread、vendored 源码目录；以及 design-analysis
+# 模式（默认仅警告）：Python >= 3.12、slang_mhdlc_py / pyslang /
+# pyslang_netlist 可导入、Python 开发头文件与 vendored nanobind。
 
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FAIL=0
 WARNED=0
+REQUIRE_ANALYSIS=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --require-analysis) REQUIRE_ANALYSIS=1 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    *) printf '未知参数: %s（-h 查看用法）\n' "$1" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 ok()   { printf '  [ok]   %s\n' "$*"; }
 info() { printf '         %s\n' "$*"; }
@@ -58,6 +71,10 @@ fi
 
 # ------------------------------------------------------------------- CMake
 section "CMake（需要 >= 3.28）"
+if ! command -v cmake >/dev/null 2>&1 && [ -x /opt/cmake/bin/cmake ]; then
+  export PATH="/opt/cmake/bin:$PATH"
+  info "使用 /opt/cmake/bin/cmake（build.sh 的安装位置）"
+fi
 if ! command -v cmake >/dev/null 2>&1; then
   bad "未找到 cmake"
 else
@@ -180,6 +197,67 @@ else
   bad "python3 ${PY_BEST} 版本过低（syntax_gen.py 需要 Python >= 3.9）"
 fi
 
+# ------------------------------------------- design-analysis 模式（默认仅警告）
+# design-analysis 模式把命令行交给 `python -m slang_mhdlc_py`，运行时需要
+# Python >= 3.12（pyproject 的 requires-python）、可在该解释器中导入的
+# slang_mhdlc_py 及其原生绑定 pyslang / pyslang_netlist；构建绑定还需要
+# Python 开发头文件与 nanobind（已 vendored，可离线）。
+# 编译器本身不依赖这些；缺项默认只警告，--require-analysis 时记失败。
+section "design-analysis 模式（Python >= 3.12 + 绑定模块）"
+
+an_missing() {
+  if [ "$REQUIRE_ANALYSIS" -eq 1 ]; then bad "$*"; else warn "$*"; fi
+}
+
+AN_PY=""
+AN_VER=""
+AN_PKG_SRC="$ROOT/slang/src/slang-netlist/python"
+for c in ${SLANG_MHDLC_PYTHON:-} python3.14 python3.13 python3.12 python3; do
+  command -v "$c" >/dev/null 2>&1 || continue
+  ver="$("$c" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)" || continue
+  [ -n "$ver" ] || continue
+  if ! version_ge "$ver" 3.12; then
+    info "跳过 ${c} ${ver}（design-analysis 需要 >= 3.12）"
+    continue
+  fi
+  if [ -z "$AN_PY" ] || version_ge "$ver" "$AN_VER"; then
+    AN_PY="$c"
+    AN_VER="$ver"
+  fi
+done
+
+if [ -z "$AN_PY" ]; then
+  an_missing "未找到 Python >= 3.12（可用 SLANG_MHDLC_PYTHON 指定解释器）"
+else
+  ok "$AN_PY $AN_VER"
+  if "$AN_PY" -c 'import slang_mhdlc_py' >/dev/null 2>&1; then
+    ok "slang_mhdlc_py 可导入（${AN_PY}）"
+  elif PYTHONPATH="$AN_PKG_SRC${PYTHONPATH:+:$PYTHONPATH}" \
+       "$AN_PY" -c 'import slang_mhdlc_py' >/dev/null 2>&1; then
+    an_missing "slang_mhdlc_py 仅能从源码目录导入；运行前需 PYTHONPATH=$AN_PKG_SRC 或 pip install ./slang/src/slang-netlist"
+  else
+    an_missing "slang_mhdlc_py 不可导入（需 pip install ./slang/src/slang-netlist）"
+  fi
+  for mod in pyslang pyslang_netlist; do
+    if "$AN_PY" -c "import $mod" >/dev/null 2>&1; then
+      ok "$mod 可导入（${AN_PY}）"
+    else
+      an_missing "$mod 不可导入（需按 build/README.md 构建/安装 slang Python 绑定）"
+    fi
+  done
+  AN_INC="$("$AN_PY" -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)"
+  if [ -n "$AN_INC" ] && [ -f "$AN_INC/Python.h" ]; then
+    ok "Python 开发头文件（$AN_INC/Python.h）"
+  else
+    an_missing "缺少 Python 开发头文件（构建绑定需要 python3-dev / python3-devel）"
+  fi
+fi
+if [ -d "$ROOT/slang/src/nanobind" ]; then
+  ok "slang/src/nanobind（离线构建绑定用）"
+else
+  an_missing "缺少 slang/src/nanobind（离线构建 Python 绑定需要）"
+fi
+
 # ---------------------------------------------------------- vendored 源码
 section "vendored 源码（slang/src/）"
 for rel in slang/src/slang slang/src/fmt slang/src/boost_regex \
@@ -240,6 +318,16 @@ if [ "$FAIL" -ne 0 ]; then
     #   - 从 el8 vault（AlmaLinux/Rocky 8.9）安装 gcc-toolset-13
     #   - 安装 python39、下载 CMake 3.28 官方二进制
     build/build.sh --test
+
+  design-analysis 模式（缺项仅在 --require-analysis 时致失败）:
+    # 解释器 >= 3.12 + 开发头文件；CentOS 8 官方源无 3.12，需自建或用 conda
+    sudo apt install python3.12 python3.12-dev        # Debian/Ubuntu
+    sudo dnf install python3.12 python3.12-devel      # RHEL 9+
+    # slang_mhdlc_py 与 pyslang / pyslang_netlist 绑定（联网拉取构建依赖）
+    python3.12 -m pip install ./slang/src/slang-netlist
+    # 离线构建绑定：CMake 配置 slang-netlist 加 -DENABLE_PY_BINDINGS=ON，
+    # 并用 FETCHCONTENT_SOURCE_DIR_*（FMT/CATCH2/JSON/SLANG/NANOBIND）
+    # 指向 slang/src 下的 vendored 源码
 
 HINTS
   exit 1
