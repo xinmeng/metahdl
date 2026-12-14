@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# build.sh -- 一键安装依赖并构建 slang-mhdlc（Linux）。
+# build.sh -- 一键安装依赖并构建 mhdlc（Linux）。
 #
 # 用法:
 #   build/build.sh [--test] [--jobs N] [--build-dir DIR] [--yes]
@@ -21,7 +21,7 @@
 #   MHDLC_CMAKE_URL            CMake 二进制 tarball 地址覆盖
 #   MHDLC_CMAKE_VERSION        CMake tarball 版本（默认 3.28.6）
 #
-# 产物: <build-dir>/slang-mhdlc
+# 产物: <build-dir>/mhdlc
 
 set -u
 
@@ -440,8 +440,8 @@ build() {
   log "编译（-j $JOBS）"
   "$cmake_bin" --build "$BUILD_DIR" -j "$JOBS" || die "编译失败"
 
-  [ -x "$BUILD_DIR/slang-mhdlc" ] || die "未生成 $BUILD_DIR/slang-mhdlc"
-  log "构建完成: $BUILD_DIR/slang-mhdlc"
+  [ -x "$BUILD_DIR/mhdlc" ] || die "未生成 $BUILD_DIR/mhdlc"
+  log "构建完成: $BUILD_DIR/mhdlc"
 }
 
 run_tests() {

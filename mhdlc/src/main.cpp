@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
   try {
     opt = mhdlc::parseCommandLine(argc, argv);
   } catch (const mhdlc::UsageError& e) {
-    std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
+    std::fprintf(stderr, "mhdlc: %s\n", e.what());
     return 2;
   }
 
@@ -49,10 +49,10 @@ int main(int argc, char** argv) {
   try {
     return mhdlc::runCompiler(opt);
   } catch (const mhdlc::UsageError& e) {
-    std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
+    std::fprintf(stderr, "mhdlc: %s\n", e.what());
     return 2;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "slang-mhdlc: %s\n", e.what());
+    std::fprintf(stderr, "mhdlc: %s\n", e.what());
     return 1;
   }
 }

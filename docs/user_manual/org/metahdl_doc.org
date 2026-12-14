@@ -1325,15 +1325,15 @@ endff
 :ID:       9daf9027-b8f6-452d-8c3e-0015e8ae6288
 :CUSTOM_ID: sec:compiler-usage
 :END:
-~slang-mhdlc~ is the compiler executable.  It has two working modes:
+~mhdlc~ is the compiler executable.  It has two working modes:
 compiler mode translates MetaHDL sources to SystemVerilog or Verilog,
 and design-analysis mode hands the command line to the Python netlist
 analysis package.
 
 ** Working Modes
 #+begin_example
-slang-mhdlc [options] file [file ...]
-slang-mhdlc design-analysis-mode [--python PATH] [args ...]
+mhdlc [options] file [file ...]
+mhdlc design-analysis-mode [--python PATH] [args ...]
 #+end_example
 
 Compiler mode is the default.  It requires a MetaHDL base directory
@@ -1347,7 +1347,7 @@ through.
 The compiler mode command line is:
 
 #+begin_example
-slang-mhdlc [options] file [file ...]
+mhdlc [options] file [file ...]
 #+end_example
 
 At least one input file or file list must be given, and ~-mb~ must be
@@ -1398,7 +1398,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
-| ~--version~          |             | Print the compiler version.                                                       |
+| ~--version~          |             | Print the compiler version, e.g. ~version 2.0 (slang 11.0.0)~.                     |
 | ~-h~                 |             | Print the usage message.                                                          |
 |----------------------+-------------+----------------------------------------------------------------------------------|
 
@@ -1456,25 +1456,25 @@ generated code.
 #+caption: Compiler mode examples
 #+begin_src shell -n
 # Compile one module from the rtl tree into build/
-slang-mhdlc -mb rtl -o build rtl/top.mhdl
+mhdlc -mb rtl -o build rtl/top.mhdl
 
 # Compile a whole file list with IP libraries and macros
-slang-mhdlc -mb rtl -ib ip -I include -D FPGA -o build -f files.lst
+mhdlc -mb rtl -ib ip -I include -D FPGA -o build -f files.lst
 
 # Generate Verilog-2001 with case modifiers removed
-slang-mhdlc -mb rtl -o build -verilog --eliminate-case-modifier rtl/top.mhdl
+mhdlc -mb rtl -o build -verilog --eliminate-case-modifier rtl/top.mhdl
 
 # Keep `line directives so tool messages point at the .mhdl source
-slang-mhdlc -mb rtl -o build -CL rtl/top.mhdl
+mhdlc -mb rtl -o build -CL rtl/top.mhdl
 #+end_src
 
 ** Design Analysis Mode
 Design-analysis mode is a launcher for the Python package shipped with
-slang-mhdlc.  The package builds a netlist once and answers repeated
+mhdlc.  The package builds a netlist once and answers repeated
 queries from an interactive shell or an NDJSON server.
 
 #+begin_example
-slang-mhdlc design-analysis-mode [--python PATH] <python arguments ...>
+mhdlc design-analysis-mode [--python PATH] <python arguments ...>
 #+end_example
 
 The ~--python~ option selects the interpreter.  Without it, the
@@ -1512,13 +1512,13 @@ arguments are the package's own command line:
 #+caption: Design-analysis mode examples
 #+begin_src shell -n
 # Build a design and open an interactive REPL
-slang-mhdlc design-analysis-mode -f files.lst --interactive
+mhdlc design-analysis-mode -f files.lst --interactive
 
 # Run the NDJSON server on a Unix socket
-slang-mhdlc design-analysis-mode top.sv --server --socket /tmp/netlist.sock
+mhdlc design-analysis-mode top.sv --server --socket /tmp/netlist.sock
 
 # Call one method on the running server
-slang-mhdlc design-analysis-mode --attach /tmp/netlist.sock status
+mhdlc design-analysis-mode --attach /tmp/netlist.sock status
 #+end_src
 
 ** For VPerl Designers

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(slang-mhdlc LANGUAGES CXX)
+project(mhdlc LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,8 +30,8 @@ add_library(mhdlc_core STATIC src/options.cpp src/analysis_dispatch.cpp
 target_include_directories(mhdlc_core PUBLIC include)
 target_link_libraries(mhdlc_core PUBLIC slang::slang)
 
-add_executable(slang-mhdlc src/main.cpp)
-target_link_libraries(slang-mhdlc PRIVATE mhdlc_core)
+add_executable(mhdlc src/main.cpp)
+target_link_libraries(mhdlc PRIVATE mhdlc_core)
 
 if(MHDLC_BUILD_TESTS)
   # Tests are local-only (not checked in); they live under <worktree>/tests

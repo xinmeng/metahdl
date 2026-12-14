@@ -36,7 +36,7 @@ void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& inter
 
   std::ofstream log(opt.logFile, std::ios_base::app);
   if (!log) {
-    std::fprintf(stderr, "slang-mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
+    std::fprintf(stderr, "mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
     return;
   }
   for (const auto& interface : interfaces) {
@@ -91,7 +91,7 @@ void printLocationPrefix(const slang::SourceManager& sourceManager,
   if (!text.empty())
     std::fprintf(stderr, "%s: ", text.c_str());
   else
-    std::fputs("slang-mhdlc: ", stderr);
+    std::fputs("mhdlc: ", stderr);
 }
 
 void printDiagnostic(const slang::SourceManager& sourceManager, ControlSeverity severity,
@@ -238,7 +238,7 @@ std::vector<std::string> Compiler::resolveInputs(const std::vector<std::string>&
   for (const auto& input : rawInputs) {
     auto resolved = resolver_.findFile(input);
     if (!resolved) {
-      std::fprintf(stderr, "slang-mhdlc: cannot find file '%s'\n", input.c_str());
+      std::fprintf(stderr, "mhdlc: cannot find file '%s'\n", input.c_str());
       hadError_ = true;
       continue;
     }
@@ -366,7 +366,7 @@ void Compiler::reportError(std::string code, std::string message,
   if (sourceManager)
     printLocationPrefix(*sourceManager, location);
   else
-    std::fputs("slang-mhdlc: ", stderr);
+    std::fputs("mhdlc: ", stderr);
   printSeverityLabel("error");
   std::fprintf(stderr, ": %s [%s]\n", message.c_str(), code.c_str());
 }
@@ -575,7 +575,7 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
       if (sourceManager)
         printLocationPrefix(*sourceManager, location);
       else
-        std::fputs("slang-mhdlc: ", stderr);
+        std::fputs("mhdlc: ", stderr);
       printSeverityLabel("error");
       std::fprintf(stderr, ": %s\n", e.what());
       return false;
@@ -859,7 +859,7 @@ int Compiler::run() {
     }
     if (isSystemVerilogPath(path))
       continue;
-    std::fprintf(stderr, "slang-mhdlc: unsupported source file '%s'\n", path.c_str());
+    std::fprintf(stderr, "mhdlc: unsupported source file '%s'\n", path.c_str());
     hadError_ = true;
   }
 

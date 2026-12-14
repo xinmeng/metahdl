@@ -1,4 +1,5 @@
 #include "mhdlc/options.hh"
+#include "slang/util/VersionInfo.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -94,7 +95,7 @@ std::vector<std::string> preprocessorIncludePaths(const Options& opt) {
         continue;
       }
       std::fprintf(stderr,
-                   "slang-mhdlc: warning: '%s' is not a valid directory in "
+                   "mhdlc: warning: '%s' is not a valid directory in "
                    "METAHDL_SEARCH_PATH; skipped\n",
                    entry.c_str());
     }
@@ -104,14 +105,16 @@ std::vector<std::string> preprocessorIncludePaths(const Options& opt) {
 
 
 std::string versionText() {
-  return "slang-mhdlc 0.1.0\n";
+  return "version 2.0 (slang " + std::to_string(slang::VersionInfo::getMajor()) +
+         "." + std::to_string(slang::VersionInfo::getMinor()) + "." +
+         std::to_string(slang::VersionInfo::getPatch()) + ")\n";
 }
 
 std::string usageText() {
-  return R"(syntax: slang-mhdlc [options] filename
+  return R"(syntax: mhdlc [options] filename
 subcommands:
   design-analysis-mode <args...>
-             Dispatch to the slang_mhdlc_py Python package (new in slang-mhdlc).
+             Dispatch to the slang_mhdlc_py Python package (new in mhdlc).
 options:
   -I         Specify single MetaHDL search path.
   -mb        Specify MetaHDL Base directory, all subdirectories are searched.
@@ -128,7 +131,7 @@ options:
   -lXXX      Output summary of current compilation into log file XXX.
   -d <phase> Debug a compiler phase: pp|parse|infer|emit (replaces -dml/-dmp/-dsl/-dsp).
   --python PATH
-             Python interpreter used by design-analysis-mode (new in slang-mhdlc).
+             Python interpreter used by design-analysis-mode (new in mhdlc).
 
   --force-width-output
              This option forces width attached to every signal in generated codes, even when

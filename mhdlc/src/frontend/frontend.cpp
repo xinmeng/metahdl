@@ -248,7 +248,7 @@ void printSlangDiagnostics(const slang::SourceManager& sourceManager,
     if (!location.empty())
       std::fprintf(stderr, "%s: ", location.c_str());
     else
-      std::fputs("slang-mhdlc: ", stderr);
+      std::fputs("mhdlc: ", stderr);
     printSeverityLabel(severityText);
     std::fprintf(stderr, ": %s [%s]\n",
                  engine.formatMessage(diagnostic).c_str(),

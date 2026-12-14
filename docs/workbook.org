@@ -3310,3 +3310,32 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   脚本去掉旧选项。完整 ctest 43/43。
 - 手册：选项表、Compiler commands 表（新增无 = 形式）、控制变量表、
   Macro annotation 段落与示例；PDF 重建（92 页）并同步 docs/user_manual。
+
+* 开发记录（2026-12-14）：preprocessor_syntax 负例锁定诊断行列号
+- 用户提供 mhdl/for_directive_3.mhdl（+: 与 : 之间带空格），要求报错位置
+  带行、列号。编译器本就报告 file:line:col；本次把它固化为回归基线。
+- run_test.sh 新增 expect_error 表：该 fixture 必须编译失败，且 stderr 精确
+  包含 mhdl/for_directive_3.mhdl:4:54: error: expected expression
+  [ExpectedExpression]（列 54 指向 + : 中的非法 :）。
+- 变异验证：期望列号改为 53 时套件按预期失败（not reported），改回 54 通过；
+  preprocessor_syntax 8/8，完整 ctest 43/43。
+
+* 开发记录（2026-12-14）：可执行文件改名为 mhdlc
+- 构建产物由 slang-mhdlc 改为 mhdlc：CMake 工程名与可执行目标改名
+  （build/mhdlc，runner_build.mk 的复制目标同步）；tests/slang-mhdlc 目录名、
+  分支名与历史 plans/specs 保持不变。
+- 程序自报名字一并更新：--version、usage、诊断前缀 "mhdlc: " 及
+  design-analysis 派发错误全部改为 mhdlc。
+- 测试框架：全部 run_test.sh 的默认二进制路径与提示改为
+  <test dir>/build/mhdlc（SLANG_MHDLC_BIN 环境变量名保留）；
+  tests/slang-analysis/CMakeLists.txt 改用 $<TARGET_FILE:mhdlc>。
+- 文档：build/README、build.sh、check_dependency.sh、mhdlc/README、tests 各
+  README、用户手册命令示例同步；手册 PDF 重建（92 页）。
+- 验证：cmake 重新配置并全量构建，ctest 43/43。
+
+* 开发记录（2026-12-14）：--version 输出改为 "version 2.0 (slang X.Y.Z)"
+- mhdlc --version 由 "mhdlc 0.1.0" 改为 "version 2.0 (slang 11.0.0)"；
+  括号内为 vendored slang 的 major.minor.patch，运行时取自
+  slang::VersionInfo。
+- 测试：options_test 新增 versionText 精确断言（先红后绿）。
+- 手册：--version 行补充输出示例，PDF 重建（92 页）。

@@ -34,7 +34,7 @@ int runDesignAnalysis(const Options& opt) {
 
   execvp(python.c_str(), cargs.data());
 
-  std::fprintf(stderr, "slang-mhdlc: cannot exec '%s': %s\n", python.c_str(),
+  std::fprintf(stderr, "mhdlc: cannot exec '%s': %s\n", python.c_str(),
                std::strerror(errno));
   return 127;
 }

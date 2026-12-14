@@ -1,6 +1,6 @@
-# slang-mhdlc
+# mhdlc
 
-`slang-mhdlc` 是以 vendored [slang](https://github.com/MikePopoloski/slang) 为唯一
+`mhdlc` 是以 vendored [slang](https://github.com/MikePopoloski/slang) 为唯一
 Lexer/Parser 的 MetaHDL 编译器重写。本目录（`mhdlc/`）是 C++ 主程序工程。
 
 - 设计：`../docs/specs/2026-12-11-slang-mhdlc-rewrite-design.md`
@@ -39,7 +39,7 @@ cmake --build build -j 8
 ctest --test-dir build --output-on-failure
 ```
 
-可执行文件：`build/slang-mhdlc`。
+可执行文件：`build/mhdlc`。
 
 ## 当前状态（M0 + M1 编译器模式）
 
@@ -47,7 +47,7 @@ ctest --test-dir build --output-on-failure
 
 | 能力 | 入口 |
 |---|---|
-| CMake 工程、`mhdlc_core` 静态库、`slang-mhdlc` 可执行 | `CMakeLists.txt` |
+| CMake 工程、`mhdlc_core` 静态库、`mhdlc` 可执行 | `CMakeLists.txt` |
 | mhdlc 兼容命令行（`-I -o -D -f -l -mb -ib -C -CL -E -F -L -verilog ...`） | `src/options.cpp` |
 | `design-analysis-mode` 子进程派发（`--python` > `SLANG_MHDLC_PYTHON` > `python3`） | `src/analysis_dispatch.cpp` |
 | `-mb`/`-ib` 目录索引与文件名/模块名解析 | `src/input_resolver.cpp` |

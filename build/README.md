@@ -1,7 +1,7 @@
-# slang-mhdlc 构建依赖（Linux）
+# mhdlc 构建依赖（Linux）
 
 本文说明在 Linux（Ubuntu/Debian、RHEL/CentOS 系）上从源码构建
-`slang-mhdlc` 所需的系统依赖与安装方式。本文件位于正式构建目录 `build/`
+`mhdlc` 所需的系统依赖与安装方式。本文件位于正式构建目录 `build/`
 （worktree 根目录下）；`build/` 不入库，`tests/` 是独立的本地 git 仓库。
 
 ## 依赖总览
@@ -141,7 +141,7 @@ cmake -S mhdlc -B build -G Ninja \
 cmake --build build -j 8
 ```
 
-产物：`build/slang-mhdlc`。
+产物：`build/mhdlc`。
 
 单元/集成测试来自本地 `tests/`（不入库，存在时自动接入构建，Catch2 已
 vendored）：
@@ -152,7 +152,7 @@ ctest --test-dir build --output-on-failure
 
 ## design-analysis 模式依赖（可选）
 
-`slang-mhdlc design-analysis-mode` 只做子进程派发，实际执行
+`mhdlc design-analysis-mode` 只做子进程派发，实际执行
 `<python> -m slang_mhdlc_py`（解释器优先级：`--python` >
 `SLANG_MHDLC_PYTHON` > `python3`）。用于回归的运行时需要：
 
@@ -195,7 +195,7 @@ shutdown/socket 清理）与 `analysis-python`（vendored python-shell 单测）
 
 ## 备注
 
-- design-analysis 模式（`slang-mhdlc design-analysis-mode ...`）会执行
+- design-analysis 模式（`mhdlc design-analysis-mode ...`）会执行
   `python3 -m slang_mhdlc_py`；该 Python 包（`slang/src/slang-netlist`）要求
   Python >= 3.12。仅编译编译器本身不需要 3.12，详见上文
   “design-analysis 模式依赖”。

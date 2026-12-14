@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# check_dependency.sh -- 检查编译 slang-mhdlc 所需的系统依赖。
+# check_dependency.sh -- 检查编译 mhdlc 所需的系统依赖。
 #
 # 用法: build/check_dependency.sh [--require-analysis]
 #    --require-analysis  把 design-analysis 模式的缺项从警告升级为失败
