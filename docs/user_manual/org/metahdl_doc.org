@@ -945,6 +945,9 @@ pass-through branch copies them into the generated source verbatim
 | metahdl var value;          | Same as ~metahdl var = value;~; the ~=~ is optional (legacy spelling).                          |
 | metahdl + var;              | Enable a boolean control variable; same as ~metahdl var = true;~.                              |
 | metahdl - var;              | Disable a boolean control variable; same as ~metahdl var = false;~.                            |
+| metahdl var default;        | Reset ~var~ to its compiler default: the base file name for ~modname~ / ~outfile~, the          |
+|                             | built-in names for ~clock~ / ~reset~, the documented value otherwise, and the command-line      |
+|                             | value for ~annotate_macro~ / ~include_mode~.  The ~=~ is optional here too.                     |
 | metahdl var;                | Accepted but does nothing; the compiler warns ~mhdl::infer.control-noop~.                       |
 |-----------------------------+-------------------------------------------------------------------------------------------------|
 
@@ -979,6 +982,13 @@ variable or when a value is not a scalar,
 ~mhdl::driver.control-value~ for a boolean, integer or enum value
 outside the accepted set or for an empty string, and
 ~mhdl::infer.control-noop~ for a bare ~metahdl var;~ statement.
+
+The bare keyword ~default~ is accepted as the value of every variable:
+~metahdl clock default;~ restores the value the compiler uses without
+any source control (for the EVARs this happens at the statement's
+position, like any other assignment).  Because ~default~ is a
+SystemVerilog keyword it is written without quotes; a quoted
+~"default"~ is still an ordinary string value.
 
 #+caption: Using compiler commands
 #+begin_src verilog -n
@@ -1052,7 +1062,8 @@ are not printed again; macros and typedefs from those files are still
 visible to the compiler itself.  The setting is module-wide: the last
 assignment wins, matching the MVAR rules.  The ~--include-mode~
 command-line option changes the default for sources that do not set the
-control; a control in the source always overrides the command line.
+control; a control in the source always overrides the command line, and
+~metahdl include_mode default;~ returns to the command-line value.
 
 #+caption: Preserving include directives in the generated code
 #+begin_src verilog -n
@@ -1267,7 +1278,9 @@ EVAR is section divided by EVAR assignments.
 ** Variable List
 Following is the complete list of all compiler variables can be assigned
 by user control syntax, variable type (boolean or string) and variable
-scope (MVAR or EVAR) are listed with variable name.
+scope (MVAR or EVAR) are listed with variable name.  Every variable also
+accepts the bare keyword ~default~ (~metahdl var default;~), which
+restores its compiler default value.
 
 #+ATTR_LATEX: :environment longtable  :align |l|c|c|l|p{.45\textwidth}|
 #+caption: Compiler Control variables  \label{tab:com_ctrl} 

@@ -548,20 +548,26 @@ struct ModuleIR {
   ///
   /// Only assignments at or before @a order apply (EVAR semantics); bare
   /// statements and non-boolean `=` values leave the previous value unchanged.
-  /// Returns nullopt when no effective assignment precedes @a order, so the
-  /// caller's default applies.
-  std::optional<bool> boolControlAt(std::string_view name, size_t order) const;
+  /// A `metahdl name default;` assignment restores @a resetValue when given
+  /// (the compiler default the caller applies). Returns nullopt when no
+  /// effective assignment precedes @a order, so the caller's default applies.
+  std::optional<bool> boolControlAt(std::string_view name, size_t order,
+                                    std::optional<bool> resetValue = std::nullopt) const;
 
   /// Value of an EVAR in effect at @a location (EVAR semantics: assignments
   /// apply from their own source position on). Bare statements never change
-  /// the value. Locations in a different buffer than the module (an include)
-  /// cannot be compared by offset, so they get the final value of the module.
+  /// the value. `metahdl name default;` restores @a resetValue when given.
+  /// Locations in a different buffer than the module (an include) cannot be
+  /// compared by offset, so they get the final value of the module.
   std::optional<bool> boolControlAtLocation(std::string_view name,
-                                            slang::SourceLocation location) const;
+                                            slang::SourceLocation location,
+                                            std::optional<bool> resetValue = std::nullopt) const;
 
   /// Last assigned text of the control @a name (`metahdl name = inline;` or
   /// the legacy spelling without `=`), or nullopt. Enum-valued controls such
-  /// as include_mode are module-wide, so only the final assignment counts.
+  /// as include_mode are module-wide, so only the final assignment counts; a
+  /// final `metahdl name default;` resets the result to nullopt so the
+  /// caller's compiler default applies.
   std::optional<std::string> controlText(std::string_view name) const;
 };
 

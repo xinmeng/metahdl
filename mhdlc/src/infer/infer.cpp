@@ -21,7 +21,7 @@ using namespace slang::syntax;
 /// Bare statements (`metahdl name;`) are no-ops, so they leave the previous
 /// value (or @a defaultValue) in place, matching legacy behavior.
 bool controlFlag(const ModuleIR& ir, std::string_view name, bool defaultValue) {
-  return ir.boolControlAt(name, std::numeric_limits<size_t>::max())
+  return ir.boolControlAt(name, std::numeric_limits<size_t>::max(), defaultValue)
       .value_or(defaultValue);
 }
 

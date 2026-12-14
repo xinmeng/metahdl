@@ -777,6 +777,9 @@ private:
     }
     if (!selected)
       return std::string(fallback);
+    // `metahdl clock default;` returns to the built-in name.
+    if (selected->text == "default")
+      return std::string(fallback);
     return std::string(
         selected->value->as<IdentifierNameSyntax>().identifier.valueText());
   }

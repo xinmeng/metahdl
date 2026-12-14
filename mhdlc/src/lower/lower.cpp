@@ -439,7 +439,8 @@ std::string MacroAnnotator::commentFor(const slang::parsing::Token& token) {
   // decides. The CLI setting is the default where no control precedes it.
   bool enabled = defaultEnabled_;
   if (module_) {
-    if (const auto value = module_->boolControlAtLocation("annotate_macro", range.start()))
+    if (const auto value = module_->boolControlAtLocation(
+            "annotate_macro", range.start(), /*resetValue=*/defaultEnabled_))
       enabled = *value;
   }
   if (!enabled)
@@ -617,6 +618,9 @@ std::string effectiveControlName(const infer::ModuleIR& ir, std::string_view nam
       selected = &control;
   }
   if (!selected)
+    return std::string(fallback);
+  // `metahdl clock default;` returns to the built-in name.
+  if (selected->text == "default")
     return std::string(fallback);
   return std::string(
       selected->value->as<slang::syntax::IdentifierNameSyntax>().identifier.valueText());

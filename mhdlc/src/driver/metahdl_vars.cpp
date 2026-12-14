@@ -249,6 +249,47 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
       continue;
     }
 
+    // The bare `default` keyword (`metahdl var default;`, also accepted with
+    // `=`) restores the compiler default. A quoted "default" string stays an
+    // ordinary value.
+    if (*text == "default" &&
+        control.value->kind == SyntaxKind::IdentifierName) {
+      switch (*kind) {
+        case VariableKind::StringMvar:
+        case VariableKind::StringEvar:
+          if (name == "modname")
+            result.modname = std::string(defaultName);
+          else if (name == "outfile")
+            result.outfile = std::string(defaultName);
+          else if (name == "clock")
+            result.clock = "clock";
+          else if (name == "reset")
+            result.reset = "reset_n";
+          break;
+        case VariableKind::BoolMvar:
+        case VariableKind::BoolEvar:
+          if (name == "portchk")
+            result.portCheck = false;
+          else if (name == "relaxedfsm")
+            result.relaxedFsm = true;
+          else if (name == "exitonwarning")
+            recordBoolean(&result.exitOnWarning, control.name.location(), false, order);
+          else if (name == "exitonlintwarning")
+            recordBoolean(&result.exitOnLintWarning, control.name.location(), false, order);
+          // annotate_macro resets to the command-line default, which only
+          // lowering knows; its IR control carries the reset.
+          break;
+        case VariableKind::EnumMvar:
+          // Validated spelling; lowering falls back to the command-line
+          // default when the final IR assignment is `default`.
+          break;
+        case VariableKind::IntMvar:
+          result.hierarchyDepth = 300;
+          break;
+      }
+      continue;
+    }
+
     switch (*kind) {
       case VariableKind::StringMvar:
       case VariableKind::StringEvar: {

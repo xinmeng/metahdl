@@ -3403,3 +3403,35 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
     --include-mode preserve 均可；非法值抛 UsageError。
   - 冒烟：build/mhdlc --include-mode=preserve 对 /tmp 用例输出 include 行、
     typedef 被抑制；无选项时行为与旧版一致。
+
+* 开发记录（2026-12-14）：metahdl <var> default 重置为编译器默认值
+- 需求：所有可在源内赋值的控制变量支持 `metahdl var default;`（也可写
+  `= default`），把变量恢复为编译器默认值。
+- 解析：default 是 SV 关键字，普通表达式解析会报 ExpectedExpression。
+  在 vendored slang 的 Parser_metahdl.cpp 中把控制值位置的 default 关键字
+  包装成合成的 IdentifierName "default"（带原 token 的位置与 trivia），
+  `=` 形式与旧式无 `=` 形式都支持。
+- 语义（按变量）：
+  - modname/outfile → 基础文件名（parseMetaHDLVariables 的 defaultName）；
+  - portchk=false、relaxedfsm=true、hierachydepth=300；
+  - clock="clock"、reset="reset_n"（EVAR：在语句位置生效，之后恢复默认名）；
+  - exitonwarning/exitonlintwarning → 在语句位置记录 false；
+  - annotate_macro → 恢复命令行 --annotate-macro 的默认（lower 的
+    MacroAnnotator 以 CLI 值为 resetValue 求值）；
+  - include_mode → 恢复 --include-mode 的默认（controlText 对末尾 default
+    返回 nullopt，lower 保留 CLI 默认）。
+- IR：boolControlAt/boolControlAtLocation 增加可选 resetValue 参数，
+  text=="default" 的 Assign 会写入 resetValue；controlText 遇 default 重置为
+  nullopt；lower 与 net_graph 的 effectiveControlName 对 default 返回内建名。
+- 测试（先红后绿）：
+  - metahdl_vars_test：九类变量赋值后 default 恢复默认（含时间线变量）；
+    include_mode 测试加入 default 合法值。
+  - infer_control_test：relaxedfsm default 按源位置恢复 relaxed；clock/reset
+    default 使后续 ff 回到内建 clock/reset_n。
+  - lower_ff_test：两个 ff，default 后 always_ff 敏感列表回到
+    posedge clock / negedge reset_n（elaborate 通过）。
+  - e2e：annotate_macro default 在 CLI 默认开/关两种情况下恢复 CLI 值；
+    include_mode default 在无选项与 --include-mode=preserve 下分别回到
+    inline / preserve。
+- 手册：编译器命令表新增 metahdl var default 行与说明；include_mode 段落与
+  User Control 变量列表补充 default；PDF 重建。

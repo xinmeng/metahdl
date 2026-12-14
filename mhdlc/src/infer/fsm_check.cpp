@@ -37,7 +37,8 @@ std::vector<FsmInfo> checkFsms(const ModuleIR& ir,
 
     // `relaxedfsm` is an EVAR: controls apply from their source position
     // onward, so resolve it as of this block and default to relaxed.
-    const bool relaxed = ir.boolControlAt("relaxedfsm", block.order).value_or(true);
+    const bool relaxed =
+        ir.boolControlAt("relaxedfsm", block.order, /*resetValue=*/true).value_or(true);
 
     FsmInfo info;
     info.name = std::string(fsm.name.valueText());

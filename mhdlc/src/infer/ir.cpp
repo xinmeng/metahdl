@@ -1166,12 +1166,17 @@ const ControlIR* ModuleIR::findControl(std::string_view name) const {
   return result;
 }
 
-std::optional<bool> ModuleIR::boolControlAt(std::string_view name,
-                                            size_t order) const {
+std::optional<bool> ModuleIR::boolControlAt(std::string_view name, size_t order,
+                                            std::optional<bool> resetValue) const {
   std::optional<bool> result;
   for (const auto& control : controls) {
     if (control.name != name || control.order > order)
       continue;
+    // `metahdl name default;` returns to the caller's compiler default.
+    if (resetValue && control.op == ControlIR::Op::Assign && control.text == "default") {
+      result = *resetValue;
+      continue;
+    }
     // Bare statements and unparseable `=` values leave the state unchanged.
     if (const std::optional<bool> value = controlBoolValue(control))
       result = *value;
@@ -1179,8 +1184,9 @@ std::optional<bool> ModuleIR::boolControlAt(std::string_view name,
   return result;
 }
 
-std::optional<bool> ModuleIR::boolControlAtLocation(std::string_view name,
-                                                    slang::SourceLocation location) const {
+std::optional<bool> ModuleIR::boolControlAtLocation(
+    std::string_view name, slang::SourceLocation location,
+    std::optional<bool> resetValue) const {
   std::optional<bool> result;
   std::optional<bool> finalValue;
   bool sameBuffer = false;
@@ -1189,7 +1195,11 @@ std::optional<bool> ModuleIR::boolControlAtLocation(std::string_view name,
   for (const auto& control : controls) {
     if (control.name != name)
       continue;
-    const std::optional<bool> value = controlBoolValue(control);
+    std::optional<bool> value;
+    if (resetValue && control.op == ControlIR::Op::Assign && control.text == "default")
+      value = *resetValue;
+    else
+      value = controlBoolValue(control);
     if (!value)
       continue;
     finalValue = value;
@@ -1208,7 +1218,15 @@ std::optional<bool> ModuleIR::boolControlAtLocation(std::string_view name,
 std::optional<std::string> ModuleIR::controlText(std::string_view name) const {
   std::optional<std::string> result;
   for (const auto& control : controls) {
-    if (control.name == name && control.op == ControlIR::Op::Assign && !control.text.empty())
+    if (control.name != name || control.op != ControlIR::Op::Assign)
+      continue;
+    // Assignments with no text (string literals) have no textual value here.
+    if (control.text.empty())
+      continue;
+    // A final `default` lets the caller's compiler default apply again.
+    if (control.text == "default")
+      result.reset();
+    else
       result = control.text;
   }
   return result;

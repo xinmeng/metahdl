@@ -269,15 +269,28 @@ MemberSyntax& Parser::parseMetaHDLControlStatement(AttrList attributes) {
 
     auto name = expect(TokenKind::Identifier);
 
+    // `metahdl var default;` and `metahdl var = default;` reset the variable to
+    // its compiler default. `default` is a keyword, so an ordinary expression
+    // parse would reject it; wrap it in an identifier node instead.
+    auto parseControlValue = [&]() -> ExpressionSyntax& {
+        if (peek(TokenKind::DefaultKeyword)) {
+            Token keywordToken = consume();
+            Token identifier(alloc, TokenKind::Identifier, keywordToken.trivia(),
+                             "default"sv, keywordToken.location());
+            return factory.identifierName(identifier);
+        }
+        return parseExpression();
+    };
+
     Token equals;
     ExpressionSyntax* value = nullptr;
     if (peek(TokenKind::Equals)) {
         equals = consume();
-        value = &parseExpression();
+        value = &parseControlValue();
     }
     else if (!peek(TokenKind::Semicolon)) {
         // Legacy mpp also accepts the value without `=`.
-        value = &parseExpression();
+        value = &parseControlValue();
     }
 
     auto semi = expect(TokenKind::Semicolon);
