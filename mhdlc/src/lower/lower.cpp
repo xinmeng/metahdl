@@ -12,6 +12,68 @@
 
 namespace mhdlc::lower {
 
+void configureIncludeMode(EmitContext& ctx, const infer::ModuleIR& ir,
+                          const Options& opt) {
+  ctx.replayIncludes.clear();
+  ctx.suppressedBuffers.clear();
+  const IncludeLayout* layout = ctx.includeLayout;
+  if (!layout || layout->events.empty())
+    return;
+
+  const bool commandDefault = opt.includeMode == IncludeMode::Preserve;
+
+  // include_mode in effect at @a offset of the root file (EVAR semantics:
+  // each assignment applies from its own source position on).
+  auto modeAt = [&](size_t offset) {
+    bool preserve = commandDefault;
+    for (const auto& control : ir.controls) {
+      if (control.name != "include_mode" ||
+          control.op != infer::ControlIR::Op::Assign ||
+          !control.location.valid() ||
+          control.location.buffer() != layout->root ||
+          control.location.offset() > offset)
+        continue;
+      const std::optional<std::string_view> value = infer::controlStringValue(control);
+      if (!value)
+        continue;
+      if (*value == "preserve")
+        preserve = true;
+      else if (*value == "inline")
+        preserve = false;
+      else if (infer::controlIsDefaultReset(control))
+        preserve = commandDefault;
+    }
+    return preserve;
+  };
+
+  // A nested include inherits the mode of the include that pulled its file in.
+  // Events are in processing order, so the parent is already known.
+  std::vector<std::pair<slang::BufferID, bool>> modes;
+  for (const auto& event : layout->events) {
+    bool preserve;
+    if (event.owner == layout->root) {
+      preserve = modeAt(event.offset);
+    }
+    else {
+      preserve = commandDefault;
+      for (const auto& [buffer, mode] : modes) {
+        if (buffer == event.owner) {
+          preserve = mode;
+          break;
+        }
+      }
+    }
+    if (event.buffer)
+      modes.push_back({event.buffer, preserve});
+    if (!preserve)
+      continue;
+    if (event.buffer)
+      ctx.suppressedBuffers.push_back(event.buffer);
+    if (event.owner == layout->root)
+      ctx.replayIncludes.push_back(event.leading + event.text);
+  }
+}
+
 namespace {
 
 /// Module-level items (ports, parameters, declarations, body members) use the
@@ -609,10 +671,8 @@ std::string effectiveControlName(const infer::ModuleIR& ir, std::string_view nam
                                  size_t order, std::string_view fallback) {
   const infer::ControlIR* selected = nullptr;
   for (const auto& control : ir.controls) {
-    if (std::string_view(control.name) != name ||
-        control.op != infer::ControlIR::Op::Assign || control.order > order ||
-        !control.value ||
-        control.value->kind != slang::syntax::SyntaxKind::IdentifierName)
+    if (std::string_view(control.name) != name || control.order > order ||
+        !infer::controlStringValue(control))
       continue;
     if (!selected || control.order >= selected->order)
       selected = &control;
@@ -620,10 +680,9 @@ std::string effectiveControlName(const infer::ModuleIR& ir, std::string_view nam
   if (!selected)
     return std::string(fallback);
   // `metahdl clock default;` returns to the built-in name.
-  if (selected->text == "default")
+  if (infer::controlIsDefaultReset(*selected))
     return std::string(fallback);
-  return std::string(
-      selected->value->as<slang::syntax::IdentifierNameSyntax>().identifier.valueText());
+  return std::string(*infer::controlStringValue(*selected));
 }
 
 std::string ffClockName(const infer::ModuleIR& ir,
@@ -658,16 +717,15 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                         const infer::InferredModule& inferred,
                         const EmitContext& ctx) {
   std::string out;
-  // Preserve include mode: replay the source file's `include directives at the
-  // top of the output and drop every construct parsed out of an included
-  // buffer below, so downstream tools expand the includes themselves.
-  if (ctx.preserveIncludes && ctx.includeLayout) {
-    for (const auto& event : ctx.includeLayout->events) {
-      out += event.text;
+  // Preserve include mode: replay the preserved `include directives at the top
+  // of the output; the content they pulled in was suppressed from the body, so
+  // downstream tools expand the includes themselves.
+  if (!ctx.replayIncludes.empty()) {
+    for (const auto& line : ctx.replayIncludes) {
+      out += line;
       out += '\n';
     }
-    if (!ctx.includeLayout->events.empty())
-      out += '\n';
+    out += '\n';
   }
   // Packages are file-scope constructs: hoist every top-level package verbatim
   // above the module so package declarations and their imports are legal
@@ -995,10 +1053,7 @@ std::string lowerToSystemVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   EmitContext ctx{Dialect::SystemVerilog, opt, sourceManager};
   ctx.module = &inferred.ir;
   ctx.includeLayout = includeLayout;
-  // The command line sets the default; the source control overrides it.
-  ctx.preserveIncludes = opt.includeMode == IncludeMode::Preserve;
-  if (const auto mode = inferred.ir.controlText("include_mode"))
-    ctx.preserveIncludes = *mode == "preserve";
+  configureIncludeMode(ctx, inferred.ir, opt);
   return lowerModule(unit, inferred, ctx);
 }
 

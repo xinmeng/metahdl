@@ -110,7 +110,8 @@ int NumberParser::append(Token token, bool isFirst) {
                 else if (isOctalDigit(c))
                     addDigit(logic_t(getDigitValue(c)), 8);
                 else if (c != '_') {
-                    addDiag(diag::BadOctalDigit, location + index);
+                    addDiag(diag::BadOctalDigit, location + index)
+                        << c << (literalPrefix + std::string(text.begin(), text.end()));
                     return -1;
                 }
                 index++;
@@ -145,7 +146,8 @@ int NumberParser::append(Token token, bool isFirst) {
                     hasUnknown = isLogicDigit(c);
                 }
                 else if (c != '_') {
-                    addDiag(diag::BadDecimalDigit, location + index);
+                    addDiag(diag::BadDecimalDigit, location + index)
+                        << c << (literalPrefix + std::string(text.begin(), text.end()));
                     return -1;
                 }
                 index++;
@@ -166,7 +168,8 @@ int NumberParser::append(Token token, bool isFirst) {
                     return index;
                 }
                 else if (c != '_') {
-                    addDiag(diag::BadHexDigit, location + index);
+                    addDiag(diag::BadHexDigit, location + index)
+                        << c << (literalPrefix + std::string(text.begin(), text.end()));
                     return -1;
                 }
                 index++;

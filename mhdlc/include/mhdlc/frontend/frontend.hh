@@ -19,11 +19,23 @@ namespace mhdlc {
 
 class ParsedMetaHDLFile;
 
-/// One active `include directive written in a MetaHDL source file, kept so
-/// the preserve include mode can replay it in the generated output.
+/// One active `include directive met while parsing a MetaHDL source file,
+/// kept so the preserve include mode can replay it in the generated output
+/// and suppress the content it pulled in.
 struct IncludeEvent {
+  /// Directive offset in @c owner.
   size_t offset = 0;
+  /// Directive spelling: `include "<file>" (or <file>).
   std::string text;
+  /// Comment lines directly above the directive, starting at a line boundary;
+  /// empty when there is none. Replayed together with the directive.
+  std::string leading;
+  /// Buffer containing the directive: the source file itself for a top-level
+  /// include, an included file for a nested one.
+  slang::BufferID owner;
+  /// Buffer of the included file; invalid when the file was skipped by a
+  /// guard or could not be opened.
+  slang::BufferID buffer;
 };
 
 /// One preprocessing session shared by every MetaHDL input of a compiler
@@ -111,8 +123,8 @@ public:
   /// carry a different buffer ID.
   const slang::SourceBuffer& rootBuffer() const { return rootBuffer_; }
 
-  /// Active `include directives of the main source file, in source order.
-  /// Includes written in included files are not listed.
+  /// Active `include directives met while parsing the file, in processing
+  /// order (a parent include precedes the includes written in its file).
   const std::vector<IncludeEvent>& includes() const { return includes_; }
 
 private:

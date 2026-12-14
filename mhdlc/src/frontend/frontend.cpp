@@ -49,6 +49,31 @@ void printSeverityLabel(std::string_view severity) {
 
 namespace {
 
+/// Leading comment lines attached to an include directive, starting at a line
+/// boundary. The preprocessor drops the directive's trivia together with the
+/// directive, so preserve mode re-attaches these comments when it replays the
+/// line. Empty when the directive has no leading comment.
+std::string includeLeadingComments(const slang::parsing::Token& directive) {
+  std::string text;
+  bool hasComment = false;
+  for (const auto& trivia : directive.trivia()) {
+    if (trivia.kind == slang::parsing::TriviaKind::LineComment ||
+        trivia.kind == slang::parsing::TriviaKind::BlockComment)
+      hasComment = true;
+    text += trivia.getRawText();
+  }
+  if (!hasComment)
+    return {};
+  // CRLF sources leave the carriage return in the comment trivia; drop it so
+  // the replayed directive does not mix line endings into the generated SV.
+  text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+  size_t begin = 0;
+  while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t' ||
+                                 text[begin] == '\r' || text[begin] == '\n'))
+    ++begin;
+  return text.substr(begin);
+}
+
 /// Serializes the tokens produced by @a preprocessor for the source buffer
 /// pushed into it last: printable trivia, token raw text and, optionally,
 /// `line directives anchored to the source. Drains the preprocessor to
@@ -192,16 +217,16 @@ std::unique_ptr<ParsedMetaHDLFile> MetaHDLCompileSession::parseFile(
   for (size_t i = firstDiagnostic; i < diagnostics_.size(); ++i)
     parsed->diagnostics_.push_back(diagnostics_[i]);
 
-  // Metadata covers the includes encountered while parsing this file only.
-  // Keep the directives written in the main source; a directive expanded from
-  // an included file lives in that file's buffer and is dropped with the
-  // included content in preserve mode.
+  // Metadata covers the includes encountered while parsing this file only, in
+  // processing order. Keep every directive (including nested ones): lowering
+  // decides per directive whether it is preserved, and a preserved parent
+  // suppresses the content pulled in by its nested includes as well.
   auto metadata = preprocessor_->getMetadata();
   for (const auto& include : metadata.includeDirectives) {
     if (!include.syntax)
       continue;
     const slang::SourceLocation location = include.syntax->directive.location();
-    if (!location.valid() || location.buffer() != buffer.id)
+    if (!location.valid())
       continue;
     std::string_view spelling = include.syntax->fileName.rawText();
     std::string text("`include ");
@@ -209,12 +234,11 @@ std::unique_ptr<ParsedMetaHDLFile> MetaHDLCompileSession::parseFile(
       text.append(spelling);
     else
       text += '"' + std::string(include.path) + '"';
-    parsed->includes_.push_back(IncludeEvent{location.offset(), std::move(text)});
+    parsed->includes_.push_back(
+        IncludeEvent{location.offset(), std::move(text),
+                     includeLeadingComments(include.syntax->directive),
+                     location.buffer(), include.buffer.id});
   }
-  std::stable_sort(parsed->includes_.begin(), parsed->includes_.end(),
-                   [](const IncludeEvent& a, const IncludeEvent& b) {
-                     return a.offset < b.offset;
-                   });
 
   if (opt_.preservePostppFile) {
     parsed->postppText_ = renderPostProcessed(parsed->path_, parsed->text_);

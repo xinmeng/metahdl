@@ -1051,10 +1051,7 @@ std::string lowerToVerilog(const slang::syntax::MetaHDLModuleSyntax& unit,
   EmitContext ctx{Dialect::Verilog2001, opt, sourceManager};
   ctx.module = &inferred.ir;
   ctx.includeLayout = includeLayout;
-  // The command line sets the default; the source control overrides it.
-  ctx.preserveIncludes = opt.includeMode == IncludeMode::Preserve;
-  if (const auto mode = inferred.ir.controlText("include_mode"))
-    ctx.preserveIncludes = *mode == "preserve";
+  configureIncludeMode(ctx, inferred.ir, opt);
   validateVerilogSupport(unit, inferred, ctx);
   return lowerModule(unit, inferred, ctx);
 }

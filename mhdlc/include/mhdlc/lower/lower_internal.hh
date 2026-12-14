@@ -42,22 +42,42 @@ struct EmitContext {
   const infer::ModuleIR* module = nullptr;
   /// Include layout of the source file; null when the driver has none.
   const IncludeLayout* includeLayout = nullptr;
-  /// True when `metahdl include_mode preserve;` is in effect.
-  bool preserveIncludes = false;
+  /// `include directives to replay at the top of the generated output, in
+  /// source order. Filled by configureIncludeMode().
+  std::vector<std::string> replayIncludes;
+  /// Buffers whose content must not be printed because a preserved `include
+  /// directive brings it back in downstream tools. Filled by
+  /// configureIncludeMode().
+  std::vector<slang::BufferID> suppressedBuffers;
 
   bool verilog() const { return dialect == Dialect::Verilog2001; }
   CaseModifier caseModifier() const { return options.caseModifier; }
 };
 
-/// True when @a member originated in an included file while include
-/// preservation is on. Such members are not printed: the replayed `include
-/// directive brings the content back in downstream tools.
+/// Resolves the per-directive include mode. Each `include uses the
+/// include_mode value in effect at its own source position (EVAR semantics);
+/// `metahdl include_mode default;` restores the command-line default. A
+/// preserved top-level directive is queued for replay and the buffers it
+/// pulled in (including through nested includes) are suppressed.
+void configureIncludeMode(EmitContext& ctx, const infer::ModuleIR& ir,
+                          const Options& opt);
+
+/// True when @a member originated in a buffer suppressed by a preserved
+/// `include directive. Such members are not printed: the replayed directive
+/// brings the content back in downstream tools.
+inline bool includedLocation(slang::SourceLocation location, const EmitContext& ctx) {
+  if (!location.valid() || ctx.suppressedBuffers.empty())
+    return false;
+  for (const slang::BufferID buffer : ctx.suppressedBuffers) {
+    if (location.buffer() == buffer)
+      return true;
+  }
+  return false;
+}
+
 inline bool includedMember(const slang::syntax::MemberSyntax& member,
                            const EmitContext& ctx) {
-  if (!ctx.preserveIncludes || !ctx.includeLayout)
-    return false;
-  const slang::SourceLocation location = member.getFirstToken().location();
-  return location.valid() && location.buffer() != ctx.includeLayout->root;
+  return includedLocation(member.getFirstToken().location(), ctx);
 }
 
 /// Produces the `/*[file:line] original call */` comment printed before a

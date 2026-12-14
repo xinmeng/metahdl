@@ -21,6 +21,11 @@ struct Diagnostic {
   std::string code;
   std::string message;
   slang::SourceLocation location;
+  /// Position of the construct that triggered the diagnostic when it differs
+  /// from @c location (a width conflict is reported on the declaration but
+  /// applies at the assignment). EVAR controls such as exitonwarning are
+  /// evaluated here when valid.
+  slang::SourceLocation controlLocation;
 
   static Diagnostic error(std::string code, std::string message,
                           slang::SourceLocation location = {});

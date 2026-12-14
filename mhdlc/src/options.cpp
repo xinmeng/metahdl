@@ -155,7 +155,7 @@ options:
              default) lowers the included constructs together with the module;
              'preserve' keeps the `include directives and drops the included
              constructs from the output. A `metahdl include_mode' control in the
-             source overrides the command-line value for that module.
+             source overrides the command-line value from its position on.
 
   -verilog   Generate Verilog 2001 standard code. 'case' statement has three different outputs
              controlled by following three options:

@@ -971,8 +971,9 @@ MVAR/EVAR scoping rules are described in
 | exitonlintwarning | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
 | annotate_macro    | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.  Turn the macro-expansion comments of                                |
 |                   |       |                | [[#sec:compiler-usage][Compiler Usage]] on or off from this point on.                              |
-| include_mode      | MVAR  | enum           | ~inline~ or ~preserve~.  Keep ~`include~ directives in the generated output instead of          |
-|                   |       |                | inlining the included text; ~inline~ is the default (see [[#macros-and-includes][Macros and Includes]]).         |
+| include_mode      | EVAR  | enum           | ~inline~ or ~preserve~.  Per include, from this position on: keep ~`include~ directives in the    |
+|                   |       |                | generated output instead of inlining the included text; ~inline~ is the default                 |
+|                   |       |                | (see [[#macros-and-includes][Macros and Includes]]).                                                              |
 |-------------------+-------+----------------+------------------------------------------------------------------------------------|
 
 Misuse is reported as a warning and compilation continues:
@@ -989,6 +990,10 @@ any source control (for the EVARs this happens at the statement's
 position, like any other assignment).  Because ~default~ is a
 SystemVerilog keyword it is written without quotes; a quoted
 ~"default"~ is still an ordinary string value.
+
+Scalar values may also be written as string literals: ~metahdl clock =
+"clk_a";~, ~metahdl portchk = "true";~ and ~metahdl include_mode =
+"preserve";~ are equivalent to the unquoted forms.
 
 #+caption: Using compiler commands
 #+begin_src verilog -n
@@ -1055,15 +1060,18 @@ assign dout = `MAX(din, `WIDTH'd0);
 The ~include_mode~ control chooses how an ~`include~ directive appears
 in the generated code.  In the default ~inline~ mode the included file
 is expanded during parsing and its constructs are lowered together with
-the module.  After ~metahdl include_mode preserve;~ the generated file
-keeps one ~`include "file"~ line at the top for every include that was
-active in the source, and constructs parsed from the included buffers
-are not printed again; macros and typedefs from those files are still
-visible to the compiler itself.  The setting is module-wide: the last
-assignment wins, matching the MVAR rules.  The ~--include-mode~
-command-line option changes the default for sources that do not set the
-control; a control in the source always overrides the command line, and
-~metahdl include_mode default;~ returns to the command-line value.
+the module.  In ~preserve~ mode the generated file keeps one
+~`include "file"~ line at the top for the directive, comment lines
+directly above the directive are kept with it, and constructs parsed
+from the included buffers (parameters, typedefs, functions, instances
+and statements) are not printed again; macros and typedefs from those
+files are still visible to the compiler itself.
+The mode applies per directive (EVAR semantics): each include uses the
+value in effect at its own source position, so a later
+~metahdl include_mode inline;~ or ~metahdl include_mode default;~ only
+affects the includes that follow it.  The ~--include-mode~ command-line
+option sets the default; a control in the source overrides it from its
+position on, and ~default~ returns to the command-line value.
 
 #+caption: Preserving include directives in the generated code
 #+begin_src verilog -n
@@ -1071,6 +1079,9 @@ metahdl include_mode preserve;
 `include "defs.vh"
 
 input [`WIDTH-1:0] din;
+
+metahdl include_mode default;
+`include "params.vh"
 #+end_src
 
 ** Conditional Compilation
@@ -1244,7 +1255,9 @@ iterations.  Malformed headers, missing terminators, unbalanced
 ~`case~, ~`default~ or ~`breaksw~ tokens, and invalid expressions are
 reported with the source location of the directive.  A numeric literal
 with an invalid digit names both the digit and the literal as written,
-for example ~expected binary digit '7' in constant '3'b7'~.
+for example ~expected binary digit '7' in constant '3'b7'~ or
+~expected octal digit '8' in constant '4'o8'~ (the same holds for
+decimal and hexadecimal bases).
 
 * User Control
 :PROPERTIES:
@@ -1277,6 +1290,15 @@ values for same EVAR in different sections of source code, and make
 compiler treat sections differently.  So the minimum granularity of
 EVAR is section divided by EVAR assignments.
 
+EVAR values are resolved at the construct each check applies to, not at
+the end of the module: ~clock~, ~reset~, ~relaxedfsm~ and
+~annotate_macro~ use the construct's own position, each ~`include~
+uses the ~include_mode~ value in effect at the directive, and
+~exitonwarning~ / ~exitonlintwarning~ use the construct that causes the
+diagnostic (the assignment for a width conflict, the latest driver for
+a multi-driver lint) even when the message is reported on an earlier
+declaration.
+
 ** Variable List
 Following is the complete list of all compiler variables can be assigned
 by user control syntax, variable type (boolean or string) and variable
@@ -1298,7 +1320,7 @@ restores its compiler default value.
 | relaxedfsm        | EVAR  | boolean       | true           | Set severity of connectivity/reachability error checked in FSM. If it is true, relaxed FSM programming mode is enabled, all dead states or unreachable states are acceptable, compiler only reports warning when such states are encountered, and continues processing. if it is false, FSM programming is in strict mode, any dead state or unreachable state is considered to be fatal error, compiler will report error and stop processing if such state is checked. |
 | exitonwarning     | EVAR  | boolean       | false          | Set severity of /normal parsing warning/, such as width mismatch. If it is true, compiler exits on any warning.                                                                                                                                                                                                                                                                                                                                                          |
 | exitonlintwarning | EVAR  | boolean       | false          | Warning from port validation, multiple driver checking are categorized as lint warning. If this variable is set to true, compiler will exit on any lint warning.                                                                                                                                                                                                                                                                                                         |
-| include_mode      | MVAR  | enum          | inline         | Keep ~`include~ directives in the generated code instead of inlining the included text. Values are ~inline~ (default) and ~preserve~.                                                                                                                                                                                                                                                                                                                                    |
+| include_mode      | EVAR  | enum          | inline         | Per include, from its source position on: keep ~`include~ directives in the generated code instead of inlining the included text. Values are ~inline~ (default) and ~preserve~.                                                                                                                                                                                                                                                                                        |
 |-------------------+-------+---------------+----------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 
 
@@ -1445,7 +1467,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--no-warn-width-mismatch~ |      | Disable the width-mismatch truncation warning.                                    |
 | ~--preserve-postpp-file~ |         | Write the post-preprocessed source as ~<source>.postpp~ next to the output.       |
 | ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
-| ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it for that module (see [[#macros-and-includes][Macros and Includes]]). |
+| ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it from its source position on (see [[#macros-and-includes][Macros and Includes]]). |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |

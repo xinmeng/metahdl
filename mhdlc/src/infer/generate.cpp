@@ -410,12 +410,15 @@ void solveLocalWidths(GenerateIterationScope& state,
                 "explicit width of '" + name + "' is " +
                 std::to_string(limit.value) + " bit(s) but " + source + " needs " +
                 std::to_string(rhs.value) + " bit(s)";
-            diagnostics.push_back(
+            Diagnostic diagnostic =
                 constraint.fixed
                     ? Diagnostic::error("mhdl::infer.width-conflict", message,
                                         constraint.location)
                     : Diagnostic::warning("mhdl::infer.width-conflict", message,
-                                          constraint.location));
+                                          constraint.location);
+            if (constraint.lhs)
+              diagnostic.controlLocation = constraint.lhs->getFirstToken().location();
+            diagnostics.push_back(std::move(diagnostic));
           }
           continue;
         }

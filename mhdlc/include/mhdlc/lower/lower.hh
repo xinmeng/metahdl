@@ -20,14 +20,22 @@ namespace mhdlc::lower {
 /// Source layout of one MetaHDL file's `include directives, consumed by the
 /// preserve include mode (`metahdl include_mode preserve;`).
 ///
-/// @c root is the buffer of the main source file. Members whose first token
-/// lives in any other buffer came from an include and are dropped from the
-/// generated output; @c events replays the directives at the top instead, so
-/// downstream tools expand them on their own.
+/// @c root is the buffer of the main source file. Events are listed in
+/// processing order (a parent include precedes the includes written in its
+/// file). Under preserve, top-level directives are replayed at the top of the
+/// generated output and members from the buffers they pulled in are dropped,
+/// so downstream tools expand the includes on their own.
 struct IncludeLayout {
   struct Event {
+    /// Directive offset in @c owner.
     size_t offset = 0;
     std::string text;
+    /// Comment lines directly above the directive, replayed with it.
+    std::string leading;
+    /// Buffer containing the directive (root for a top-level include).
+    slang::BufferID owner;
+    /// Buffer of the included file; invalid when it was not opened.
+    slang::BufferID buffer;
   };
 
   slang::BufferID root;

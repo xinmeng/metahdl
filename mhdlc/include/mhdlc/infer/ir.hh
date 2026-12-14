@@ -510,6 +510,16 @@ struct ControlIR {
 /// "nothing is done" semantics).
 std::optional<bool> controlBoolValue(const ControlIR& control);
 
+/// Scalar text of an assignment `metahdl name = value;` when the value is an
+/// identifier or a string literal. Both spellings are accepted by validation
+/// (`metahdl clock = "clk_a";`), so every consumer reads the same field.
+/// Nullopt for `+`/`-`/bare statements and non-scalar values.
+std::optional<std::string_view> controlStringValue(const ControlIR& control);
+
+/// True for the bare `metahdl name default;` reset. A quoted `"default"` is an
+/// ordinary scalar value, not a reset.
+bool controlIsDefaultReset(const ControlIR& control);
+
 /// Per-module intermediate representation built from the MetaHDL CST.
 struct ModuleIR {
   std::string name;
@@ -562,13 +572,6 @@ struct ModuleIR {
   std::optional<bool> boolControlAtLocation(std::string_view name,
                                             slang::SourceLocation location,
                                             std::optional<bool> resetValue = std::nullopt) const;
-
-  /// Last assigned text of the control @a name (`metahdl name = inline;` or
-  /// the legacy spelling without `=`), or nullopt. Enum-valued controls such
-  /// as include_mode are module-wide, so only the final assignment counts; a
-  /// final `metahdl name default;` resets the result to nullopt so the
-  /// caller's compiler default applies.
-  std::optional<std::string> controlText(std::string_view name) const;
 };
 
 /// Maps an input/output/inout/ref token to a PortDir. Unknown tokens map to

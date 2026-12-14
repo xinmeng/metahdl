@@ -768,9 +768,8 @@ private:
                                    std::string_view fallback) const {
     const ControlIR* selected = nullptr;
     for (const auto& control : ir_.controls) {
-      if (std::string_view(control.name) != name ||
-          control.op != ControlIR::Op::Assign || control.order > blockOrder ||
-          !control.value || control.value->kind != SyntaxKind::IdentifierName)
+      if (std::string_view(control.name) != name || control.order > blockOrder ||
+          !controlStringValue(control))
         continue;
       if (!selected || control.order >= selected->order)
         selected = &control;
@@ -778,10 +777,9 @@ private:
     if (!selected)
       return std::string(fallback);
     // `metahdl clock default;` returns to the built-in name.
-    if (selected->text == "default")
+    if (controlIsDefaultReset(*selected))
       return std::string(fallback);
-    return std::string(
-        selected->value->as<IdentifierNameSyntax>().identifier.valueText());
+    return std::string(*controlStringValue(*selected));
   }
 
   void walkBlock(const BlockIR& block) {
@@ -1783,10 +1781,22 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
         sites.push_back(site);
     }
     if (sites.size() > 1) {
-      result.diagnostics.push_back(Diagnostic::warning(
+      Diagnostic diagnostic = Diagnostic::warning(
           "mhdl::infer.multi-driver",
           "net '" + name + "' has " + std::to_string(sites.size()) + " drivers",
-          node.drivers.empty() ? SourceLocation() : node.drivers.front()));
+          node.drivers.empty() ? SourceLocation() : node.drivers.front());
+      // The conflict appears with the last driver in source order; exit-style
+      // EVARs (exitonlintwarning) apply there.
+      if (diagnostic.location.valid()) {
+        SourceLocation trigger = diagnostic.location;
+        for (const SourceLocation& driver : node.drivers) {
+          if (driver.valid() && driver.buffer() == trigger.buffer() &&
+              driver.offset() > trigger.offset())
+            trigger = driver;
+        }
+        diagnostic.controlLocation = trigger;
+      }
+      result.diagnostics.push_back(std::move(diagnostic));
     }
   }
   // Outputs are roots of the module boundary; having no internal load is

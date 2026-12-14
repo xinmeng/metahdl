@@ -15,7 +15,7 @@ enum class VariableKind {
   IntMvar,
   StringEvar,
   BoolEvar,
-  EnumMvar,
+  EnumEvar,
 };
 
 std::optional<VariableKind> variableKind(std::string_view name) {
@@ -40,7 +40,7 @@ std::optional<VariableKind> variableKind(std::string_view name) {
   if (name == "annotate_macro")
     return VariableKind::BoolEvar;
   if (name == "include_mode")
-    return VariableKind::EnumMvar;
+    return VariableKind::EnumEvar;
   return std::nullopt;
 }
 
@@ -217,7 +217,7 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
 
     if (hasOperator) {
       if (!isBooleanKind(*kind)) {
-        failType(*kind == VariableKind::EnumMvar ? "an inline|preserve" : "a boolean");
+        failType(*kind == VariableKind::EnumEvar ? "an inline|preserve" : "a boolean");
         continue;
       }
       const bool value = control.op.kind == slang::parsing::TokenKind::Plus;
@@ -279,9 +279,9 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
           // annotate_macro resets to the command-line default, which only
           // lowering knows; its IR control carries the reset.
           break;
-        case VariableKind::EnumMvar:
-          // Validated spelling; lowering falls back to the command-line
-          // default when the final IR assignment is `default`.
+        case VariableKind::EnumEvar:
+          // Validated spelling; lowering resolves `default` to the
+          // command-line default at each include directive.
           break;
         case VariableKind::IntMvar:
           result.hierarchyDepth = 300;
@@ -330,7 +330,7 @@ MetaHDLVariables parseMetaHDLVariables(const MetaHDLModuleSyntax& unit,
           recordBoolean(&result.annotateMacro, control.name.location(), *value, order);
         break;
       }
-      case VariableKind::EnumMvar: {
+      case VariableKind::EnumEvar: {
         // Module-wide setting: lowering reads the last assignment from the
         // IR; the driver only validates the spelling here.
         if (*text != "inline" && *text != "preserve") {

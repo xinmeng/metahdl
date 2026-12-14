@@ -2912,12 +2912,17 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
               // ordinary assignment is context-determined and only warns, as
               // the legacy compiler does.
               const bool instanceSource = constraint.fixed.has_value();
-              result.diagnostics.push_back(
+              Diagnostic diagnostic =
                   instanceSource
                       ? Diagnostic::error("mhdl::infer.width-conflict", message,
                                           location)
                       : Diagnostic::warning("mhdl::infer.width-conflict", message,
-                                            location));
+                                            location);
+              // The conflict is reported on the declaration but triggered by
+              // the assignment: exit-style EVARs apply at the assignment.
+              if (constraint.lhs)
+                diagnostic.controlLocation = constraint.lhs->getFirstToken().location();
+              result.diagnostics.push_back(std::move(diagnostic));
             }
             continue;
           }

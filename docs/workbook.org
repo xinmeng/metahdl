@@ -3452,3 +3452,182 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   先红后绿，套件 9/9。直接字面量场景（assign x = 3'b7;）冒烟输出
   1:15 的同类消息。
 - 手册：Limits and Diagnostics 增加该消息示例；PDF 重建。
+
+* 开发记录（2026-12-14）：include_mode 改为按 include 指令位置生效
+- 问题：用户用例 mod_4.mhdl 中
+  `metahdl include_mode preserve;` → `include "inc.mhdl"` →
+  `metahdl include_mode default;` → `include "inc_1.mhdl"`，
+  生成结果既无 include 行、inc.mhdl 的 function xx 也被内联输出。
+  原因是 include_mode 之前实现为"全模块最后赋值生效"（MVAR），末尾的
+  default 把前面的 preserve 覆盖了。
+- 修正：include_mode 按 EVAR 语义逐 include 指令求值——每条 include 使用
+  其自身源位置处生效的值；default 在该位置恢复 --include-mode 默认。
+  preserved 指令在生成文件顶部重放（仅顶层指令），其拉入的 buffer（含
+  嵌套 include）从输出中抑制；未被 preserve 的 include 内容照常内联。
+- 实现：
+  - frontend IncludeEvent 扩展 owner/buffer：记录所有层级的 include
+    （处理顺序，父先于子）；不再只保留主文件指令。
+  - lower IncludeLayout::Event 同步扩展；EmitContext 以
+    replayIncludes（顶层待重放行）与 suppressedBuffers（抑制 buffer 列表）
+    取代全局 preserveIncludes；includedMember 改为查 buffer 集合。
+  - configureIncludeMode（lower）：按 control.location 的 root buffer offset
+    做 EVAR 求值；嵌套 include 继承父 include 的模式；default →
+    命令行默认。controlText 因无使用者删除。
+  - metahdl_vars：内部类型名 EnumMvar 改回 EnumEvar。
+- 测试：e2e 新增 [include-mode] 用例——preserve/default 混用（inc_a 保留
+  指令且 fa 抑制、inc_b 内联且 fb 输出、宏均展开）；嵌套 include（仅重放
+  outer.vh、fo/fi 均抑制）。先红后绿；用户 mod_4 场景冒烟输出
+  `include "inc.mhdl" + function xx 消失 + x=3'h7。
+- 手册：include_mode 作用域 MVAR→EVAR（两处表 + Macros and Includes 段落
+  与 --include-mode 行），示例改为 preserve→default→再 include；PDF 重建。
+
+* 开发记录（2026-12-14）：审计各控制变量的位置生效语义
+- 逐项核对“按源码位置生效”：
+  - clock/reset：infer 的 net_graph 与 lower 的 effectiveControlName 均按
+    member order/位置求值（CLI 验证两个 ff 分别用 clk_a 与内建 clock）。
+  - relaxedfsm：fsm_check 按 block.order 求值（CLI 验证 strict 报 error、
+    default 后 relaxed 报 warning）。
+  - annotate_macro：MacroAnnotator 按展开调用点 offset 求值。
+  - include_mode：逐 include 指令按自身位置求值（上一记录）。
+  - modname/outfile/portchk/hierachydepth：MVAR，全模块求值、末次赋值生效，
+    与 legacy 手册一致（单一模块结束时消费，位置语义退化为末次赋值）。
+- 发现并修复：exitonwarning/exitonlintwarning 原先按“诊断报告位置”求值，
+  而宽度冲突告警报在声明处（可能早于控制语句），multi-driver 报在首个
+  驱动处——导致中途开关看似不生效。新增 Diagnostic::controlLocation
+  （触发构造位置）：宽度冲突取赋值 LHS 的 token 位置（infer.cpp 固定点与
+  generate 各一处），multi-driver 取同一 buffer 中最后一个驱动位置；
+  driver 在 warningIsFatal/lintWarningIsFatal 时优先用它。
+- 测试（先红后绿）：
+  - metahdl_vars：“exitonwarning follows the triggering assignment, not the
+    declaration”（声明后开启→随后赋值升级为失败；赋值前关闭→不升级）；
+    “exitonlintwarning follows the driver that creates the conflict”
+    （第二个驱动前的开关使 multi-driver 升级）。
+  - CLI 冒烟：两个 assign 之间开启 exitonwarning → 第二条告警升级 rc=1；
+    赋值前关闭 → rc=0。
+- 手册：User Control 的 EVAR 段落补充各变量的求值位置（含 include_mode 逐
+  指令、exit 类按触发构造）；PDF 重建。
+
+* 开发记录（2026-12-14）：preserve include 携带其上方注释
+- 问题：mod_4.mhdl 中 `include 前一行的注释
+  "// include directive are preserved" 未出现在生成的 SV 中。
+  原因：注释是指令 token 的前导 trivia，预处理器随指令一起消费了它；
+  preserve 重放时只写了指令文本（IncludeEvent.text），没有写 trivia。
+- 修复：前端捕获指令 token 的全部前导 trivia，若含行/块注释则去掉开头
+  空白换行后存入 IncludeEvent.leading（否则为空）；IncludeLayout::Event
+  增加 leading；重放时输出 leading + text，下方原有指令行不变。内联模式
+  不受影响（注释 trivia 照旧留在后续 token 前，例如内联进来的内容前）。
+- 测试（先红后绿）：e2e [include-mode] 的 top_split 增加 inc_a 上方注释，
+  断言生成文件包含 "// inc_a is preserved\n`include \"inc_a.mhdl\""；
+  用户 mod_4 场景冒烟输出注释行 + include 行。
+- 手册：Macros and Includes 补充“preserve 时指令上方的注释随指令保留”；
+  PDF 重建。
+
+* 开发记录（2026-12-14）：复盘“用户发现但回归未测出”的缺陷并增补用例
+- 原因归类：
+  1) 用例按实现假设而非用户场景编写：include_mode 初版定为 MVAR 后，所有
+     fixture 都把控制放在 include 之前或 default 置于全部 include 之前，
+     没有 preserve→include→default→include 的混用序列；自洽的错误模型
+     使测试无法暴露“后置 default 覆盖前置 preserve”。
+  2) 控制语句位置偏置：EVAR 用例普遍把控制放在文件顶部/受影响构造之前，
+     缺少“控制之后的构造才受影响、控制之前的构造不回溯”的边界；且
+     exitonwarning 按诊断报告位置求值（宽度冲突报在声明处），中途开关
+     被声明位置遮蔽，需要“控制夹在声明与赋值之间”的场景才能发现。
+  3) 多文件调用缺位：此前所有编译用例只传一个输入文件，跨文件共享预处理
+     会话的行为（宏/`let 可见性）没有任何用例覆盖。
+  4) 断言过弱：include 用例只查指令行/被包含符号是否存在，不比对完整前缀
+     或注释 trivia；没有带注释的 include fixture，注释丢失不影响
+     elaborate，故漏检。
+  5) 诊断类负例仅覆盖既有表达式错误；数值字面量错误（BadBinaryDigit）
+     没有 fixture，文案缺参数也不会使测试失败。
+  6) 缺少“共享会话状态隔离”的反向用例（include_mode 不应跨文件泄漏）。
+- 增补用例（均已通过）：
+  - e2e [include-mode] 新增 "include_mode position boundary and
+    command-line default matrix"：
+    * top_late：include 在控制之前按 CLI 默认内联，之后才 preserve，
+      starts_with 精确断言顺序与前缀；
+    * top_nested_inline：无控制时嵌套 include 全量内联；
+    * m_pres + m_plain 同一次调用：include_mode 不跨文件泄漏；
+    * --include-mode=preserve + default：回到 CLI preserve（两条 include
+      都保留），多行注释块随首条 include 输出（starts_with 比对）。
+  - metahdl_vars：exitonwarning 放在赋值之后不回溯（rc=0）；
+    exitonlintwarning 在两驱动前关闭（rc=0）、两驱动后开启（rc=0）。
+  - lower_ff：ff 位于 clock 控制之前时保持内建 clock（lower 侧不回溯）。
+  - preprocessor_syntax：新增负例 bad_binary_digit_direct.mhdl，锁定直接
+    字面量的精确列号 1:15 与完整文案（10 fixture 通过）。
+- 验证：mhdlc_tests 相关标签 30 cases / 204 assertions 全过；
+  preprocessor-syntax 10/10；全量 ctest 串行 43/43。
+* 开发记录（2026-12-14）：举一反三的系统性测试缺口排查与修复
+- 排查方式：按“实现路径 × 取值形式 × 位置/边界 × 共享会话 × 诊断家族”
+  对 CLI 逐项探测，发现并修复四类真实缺陷：
+  1) 字符串字面量控制值被校验接受但 IR 侧静默失效：addControl 只填
+     IdentifierName/IntegerLiteral 的 text，StringLiteralExpression 的
+     text 为空；lower/net_graph 的 effectiveControlName 也只认
+     IdentifierName。导致 metahdl clock = "clk_a"（手册明确允许）、
+     reset、relaxedfsm = "false"、portchk = "true"、
+     include_mode = "preserve"、annotate_macro = "true" 全都不生效。
+     修复：addControl 记录 StringLiteral 的 valueText；新增
+     controlStringValue/controlIsDefaultReset（把裸 default 关键字重置与
+     带引号 "default" 字面值分开）；两处 effectiveControlName、
+     configureIncludeMode、boolControlAt(Location) 统一用它们。
+  2) preserve 模式 include 内 parameter/localparam 泄漏：inferred.ir.params
+     发射循环未按 suppressedBuffers 过滤（typedef/函数/实例/语句已过滤），
+     生成文件同时重放 include 又输出参数定义。修复：新增
+     includedLocation(SourceLocation, EmitContext)，参数发射跳过被抑制
+     buffer 的声明。
+  3) 同族数值诊断：BadOctalDigit/BadDecimalDigit/BadHexDigit 文案仍只有
+     "expected ... digit"，不带非法字符与常量原文；按 BadBinaryDigit 的
+     方式补齐 diagnostics.txt 与 NumberParser.cpp（含 literalPrefix）。
+  4) preserve include 上方注释遇 CRLF 时把 '\r' 带进生成 SV；前端
+     includeLeadingComments 统一剔除 '\r'。
+- 新增回归用例：
+  - lower_ff：“ff clock and reset controls accept string literal names”、
+    “ff clock and reset default accepts the = spelling”；
+  - infer_control：“string literal boolean values drive relaxedfsm”；
+  - metahdl_vars：“default reset accepts = and quoted default stays
+    literal”、“clock and reset EVARs do not leak across modules”；
+  - e2e [include-mode]：“string literal control values take effect for all
+    consumers”（include_mode/annotate_macro/clock/reset/portchk）、
+    “include_mode preserve suppresses included parameters”、
+    “preserved include replays only active directives and trims CRLF
+    comments”（ifdef 失活 include 不重放、宏展开路径重放为解析后的引号路径、
+    CRLF 注释无 '\r'）；
+  - preprocessor_syntax：新增负例 bad_octal_digit / bad_decimal_digit /
+    bad_hex_digit，锁定精确行列与完整文案（13 fixture）。
+- 仍未覆盖/需决策的边界（已确认行为，供后续参考）：
+  * preserve 重放固定在文件顶部且只重放顶层指令；被包含文件内容若是模块
+    级声明（端口/参数/assign）在下游工具中并不位于模块内，属于既有设计
+    限制；include 文件里写 metahdl 控制仅当扩展名为 .mhdl 时按 MetaHDL
+    方言解析，.vh 中会报成 SV 声明错误；
+  * preserve 指令行尾注释（`include "x" // note）不在指令前导 trivia 中，
+    重放时丢失；被包含 .mhdl 中的 include_mode 控制因只认 root buffer
+    而不生效；
+  * 多数解析/推断诊断仍没有精确行列负例。
+- 手册：Macros and Includes 补充 preserve 不输出参数/函数/实例/语句；
+  User Control 补充标量控制值可写字符串字面量；Limits and Diagnostics
+  更新为二/八/十/十六进制非法位都打印字符与常量原文。
+- 验证：定向用例 [metahdl-vars],[lower][ff],[infer][control],[e2e][compile][include-mode] 46 cases / 310 assertions 全过；preprocessor-syntax 13 fixture 全过（含 3 个新负例）；全量 ctest 串行 43/43（158.04s）；手册 PDF 93 页并同步到 docs/user_manual/metahdl_doc.pdf。
+* 开发记录（2026-12-14）：深度 include 嵌套场景测试
+- 探测：生成 64/300/1000 层 include 链与菱形 include（带 guard）分别跑
+  inline、preserve、混合模式，以及同一编译调用内多条深链；还测试了无
+  guard 的循环 include。结论：300/1000 层 inline 与 64/300 层 preserve
+  均正常；混合模式下 preserve 链只重放顶层指令、inline 链全量输出；
+  循环 include 由 slang 报 `b.vh:1:10: error: exceeded max include depth
+  [ExceededMaxIncludeDepth]`，rc=1 且不生成输出；同一调用内双模块互不
+  影响（0 泄漏）。
+- 新增 e2e 用例：
+  * "deep include nesting keeps inline and preserve modes consistent"
+    （[e2e][compile][include-mode]）：动态在 TempTree 中生成 64 层链
+    di_*/dp_*（每层含 `define、function、typedef、localparam 与下一层
+    include）；top_deep_inline 全量输出（di_f0/di_f63/di_fdeep、typedef
+    di_t63、localparam di_LP63、最深宏展开 64、无 `include）；top_deep_preserve
+    只保留顶层 `` `include "dp_h0.vh" ``（带两行前导注释），所有嵌套函数/
+    typedef/参数/内部注释均不输出，最深宏仍参与编译展开；top_deep_mixed
+    在同一模块内 preserve 链 di 与 inline 链 dp 按 per-directive 模式隔离。
+  * "recursive include reports the include depth limit"（[e2e][compile]）：
+    a.vh <-> b.vh 循环 include 返回失败且不产出 SV。
+- 探测中发现并记录的既有边界：preserve 模式下 include 文件若含模块级
+  声明（wire/assign 等会参与端口推断的成员），推断出的 `output logic ...`
+  端口声明会与重放的 include 重复（属于 preserve 重放在文件顶部、只适合
+  文件作用域内容的已知限制，非本次深度嵌套回归）。
+- 验证：e2e [include-mode] 7 cases/125 assertions 全过；[e2e][compile]
+  27 cases/296 assertions 全过；全量 ctest 串行 43/43（169.44s）。

@@ -315,7 +315,7 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
   }
 
   for (const auto& param : inferred.ir.params) {
-    if (!param.defaultValue)
+    if (!param.defaultValue || includedLocation(param.location, ctx))
       continue;
     if (std::find(handledParams.begin(), handledParams.end(), param.name) !=
         handledParams.end())

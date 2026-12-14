@@ -432,9 +432,15 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
 
     if (diagnostic.severity != infer::Severity::Warning)
       continue;
+    // EVAR controls apply at the construct that triggered the diagnostic (the
+    // assignment for a width conflict), which may differ from where it is
+    // reported (the declaration).
+    const slang::SourceLocation controlLocation =
+        diagnostic.controlLocation.valid() ? diagnostic.controlLocation
+                                           : diagnostic.location;
     const bool lint = MetaHDLVariables::isLintDiagnostic(diagnostic.code);
-    if (variables.warningIsFatal(diagnostic.location) ||
-        (lint && variables.lintWarningIsFatal(diagnostic.location)))
+    if (variables.warningIsFatal(controlLocation) ||
+        (lint && variables.lintWarningIsFatal(controlLocation)))
       fatalWarning_ = true;
   }
 }
@@ -813,7 +819,8 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   includeLayout.root = parsed->rootBuffer().id;
   includeLayout.events.reserve(parsed->includes().size());
   for (const auto& include : parsed->includes())
-    includeLayout.events.push_back({include.offset, include.text});
+    includeLayout.events.push_back({include.offset, include.text, include.leading,
+                                    include.owner, include.buffer});
 
   std::string text;
   try {
