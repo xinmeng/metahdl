@@ -86,6 +86,16 @@ void appendStateCaseItem(std::string& out, const slang::syntax::MetaHDLFSMStateS
   appendTrailingComment(out, trailingComment);
 }
 
+bool userDeclaredSymbol(const EmitContext& ctx, std::string_view name) {
+  const infer::ModuleIR* ir = ctx.module;
+  if (!ir)
+    return false;
+  if (const infer::DeclIR* decl = ir->findDecl(name))
+    return !decl->compilerGenerated;
+  const infer::Scope* scope = ir->moduleScope.get();
+  return scope && (scope->hasParam(name) || scope->hasSubroutine(name));
+}
+
 } // namespace
 
 void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
@@ -108,17 +118,25 @@ void collectFsmDeclarations(const slang::syntax::MetaHDLFSMStatementSyntax& fsm,
       continue;
     const std::string stateName =
         mapGeneratedName(ctx, state->label.valueText());
-    out.push_back(DeclEntry{
-        stateName, stateKeyword + "[" + range + "] " + stateName + " = " +
-                       std::to_string(states) + "'b" + oneHotBits(states, i) + ";"});
-    out.push_back(DeclEntry{"_" + stateName + "_",
-                            indexKeyword + "_" + stateName + "_ = " + std::to_string(i) + ";"});
+    if (!userDeclaredSymbol(ctx, stateName)) {
+      out.push_back(DeclEntry{
+          stateName, stateKeyword + "[" + range + "] " + stateName + " = " +
+                         std::to_string(states) + "'b" + oneHotBits(states, i) + ";"});
+    }
+    const std::string indexName = "_" + stateName + "_";
+    if (!userDeclaredSymbol(ctx, indexName)) {
+      out.push_back(DeclEntry{indexName,
+                              indexKeyword + indexName + " = " +
+                                  std::to_string(i) + ";"});
+    }
   }
 
-  out.push_back(DeclEntry{name + "_cs",
-                          regKeyword + "[" + range + "] " + name + "_cs;"});
-  out.push_back(DeclEntry{name + "_ns",
-                          regKeyword + "[" + range + "] " + name + "_ns;"});
+  const std::string csName = name + "_cs";
+  const std::string nsName = name + "_ns";
+  if (!userDeclaredSymbol(ctx, csName))
+    out.push_back(DeclEntry{csName, regKeyword + "[" + range + "] " + csName + ";"});
+  if (!userDeclaredSymbol(ctx, nsName))
+    out.push_back(DeclEntry{nsName, regKeyword + "[" + range + "] " + nsName + ";"});
 }
 
 void appendFsmBlock(std::string& out, const slang::syntax::MetaHDLFSMStatementSyntax& fsm,

@@ -349,11 +349,26 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+/// True when the module has an arrayed interface port. Verilator (and strict
+/// ANSI-only tools) reject such ports in a non-ANSI port list, so the whole
+/// port list is emitted in ANSI form and the body port declarations are
+/// suppressed.
+bool usesAnsiPorts(const infer::InferredModule& inferred);
+
+/// One ANSI-style port declaration for the module header (without the trailing
+/// semicolon). Shares the exact type/direction rendering with the non-ANSI
+/// port declaration path.
+std::string ansiPortDeclaration(const infer::InferredPort& port, const Options& opt,
+                                const infer::InferredModule& inferred,
+                                const EmitContext& ctx);
+
 /// Appends parameters, port declarations and internal net declarations.
+/// @a ansiPorts suppresses the body port declarations because they are already
+/// part of an ANSI module header.
 void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
                         const slang::syntax::MetaHDLModuleSyntax& unit,
                         const Options& opt, const std::vector<DeclEntry>& extraDecls,
-                        const EmitContext& ctx);
+                        const EmitContext& ctx, bool ansiPorts = false);
 
 /// Shared module emitter used by both public entry points.
 std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,

@@ -181,6 +181,8 @@ bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
       // `metahdl exit;` terminates the compiler run; it is never emitted.
       return true;
     case SyntaxKind::PackageDeclaration:
+    case SyntaxKind::ModuleDeclaration:
+    case SyntaxKind::InterfaceDeclaration:
       // Hoisted to file scope before the module header (I3); never a member.
       return true;
     case SyntaxKind::PackageImportDeclaration:
@@ -216,7 +218,24 @@ bool isSynthesizedMemberImpl(const slang::syntax::MemberSyntax& member,
   }
 }
 
-void appendModuleHeader(std::string& out, const infer::InferredModule& inferred) {
+bool sourceHasWildcardImport(const slang::syntax::MetaHDLModuleSyntax& unit,
+                             std::string_view package, const EmitContext& ctx) {
+  for (const auto* member : unit.members) {
+    if (!member || includedMember(*member, ctx) ||
+        member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
+      continue;
+    auto& decl = member->as<slang::syntax::PackageImportDeclarationSyntax>();
+    for (const auto* item : decl.items) {
+      if (item && item->package.valueText() == package &&
+          item->item.valueText() == "*")
+        return true;
+    }
+  }
+  return false;
+}
+
+void appendModuleHeader(std::string& out, const infer::InferredModule& inferred,
+                        const Options& opt, const EmitContext& ctx, bool ansiPorts) {
   auto ports = orderedPorts(inferred);
   out += "module " + inferred.iface.name;
   if (ports.empty()) {
@@ -226,7 +245,10 @@ void appendModuleHeader(std::string& out, const infer::InferredModule& inferred)
   out += " (\n";
   for (size_t i = 0; i < ports.size(); ++i) {
     out.append(static_cast<size_t>(kModuleIndent), ' ');
-    out += ports[i]->name;
+    if (ansiPorts)
+      out += ansiPortDeclaration(*ports[i], opt, inferred, ctx);
+    else
+      out += ports[i]->name;
     if (i + 1 != ports.size())
       out += ",";
     out += "\n";
@@ -668,6 +690,8 @@ bool consumedMemberKeepsLeadingTrivia(const slang::syntax::MemberSyntax& member)
   using slang::syntax::SyntaxKind;
   switch (member.kind) {
     case SyntaxKind::PackageDeclaration:
+    case SyntaxKind::ModuleDeclaration:
+    case SyntaxKind::InterfaceDeclaration:
     case SyntaxKind::PackageImportDeclaration:
     case SyntaxKind::TimeUnitsDeclaration:
     case SyntaxKind::TypedefDeclaration:
@@ -781,13 +805,18 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     }
     out += '\n';
   }
-  // Packages are file-scope constructs: hoist every top-level package verbatim
-  // above the module so package declarations and their imports are legal
-  // SystemVerilog (I3). The body loop skips them as synthesized members.
+  // Packages, nested modules and nested interfaces are file-scope constructs:
+  // hoist every top-level declaration verbatim above the module so the
+  // generated compilation unit is legal SystemVerilog (I3). The body loop
+  // skips them as synthesized members.
   std::string fileScope;
   for (const auto* member : unit.members) {
-    if (!member || includedMember(*member, ctx) ||
-        member->kind != slang::syntax::SyntaxKind::PackageDeclaration)
+    if (!member || includedMember(*member, ctx))
+      continue;
+    using slang::syntax::SyntaxKind;
+    if (member->kind != SyntaxKind::PackageDeclaration &&
+        member->kind != SyntaxKind::ModuleDeclaration &&
+        member->kind != SyntaxKind::InterfaceDeclaration)
       continue;
     std::string chunk = dialectText(*member, ctx);
     if (fileScope.empty())
@@ -800,6 +829,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     fileScope += '\n';
     out += fileScope;
   }
+
+  const bool ansiPorts = usesAnsiPorts(inferred);
 
   // timeunit/timeprecision must precede every other item in their scope. They
   // belong inside the module (the source construct is a module item), ahead of
@@ -820,7 +851,33 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       timeUnits += '\n';
   }
 
-  appendModuleHeader(out, inferred);
+  // An ANSI port list may name package types, so its imports move to file
+  // scope just before the module header. Non-ANSI modules keep the historical
+  // in-module import placement.
+  if (ansiPorts) {
+    bool anyHeaderImport = false;
+    for (const auto* member : unit.members) {
+      if (!member || includedMember(*member, ctx) ||
+          member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
+        continue;
+      std::string chunk = dialectText(*member, ctx);
+      chunk = std::string(stripLeadingNewlines(chunk));
+      appendChunk(out, chunk, /* firstChunk */ true);
+      if (out.back() != '\n')
+        out += '\n';
+      anyHeaderImport = true;
+    }
+    for (const auto& package : inferred.packageImports) {
+      if (sourceHasWildcardImport(unit, package, ctx))
+        continue;
+      out += "import " + package + "::*;\n";
+      anyHeaderImport = true;
+    }
+    if (anyHeaderImport)
+      appendBlankLine(out);
+  }
+
+  appendModuleHeader(out, inferred, ctx.options, ctx, ansiPorts);
 
   if (!timeUnits.empty()) {
     timeUnits += '\n';
@@ -831,19 +888,21 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
   // section: a port width that references a package localparam must see the
   // import at its point of declaration.
   bool anyImport = false;
-  for (const auto* member : unit.members) {
-    if (!member || includedMember(*member, ctx) ||
-        member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
-      continue;
-    std::string chunk = dialectText(*member, ctx);
-    chunk = std::string(stripLeadingNewlines(chunk));
-    appendChunk(out, chunk, /* firstChunk */ true);
-    if (out.back() != '\n')
-      out += '\n';
-    anyImport = true;
+  if (!ansiPorts) {
+    for (const auto* member : unit.members) {
+      if (!member || includedMember(*member, ctx) ||
+          member->kind != slang::syntax::SyntaxKind::PackageImportDeclaration)
+        continue;
+      std::string chunk = dialectText(*member, ctx);
+      chunk = std::string(stripLeadingNewlines(chunk));
+      appendChunk(out, chunk, /* firstChunk */ true);
+      if (out.back() != '\n')
+        out += '\n';
+      anyImport = true;
+    }
+    if (anyImport)
+      appendBlankLine(out);
   }
-  if (anyImport)
-    appendBlankLine(out);
   // The header is synthesized; the declaration section is anchored to file
   // line 1 so every following synthesized block has a deterministic origin.
   appendLineDirective(out, ctx, unit.getFirstToken().location(), 1);
@@ -861,7 +920,8 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
     collectFsmDeclarations(member->as<slang::syntax::MetaHDLFSMStatementSyntax>(),
                            extraDecls, ctx);
   }
-  appendDeclarations(out, inferred, unit, ctx.options, extraDecls, ctx);
+  appendDeclarations(out, inferred, unit, ctx.options, extraDecls, ctx,
+                     ansiPorts);
 
   const std::vector<std::string> instanceNames = instanceOutputNames(inferred);
 

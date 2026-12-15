@@ -1385,15 +1385,12 @@ void recordContextualShapeEvidence(const LhsSelection& lhsSelection,
 
 /// Collects the packed-dimension bounds implied by one select chain.
 ///
-/// Undeclared bases with at least two selects merge one lower-bound fact per
-/// selected dimension. A standalone bit-select keeps its legacy
-/// self-determined width, because it does not establish a packed shape on its
-/// own (an assignment gives single bit-selects a required shape through
-/// recordContextualShapeEvidence). A standalone part-select does establish a
-/// lower bound: `net[31:24]` proves the base has at least 32 bits, exactly like
-/// the same select inside a longer chain. The callback receives the lexical
-/// scope from the net-graph walker, so a local variable that shadows a module
-/// name is never mistaken for an implicit net.
+/// Undeclared bases merge one lower-bound fact per selected dimension. A
+/// standalone bit-select establishes the bound `index + 1` (a net read at
+/// `flags[3]` must be at least 4 bits wide), and a standalone part-select
+/// likewise proves the base covers its highest index. The callback receives
+/// the lexical scope from the net-graph walker, so a local variable that
+/// shadows a module name is never mistaken for an implicit net.
 void collectSelectChainEvidence(const ExpressionSyntax& expr, const Scope& scope,
                                 std::map<std::string, InferredShapeState>& bases,
                                 std::set<std::string>* declaredBases,
@@ -1406,7 +1403,6 @@ void collectSelectChainEvidence(const ExpressionSyntax& expr, const Scope& scope
   if (selects.empty())
     return;
   const NameClass kind = scope.resolve(*baseName);
-  bool declaredBase = false;
   if (kind != NameClass::Unknown) {
     if (kind == NameClass::ModuleSignal || kind == NameClass::Local) {
       bool checked = false;
@@ -1430,7 +1426,6 @@ void collectSelectChainEvidence(const ExpressionSyntax& expr, const Scope& scope
           declared->explicitWidths->contains(*baseName);
       if (widthLocked || kind == NameClass::Local)
         return;
-      declaredBase = true;
       // A rangeless declaration is widened by its uses but never pinned by
       // them: assignments may still make it wider.
       if (declaredBases)
@@ -1441,13 +1436,6 @@ void collectSelectChainEvidence(const ExpressionSyntax& expr, const Scope& scope
     }
   }
   const bool singleSelect = selects.size() == 1;
-  // A single select on an implicit net only contributes when it is a
-  // part-select: a standalone `net[i]` must not freeze a net that an instance
-  // port or another use sizes. A rangeless declaration is already known to
-  // exist, so even a bit select widens it.
-  if (!declaredBase && singleSelect &&
-      (!selects.front()->selector || !isPartSelect(*selects.front()->selector)))
-    return;
 
   ShapeRequirement required;
   size_t unresolvedDimension = 0;
@@ -3744,6 +3732,22 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         continue;
       width = WidthExpr::constant(1);
     }
+  }
+
+  // A select-derived net that finishes one bit wide still needs a packed
+  // dimension so a select such as `b[0]` stays legal in strict tools such as
+  // Verilator. Run after the width fixed point so instance/assignment widths
+  // can still widen the net first.
+  for (const auto& [name, state] : selectEvidence) {
+    (void)state;
+    if (inferredShapes.contains(name) || inferredShapeTexts.contains(name) ||
+        declaredSelectBases.contains(name))
+      continue;
+    const auto widthIt = widths.find(name);
+    if (widthIt == widths.end() || !widthIt->second.isConstant() ||
+        widthIt->second.value != 1)
+      continue;
+    inferredShapeTexts.emplace(name, "0:0");
   }
 
   // A symbolic max join has no SystemVerilog range syntax. Report it instead

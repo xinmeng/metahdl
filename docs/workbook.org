@@ -4038,3 +4038,65 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 - 手册：`docs/user_manual/org/metahdl_doc.org` 更新显式数组实例/端口保留
   源参数表达式、索引越界检查说明（Interfaces 与 Known Limitations）；
   重建并同步 `docs/user_manual/metahdl_doc.pdf`（99 页）。
+* 开发记录（2026-12-15）：全量回归 Verilator 编译固化与宽度/接口行为修复
+- 任务：全量回归所有测试套件，确保编译器生成的 SV 全部通过 Verilator
+  编译检查，并把该规则固化进回归脚本；同时把
+  `realproj/dwc/mhdl/infer_if_implicit_2.mhdl` 加入 DWC 回归，忽略本地
+  手册构建脚手架文件。
+- 代码修复（`mhdlc/`）：
+  * `src/infer/infer.cpp`：未声明 net 的独立 bit-select 现在贡献
+    `index + 1` 的下界（如 `flags[3]` -> 4 bit / `[3:0]`），part-select
+    同理；在宽度不动点完成后，对最终宽度为 1 的 select-derived 未声明 net
+    补 `[0:0]` packed 维度，避免生成 scalar 后再被 `[0]` 选择（Verilator
+    报 Illegal bit or array select）；实例/赋值宽度仍先参与拓宽
+    (`rciep_poison`/`rciep_trans` 的 `poison_data` 保持 `[7:0]`)。
+  * `include/mhdlc/lower/lower_internal.hh`、`src/lower/decl_emit.cpp`、
+    `src/lower/lower.cpp`：模块含数组 interface 端口时整个端口列表改用
+    ANSI 形式，头类型所需 package import 提升到文件作用域，模块体不再重复
+    端口声明；嵌套 module/interface 声明与 package 一样提升到生成文件作用域。
+  * `src/lower/lower_fsm.cpp`：源码已声明与 FSM 生成名同名的符号
+    （状态常量、`_STATE_`、`<fsm>_cs/_ns`）时以用户声明为准，跳过合成声明。
+- 测试基础设施（`tests/slang-mhdlc/`）：
+  * 新增共享 `verilator_lint.sh`：`verilator --lint-only --sv -Wno-fatal`，
+    依赖先于生成文件、转发 `VERILATOR_LINT_ARGS`，为 ANSI interface 端口
+    自动生成合成父模块；所有功能回归 runner 均调用它（golden、autogen、
+    svug、e2e-basic、driver、perf、dwc、real-mhdl、top-integration、
+    security-smmu、4 个 preprocessor 套件），Verilog-2001 输出同样检查；
+    `wx-compare` 只做 wx 逻辑对比，其语料输出由 security/real/dwc 套件检查。
+  * DWC 套件：新增 `lint_stubs.sv`（外部 DWC package/interface 最小
+    Verilator 替身）与 `lint_generated_sv`，对 `top_pcie.sv`、
+    `top_pcie_rules.sv` 与 7 个正例推断 top 共 9 个输出做 lint
+    (`-Wno-MODMISSING`)；`dwc_slang_elaborate.cpp` 递归 generate/实例数组
+    检查；新增 `infer_if_implicit_2.mhdl` 回归（参数化 interface 数组 +
+    generate 循环 `.b_tlpo(b_tlpo[i])` + ANSI 推断端口），并补充 ANSI
+    header 断言。
+  * 语料 manifest 在 Verilator gate 下刷新：real-mhdl 61 ok / 14 error
+    （3 个新通过，4 个错误码更新），top-integration 32 ok / 18 error，
+    security-smmu 33 ok / 8 error；修复测试副本中导致 rawcode/缺端口生成
+    非法 SV 的 fixture（`pex16_int_ctrl` 去 rawcode 标记、`pcie_mini_ela_wrap`
+    补 `lti_clk`/`lti_rst_n_sync`、`smmu_wrap` EDT 端口移出 rawcode、
+    `rciep_queue_shifter` `CTRL_WDITH` 拼写）。
+  * autogen/svug fixture 针对 Verilator 限制调整并保留语法覆盖：移除
+    `case matches`/`expect`/`tran` 等 Verilator 拒绝的生成路径（保留在
+    Catch2 fidelity 用例），`b_port_default` 用 `always_comb`，SVUG
+    `c10_dowhile`/`c01_flow` 改用 `always_ff`，`c06_mpexpr_if` 预切片，
+    `c08_config_cfg.sv` 分离 config 声明；新增 `lower_fidelity_test.cpp`
+    透传用例。autogen 97 passed / 0 skipped + 8 Verilog 子集；svug
+    71 PASS / 11 SKIP，71/71 Verilator 通过；golden 42/42（含原
+    Verilator skip 的 `interface_propagate_array` 改由合成父模块检查通过；
+    `array_1` 期望按 1-bit packed `[0:0]` 更新）。
+  * 单测：`infer_width_test.cpp` 更新/新增 standalone bit-select 与 index 0
+    `[0:0]` 用例；`[infer][width]` 68 cases / 880 assertions 通过。
+  * `compare_wx/expected_logic.tsv`：宽度推断修复后
+    `smmu_ela_wrap.mhdl`、`smmu_wrap_mini.mhdl` 从 `DIFF` 改善为 `OK`。
+  * README 同步：autogen、svug、dwc、top_integration、real、security_smmu
+    更新 Verilator 规则、断言、fixture 说明和当前基线。
+- 文档：`docs/user_manual/org/metahdl_doc.org` 更新 Declarations
+  （bit-select 宽度规则及 `[0:0]`）、Packages（嵌套 module/interface 提升）、
+  FSM（用户声明优先）、Interfaces（数组 interface 端口 ANSI 输出与 import
+  提升）；重建并同步 `docs/user_manual/metahdl_doc.pdf`（99 页）。
+  本地手册构建脚手架文件（`docs/user_manual/org/{Makefile,Makefile.local,
+  metahdl_doc.pdf,metahdl_doc.tex.bak,notes}`）加入 `.gitignore`。
+- 验证：全量串行 `ctest --test-dir build --output-on-failure` 44/44 通过
+  （226.26 s，日志 `/tmp/ctest_verilator_final2.log`）；所有生成 SV 的
+  Verilator gate 生效且通过。

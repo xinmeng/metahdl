@@ -284,24 +284,45 @@ void appendTypeParameters(std::string& out, const infer::InferredModule& inferre
 
 } // namespace
 
+bool usesAnsiPorts(const infer::InferredModule& inferred) {
+  for (const auto* port : orderedPorts(inferred)) {
+    if (port->info.dir == mhdlc::PortDir::Interface &&
+        !port->info.arrayDimExpr.empty())
+      return true;
+  }
+  return false;
+}
+
+std::string ansiPortDeclaration(const infer::InferredPort& port, const Options& opt,
+                                const infer::InferredModule& inferred,
+                                const EmitContext& ctx) {
+  std::string text = portDeclaration(port, opt, inferred, ctx);
+  if (!text.empty() && text.back() == ';')
+    text.pop_back();
+  return text;
+}
+
 void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
                         const slang::syntax::MetaHDLModuleSyntax& unit,
                         const Options& opt, const std::vector<DeclEntry>& extraDecls,
-                        const EmitContext& ctx) {
+                        const EmitContext& ctx, bool ansiPorts) {
   // Packages that typed ports/signals depend on are imported before any
   // declaration that names their types. Inference provides them sorted and
-  // deduplicated.
+  // deduplicated. ANSI headers emit their imports at file scope before the
+  // module declaration so the header's port types can see them.
   bool anyImport = false;
-  for (const auto& package : inferred.packageImports) {
-    // An explicit source `import pkg::*;` is hoisted above this section; do
-    // not duplicate it. A specific-item import still needs the wildcard.
-    if (hasWildcardImport(unit, package, ctx))
-      continue;
-    appendLine(out, kBodyIndent, "import " + package + "::*;");
-    anyImport = true;
+  if (!ansiPorts) {
+    for (const auto& package : inferred.packageImports) {
+      // An explicit source `import pkg::*;` is hoisted above this section; do
+      // not duplicate it. A specific-item import still needs the wildcard.
+      if (hasWildcardImport(unit, package, ctx))
+        continue;
+      appendLine(out, kBodyIndent, "import " + package + "::*;");
+      anyImport = true;
+    }
+    if (anyImport)
+      appendBlankLine(out);
   }
-  if (anyImport)
-    appendBlankLine(out);
 
   // Parameters and localparams, in declaration order.
   bool anyParameter = false;
@@ -369,7 +390,7 @@ void appendDeclarations(std::string& out, const infer::InferredModule& inferred,
 
   // Port declarations: one global alphabetical list shared with the header.
   auto ports = orderedPorts(inferred);
-  if (!ports.empty()) {
+  if (!ports.empty() && !ansiPorts) {
     for (const auto* port : ports)
       appendLine(out, kBodyIndent, portDeclaration(*port, opt, inferred, ctx));
     appendBlankLine(out);

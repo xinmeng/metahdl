@@ -186,6 +186,14 @@ Declarations are optional and constrain inference.  A declared signal
 keeps the declared direction, type and width; a signal that is never
 declared gets its direction from how it is used (read, written or
 both) and its width from the expressions connected to it.
+A net that is never declared is sized from the selects applied to it.  A
+standalone bit-select such as ~flags[3]~ establishes at least four bits
+(the highest selected index is 3), and a part-select such as
+~data[31:24]~ establishes the highest selected index plus one.  The
+single bit-select rule applies to plain selects too (not only part-selects),
+so downstream indexing such as ~flags[3]~ never sees a one-bit net.  A net
+selected only at index 0 is emitted as a one-bit packed vector ~[0:0]~
+rather than a scalar so the select stays legal in strict tools.
 Automatic declarations make most RTL code shorter, while explicit
 declarations document intent and are required for port validation.
 
@@ -330,7 +338,8 @@ output [WIDTH-1:0]  data;
 
 ** Packages
 A ~package ... endpackage~ declaration in the body is copied to the
-generated file before the module, and ~import pkg::*;~ and
+generated file before the module, as are top-level ~module~ and
+~interface~ declarations embedded in the source; ~import pkg::*;~ and
 ~import pkg::item;~ statements are accepted.  Imported ~localparam~
 constants fold into declaration ranges, parameter values and traced
 instance widths; an ambiguous wildcard name stays unbound.  A
@@ -485,6 +494,10 @@ state registers manually.  The manual sequential block must follow the
 ~fsm_nc~ block, because the state signals appear after the block.  The
 ~relaxedfsm~ EVAR selects whether dead or unreachable states are
 warnings (the default) or errors.
+If the source itself declares a symbol with one of the synthesized names
+(a state constant, an ~_STATE_~ index, or ~<fsm>_cs~/~<fsm>_ns~), the user
+declaration takes precedence and the compiler omits its synthesized
+declaration for that name.
 
 #+caption: Generated state machine
 #+begin_src verilog -n
@@ -861,14 +874,21 @@ loop bound that cannot be folded statically is left to downstream
 elaboration rather than guessed.
 
 A module may also declare its own interface port directly with a
-non-ANSI interface port declaration: ~bus_if.slave_mp bus;~, with an
+non-ANSI-style source declaration: ~bus_if.slave_mp bus;~, with an
 optional unpacked array dimension after the name (for example
-~bus[7:0]~).  The port is emitted in the module header and declaration
-section.  It can be connected to a child interface port by explicit
-name or through the default same-name rule; the child port's interface
-type, modport and folded array dimension are validated against the
-declaration (mismatches report ~mhdl::infer.interface-type-mismatch~,
-~mhdl::infer.modport-mismatch~ or
+~bus[7:0]~).  In the generated SystemVerilog a scalar interface port is
+listed in the non-ANSI module header and declared in the declaration
+section.  When the module has any arrayed interface port, the entire port
+list is emitted in ANSI form in the module header instead (for example
+~bus_if.slave_mp bus [7:0]~ in the header); the separate body port
+declarations are omitted, and package imports needed by header port types
+are moved to file scope above the module.  This ANSI form is accepted by
+strict tools such as Verilator, which reject arrayed interface ports in a
+non-ANSI port list.  The port can be connected to a child interface port
+by explicit name or through the default same-name rule; the child port's
+interface type, modport and folded array dimension are validated against
+the declaration (mismatches report
+~mhdl::infer.interface-type-mismatch~, ~mhdl::infer.modport-mismatch~ or
 ~mhdl::infer.interface-port-conflict~).  When such a port is used only
 for instance port connections and is not assigned or driven through
 ~assign~ or ~always~, it is a pass-through port of the enclosing
