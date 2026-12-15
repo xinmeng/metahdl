@@ -268,6 +268,33 @@ precede the member (~frames[i].hdr.len~).  The reference contributes
 the packed width of the selected member, so it sizes the logic it
 feeds exactly like a plain net.
 
+An unpacked struct or union is accepted with the warning
+~mhdl::infer.unpacked-type~, which recommends declaring the type as
+packed.  Width inference follows the packed rules: a struct is the sum
+of its member widths and a union is as wide as its widest member,
+including nested records and repeated declarator names.  The type has
+no packed layout, however, so a whole-object assignment only accepts
+another value of the same unpacked type.  A packed-style value
+(~'0~, a literal, a cast, a concatenation or an assignment pattern),
+a compound or increment operator, or a packed select on an unpacked
+value is rejected with ~mhdl::infer.unpacked-assignment~; member
+assignment remains legal.  Packed dimensions on an unpacked type are
+rejected with ~mhdl::infer.unsupported-decl-width~.
+
+#+caption: Unpacked struct whole copy and member assignment
+#+begin_src verilog -n
+typedef struct {
+  logic [7:0] hdr;
+  logic [7:0] body;
+} frame_t;
+
+input  frame_t di;
+output frame_t dout;
+
+assign dout      = di;       // same unpacked type: allowed
+assign dout.hdr  = di.hdr;   // member assignment: allowed
+#+end_src
+
 Member widths are resolved from the type layout recorded in the
 module database: nested named and inline struct, union and enum
 members and package-scoped types all contribute.  The base signal
@@ -575,8 +602,14 @@ search path (~-mb~, ~-ib~ and ~-I~), so directions and widths are
 known and connection widths are traced into the wrapper.
 
 An instance may be an array, with one or more dimensions; the array
-form is preserved in the generated source.  Interface instances are
-declared and connected explicitly:
+form is preserved in the generated source.  An instance array supports
+explicit ~.port(actual)~ connections (including an empty ~.port()~).
+MetaHDL connection rules (prefix, suffix or regex), dotless or bare
+connection items and implicit default expansion inside an instance
+array are rejected with ~mhdl::lower.instance-array~ and produce no
+output; expand such an array into scalar instances or spell every
+connection explicitly.  Interface instances are declared and connected
+explicitly:
 
 #+caption: Instance arrays and interfaces
 #+begin_src verilog -n
@@ -992,6 +1025,12 @@ declarations.  mhdl members, including declarations, instances,
 ff/fsm blocks and nested generate constructs, may appear inside a
 generate block.
 
+An ~ff~ or ~fsm~ block inside a generate construct resolves the
+~clock~, ~reset~ and ~relaxedfsm~ controls at the generate construct's
+own source position.  A ~metahdl~ control written after the construct
+does not apply retroactively to blocks inside it; it only affects
+constructs and module-level blocks that follow it.
+
 A generate loop is part of the language semantics, not a textual macro
 loop.  The compiler keeps the loop and the genvar symbolic and emits
 them verbatim: the header ~for (genvar lane = 0; ...) begin : g_lane~
@@ -1405,7 +1444,12 @@ the module.  In ~preserve~ mode the generated file keeps one
 directly above the directive are kept with it, and constructs parsed
 from the included buffers (parameters, typedefs, functions, instances
 and statements) are not printed again; macros and typedefs from those
-files are still visible to the compiler itself.
+files are still visible to the compiler itself.  A preserved include
+may contain parameters, typedefs, functions, instances and statements,
+but module port, net, variable and ~nonport~ declarations are rejected
+with ~mhdl::lower.preserved-include~ and no output is produced, because
+replaying the directive at file scope would duplicate the declarations
+lowering synthesizes into the module.
 The mode applies per directive (EVAR semantics): each include uses the
 value in effect at its own source position, so a later
 ~metahdl include_mode inline;~ or ~metahdl include_mode default;~ only
@@ -1577,6 +1621,22 @@ expanded.  ~\::~ is the escaped literal ~::~ and never concatenates.
 Adjacent text is also pasted when a macro expansion touches an
 identifier and the result is a single token.
 
+The double backtick ~``~ is the explicit lexer-boundary paste: it marks
+the end of one expanded token and the start of the next, pasting them
+into a single identifier.  This lets a prefix, a macro expansion and a
+suffix concatenate into one name, as in ~i_`A``_i~:
+
+#+caption: Lexer-boundary paste with ``
+#+begin_src verilog -n
+`define A 3
+
+assign i_`A``_i = 1;       // assign i_3_i = 1;
+#+end_src
+
+Here the prefix ~i_~ and the expansion of ~`A~ form ~i_3~, and ~``~
+ends that expanded token before the suffix ~_i~ starts, so the result
+is the single identifier ~i_3_i~.
+
 #+caption: Concatenating an expansion with `::
 #+begin_src verilog -n
 `let idx = 1
@@ -1637,7 +1697,9 @@ uses the ~include_mode~ value in effect at the directive, and
 ~exitonwarning~ / ~exitonlintwarning~ use the construct that causes the
 diagnostic (the assignment for a width conflict, the latest driver for
 a multi-driver lint) even when the message is reported on an earlier
-declaration.
+declaration.  An ~ff~ or ~fsm~ block inside a generate construct uses
+the generate construct's own source position, so a later ~metahdl~
+control does not apply retroactively to it.
 
 ** Variable List
 Following is the complete list of all compiler variables can be assigned
@@ -1652,7 +1714,7 @@ restores its compiler default value.
 | Name              | Scope | Type          | Default        | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 |-------------------+-------+---------------+----------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | modname           | MVAR  | string        | Base file name | Set the generated module name. Often used with preprocessor to distinguish modules with different configurations.                                                                                                                                                                                                                                                                                                                                                        |
-| outfile           | MVAR  | string        | Base file name | Set the generated Synthesizable file base name. Often used with preprocessor to distinguish module definition files with different configurations.                                                                                                                                                                                                                                                                                                                       |
+| outfile           | MVAR  | string        | Base file name | Set the generated Synthesizable file base name (a file name without path components; absolute paths or path separators fail with ~mhdl::driver.outfile~). Often used with preprocessor to distinguish module definition files with different configurations.                                                                                                                                                                                   |
 | portchk           | MVAR  | boolean       | false          | Enable/Disable port validation for module.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | hierachydepth     | MVAR  | postitive int | 300            | Maximum level of module instantiation.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | clock             | EVAR  | string        | clock          | Default clock name used for ~ff-endff~ and ~fsm-endfsm~                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -1744,7 +1806,9 @@ Compiler mode is the default.  It requires a MetaHDL base directory
 inputs as IP modules.  Design-analysis mode is selected by the literal
 first argument ~design-analysis-mode~; it replaces the process with
 ~<python> -m slang_mhdlc_py~ and passes every remaining argument
-through.
+through.  Compiler-only type rules, including the unpacked
+struct/union warning and assignment restrictions, do not apply in
+design-analysis mode.
 
 ** Compiler Mode
 The compiler mode command line is:
@@ -1772,9 +1836,13 @@ with `` `include `` and guard the contents with `` `ifndef ``.
 
 Generated files are written under the ~-o~ directory (default the
 current directory), mirroring the source directory structure below
-~-mb~.  The output file name comes from the source file name; the
-module name inside the generated file comes from the ~modname~ control
-variable or the file base name.  Comments and blank lines preceding a
+~-mb~.  The output file name comes from the source file name or the
+~outfile~ control variable; the module name inside the generated file
+comes from the ~modname~ control variable or the file base name.  The
+~outfile~ value must be a file name without path components: an
+absolute path, a name containing ~/~ or ~\~, or the names ~.~ or ~..~
+fails compilation with ~mhdl::driver.outfile~ and writes no file outside
+the ~-o~ directory.  Comments and blank lines preceding a
 declaration or a consumed compiler command are preserved in the
 generated code at the construct's source position, even when the
 declaration itself is synthesized in the declaration section.  Comments
@@ -2031,6 +2099,12 @@ it pass through without the usual inference and validation guarantees.
   width evidence and is not checked, and interfaces whose bodies the
   header parser cannot model (no recorded signal table) skip the
   member and direction checks.
+- An interface signal declared with an unpacked struct or union type
+  participates in typed inference and follows the unpacked assignment
+  rules.  Declarator unpacked dimensions of an interface signal are
+  not tracked in the header metadata, so a select such as
+  ~bus.sig[0]~ is treated as a packed select on an unpacked value and
+  rejected.
 - An explicit modport actual in an instance connection (for example
   ~.try_port(t.sendmode)~) is rejected with
   ~mhdl::infer.unresolved-interface~; the actual must be an interface
@@ -2062,6 +2136,10 @@ it pass through without the usual inference and validation guarantees.
 - The Verilog-2001 output cannot represent interface ports.  A module
   with interface ports fails compilation in that mode with
   ~mhdl::verilog-unsupported~; use the SystemVerilog output instead.
+- Typed declarations, including unpacked struct and union typedefs and
+  ports, are rejected in Verilog-2001 mode by the existing
+  typed-declaration guard with ~mhdl::verilog-unsupported~ and no
+  output is produced; use the SystemVerilog output instead.
 
 ** IP Base Files
 - For files found through ~-ib~ the compiler parses module and
@@ -2081,9 +2159,15 @@ it pass through without the usual inference and validation guarantees.
   port, so the generated module shadows the enum literal and a
   downstream compiler reports a ~Redefinition~ warning.  Use a cast or
   a qualified label instead.
-- An unpacked structure used as a module port, or declared by a
-  module-body typedef, is rejected with
-  ~mhdl::infer.unknown-type~; packed structures are supported.
+- Unpacked struct and union declarations, ports, aliases and nested
+  layouts are accepted with the warning ~mhdl::infer.unpacked-type~;
+  width inference follows the packed rules.  Because the type has no
+  packed layout, packed-style whole-object assignment, compound and
+  increment operators, packed selects, casts and typed assignment
+  patterns are rejected with ~mhdl::infer.unpacked-assignment~ or
+  ~mhdl::infer.m2-unsupported~.  Packed dimensions on an unpacked type
+  are rejected with ~mhdl::infer.unsupported-decl-width~.  Use a packed
+  struct or union when the value must be treated as one bit vector.
 - A packed union nested inside a packed structure is rejected by the
   parser (~ExpectedDeclarator~); standalone packed unions are
   supported.

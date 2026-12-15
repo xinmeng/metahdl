@@ -36,6 +36,16 @@ struct IbTypeMemberInfo {
   IbTypeKind typeKind = IbTypeKind::Unknown;
   /// Layout of an inline nested struct/union member type (empty otherwise).
   std::vector<IbTypeMemberInfo> members;
+  /// True when the member type is an unpacked struct/union (or an alias of
+  /// one). The width uses the packed rules, but the member has no packed
+  /// layout, so packed-style selects and whole assignments stay rejected.
+  bool unpacked = false;
+  /// Canonical identity of the member's type: a non-alias typedef is its own
+  /// identity, an alias resolves to its ultimate base, and an inline record
+  /// uses an identity relative to its owning type (`outer.field`). Empty when
+  /// the member is a plain packed vector (not a named/inline record type).
+  std::string canonicalName;
+  std::string canonicalPackage;
 
   bool operator==(const IbTypeMemberInfo&) const = default;
 };
@@ -52,6 +62,17 @@ struct IbTypeInfo {
   int64_t baseWidth = 0;
   /// Packed struct/union member layout in source order.
   std::vector<IbTypeMemberInfo> members;
+  /// True when the typedef is an unpacked struct/union (or an alias of one).
+  /// Widths follow the packed rules; packed layout assumptions stay rejected.
+  bool unpacked = false;
+  /// Canonical type identity: a non-alias typedef is its own identity, an
+  /// alias resolves to its ultimate base typedef's identity. Source spelling
+  /// stays in @c name / @c package for emission and diagnostics.
+  std::string canonicalName;
+  std::string canonicalPackage;
+  /// True when this type was declared with packed dimensions/selectors on an
+  /// unpacked struct/union (invalid SystemVerilog; consumers fail closed).
+  bool packedSelectorsOnUnpacked = false;
 };
 
 struct ParamInfo {
@@ -73,6 +94,19 @@ struct IbInterfaceSignal {
   /// True when the packed width cannot be reduced (parameterized or complex
   /// type). Such a member is still a known signal for existence checks.
   bool widthUnknown = true;
+  /// Type metadata for a named or inline struct/union/enum signal: inference
+  /// validates unpacked-type restrictions and warns once on the underlying
+  /// unpacked type.
+  bool isTyped = false;
+  std::string typeName;
+  std::string typePackage;
+  IbTypeKind typeKind = IbTypeKind::Unknown;
+  bool unpacked = false;
+  std::string canonicalName;
+  std::string canonicalPackage;
+  /// Member layout of a named/inline struct/union signal.
+  std::vector<IbTypeMemberInfo> members;
+  bool packedSelectorsOnUnpacked = false;
 
   bool operator==(const IbInterfaceSignal&) const = default;
 };
@@ -124,6 +158,17 @@ struct PortInfo {
   std::string typeName;    // typedef name; empty for inline types
   std::string typePackage; // package owning typeName
   IbTypeKind typeKind = IbTypeKind::Unknown;
+  /// True when a typed port's type is an unpacked struct/union (or an alias).
+  bool typeUnpacked = false;
+  /// Canonical identity of a typed port's type (alias chains resolved, inline
+  /// records carry a unique identity).
+  std::string typeCanonicalName;
+  std::string typeCanonicalPackage;
+  /// Member layout of a named/inline struct/union port type.
+  std::vector<IbTypeMemberInfo> members;
+  /// True when the port declaration applied packed dimensions/selectors to an
+  /// unpacked struct/union type (invalid SystemVerilog; fail closed).
+  bool packedSelectorsOnUnpacked = false;
   /// Unpacked/declarator range inner text after the port name, without the
   /// outer brackets: `P_TLPEL_COUNT_PER_Q-1:0`, `N:0`. Multiple simple
   /// dimensions are joined by `][` (`3:0][7:0`), the same convention as

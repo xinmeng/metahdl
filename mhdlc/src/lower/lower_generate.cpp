@@ -176,6 +176,38 @@ std::string localDeclarationText(const infer::InferredSignal& signal,
       location});
 }
 
+/// Number of module-body traversal orders consumed by one member in
+/// buildModuleIR: ordinary members consume one, while an explicit
+/// `generate ... endgenerate` region recurses into its nested members.
+size_t moduleMemberOrderSpan(const MemberSyntax& member) {
+  if (member.kind != SyntaxKind::GenerateRegion)
+    return 1;
+  size_t span = 1;
+  for (const auto* nested : member.as<GenerateRegionSyntax>().members) {
+    if (nested)
+      span += moduleMemberOrderSpan(*nested);
+  }
+  return span;
+}
+
+/// Returns the [begin, end) module-body order range occupied by @a node. The
+/// generated ff/fsm controls inside the construct must stay before @a end so a
+/// later module-level `metahdl` control cannot apply retroactively.
+std::pair<size_t, size_t> generateConstructOrderRange(
+    const infer::ModuleIR& ir, const infer::GenerateNodeIR& node) {
+  size_t next = 0;
+  for (const auto& member : ir.body) {
+    if (!member.syntax)
+      continue;
+    const size_t begin = next;
+    const size_t span = moduleMemberOrderSpan(*member.syntax);
+    if (member.node == &node)
+      return {begin, begin + span};
+    next += span;
+  }
+  return {0, 1};
+}
+
 } // namespace
 
 std::string mapGeneratedName(const EmitContext& ctx, std::string_view name) {
@@ -283,14 +315,20 @@ struct GenerateEmitter::Impl {
   const infer::InferredModule& inferred;
   EmitContext base;
   size_t cursor = 0;
-  /// Source-order base for ff/fsm EVAR lookup; generated blocks sort after
-  /// every module control, matching A2's local block order.
-  size_t orderBase = 1;
+  /// Module-body order range of the top-level generate construct currently
+  /// being emitted. Nested members clamp inside this range so later module
+  /// controls never apply retroactively.
+  size_t constructOrder = 0;
+  size_t constructEnd = 1;
 
   Impl(const infer::InferredModule& module, const EmitContext& ctx) :
-      inferred(module), base(ctx) {
-    for (const auto& control : inferred.ir.controls)
-      orderBase = std::max(orderBase, control.order + 1);
+      inferred(module), base(ctx) {}
+
+  size_t generatedBlockOrder(size_t memberIndex) const {
+    const size_t candidate = constructOrder + memberIndex;
+    if (constructEnd <= constructOrder)
+      return constructOrder;
+    return std::min(candidate, constructEnd - 1);
   }
 
   EmitContext withSubst(const infer::GenerateSubst& subst) const {
@@ -743,7 +781,7 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
           appendLineDirective(body, ctx, member.syntax->getFirstToken().location());
           appendFfBlock(body,
                         member.syntax->as<MetaHDLFFStatementSyntax>(),
-                        inferred.ir, orderBase + member.index, ctx, indent);
+                        inferred.ir, generatedBlockOrder(member.index), ctx, indent);
           out += body;
           return;
         }
@@ -755,7 +793,7 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
           appendLineDirective(body, ctx, member.syntax->getFirstToken().location());
           appendFsmBlock(body,
                          member.syntax->as<MetaHDLFSMStatementSyntax>(),
-                         inferred.ir, orderBase + member.index, ctx, indent);
+                         inferred.ir, generatedBlockOrder(member.index), ctx, indent);
           out += body;
           return;
         }
@@ -792,6 +830,15 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
       if (isInstanceArray(*instance)) {
         // Instance arrays keep their source form; inference already resolved
         // the connections and inferred enclosing ports.
+        if (instanceArrayRequiresScalarExpansion(*instance)) {
+          throw LowerError(Diagnostic{
+              "mhdl::lower.instance-array",
+              "instance array '" + instanceOutputName(*entry, *instance, ctx) +
+                  "' uses MetaHDL connection rules or implicit defaults; "
+                  "expand it into scalar instances or use explicit "
+                  ".port(actual) connections",
+              member.syntax->getFirstToken().location()});
+        }
         appendMember(out, *member.syntax, indent, ctx);
         return;
       }
@@ -833,6 +880,11 @@ GenerateEmitter::GenerateEmitter(const infer::InferredModule& inferred,
 GenerateEmitter::~GenerateEmitter() = default;
 
 std::string GenerateEmitter::emit(const infer::GenerateNodeIR& node) {
+  const auto [constructOrder, constructEnd] =
+      generateConstructOrderRange(impl_->inferred.ir, node);
+  impl_->constructOrder = constructOrder;
+  impl_->constructEnd = constructEnd;
+
   if (const auto gap = infer::findGenerateGap(node)) {
     const slang::SourceLocation location =
         gap->member ? gap->member->getFirstToken().location()

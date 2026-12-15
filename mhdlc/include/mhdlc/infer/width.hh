@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -140,6 +142,14 @@ struct WidthConstraint {
   /// Lexical scope the right-hand side and the target names belong to. Null
   /// means the module scope.
   const Scope* scope = nullptr;
+  /// Procedure-local declarations visible when the assignment was recorded.
+  /// The map outlives the walker and is used to build a persistent evaluation
+  /// scope for the width fixed point.
+  struct LocalTypeRef {
+    const slang::syntax::DataTypeSyntax* type = nullptr;
+    size_t unpackedDims = 0;
+  };
+  std::map<std::string, LocalTypeRef> localTypes;
   slang::SourceLocation location;
 };
 
@@ -232,6 +242,41 @@ void resolveLocalTypedefs(Scope& moduleScope, std::vector<Diagnostic>& diagnosti
 /// Resolved metadata of module-body typedef @a name visible from @a scope, or
 /// nullptr when @a name is not a local typedef.
 const IbTypeInfo* findLocalTypeInfo(const Scope& scope, std::string_view name);
+
+/// Complete descriptor of one declaration type resolved in a lexical scope.
+///
+/// Mirrors the metadata of an IB typedef so assignment validation can inspect
+/// both named typedefs (local or package) and inline struct/union records:
+/// width, member layout, unpacked flag and canonical identity. Source spelling
+/// stays in @c typeName / @c typePackage for diagnostics and emission.
+struct TypeDescriptor {
+  bool isTyped = false;
+  /// False when a named type could not be resolved (unknown/missing).
+  bool resolved = false;
+  std::string typeName;
+  std::string typePackage;
+  IbTypeKind kind = IbTypeKind::Unknown;
+  int64_t width = 0;
+  bool widthUnknown = true;
+  std::vector<IbTypeMemberInfo> members;
+  bool unpacked = false;
+  std::string canonicalName;
+  std::string canonicalPackage;
+  /// True when packed dimensions/selectors are applied to an unpacked type.
+  bool packedSelectorsOnUnpacked = false;
+};
+
+/// Resolves @a type as declared in @a scope. Named types consult the local
+/// typedef table and the scope's width lookup (ModuleDB); inline struct/union
+/// types are described with the packed width rules, member unpacked flags and
+/// a unique inline identity. Unknown types yield @c resolved false; no
+/// diagnostics are emitted.
+TypeDescriptor describeDeclaredType(const slang::syntax::DataTypeSyntax& type,
+                                    const Scope& scope);
+
+/// Deterministic identity of an anonymous (inline) type syntax node. Two uses
+/// of the same declaration share it; separate anonymous declarations differ.
+std::string inlineTypeIdentity(const slang::syntax::SyntaxNode& node);
 
 /// True when M1 cannot infer a width for @a type: struct/union/enum and
 /// non-integer keyword types without a packed layout, plus any type with a

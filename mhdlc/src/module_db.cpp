@@ -18,7 +18,10 @@ bool sameType(const IbTypeInfo& a, const IbTypeInfo& b) {
   return a.package == b.package && a.widthExpr == b.widthExpr &&
          a.widthUnknown == b.widthUnknown && a.kind == b.kind &&
          a.width == b.width && a.baseWidth == b.baseWidth &&
-         a.members == b.members;
+         a.members == b.members && a.unpacked == b.unpacked &&
+         a.canonicalName == b.canonicalName &&
+         a.canonicalPackage == b.canonicalPackage &&
+         a.packedSelectorsOnUnpacked == b.packedSelectorsOnUnpacked;
 }
 
 bool sameInterface(const IbInterfaceInfo& a, const IbInterfaceInfo& b) {

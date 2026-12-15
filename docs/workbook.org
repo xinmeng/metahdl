@@ -22,7 +22,7 @@
 - vendored 源码已建立 cache + lock + patch 更新机制：`scripts/vendor.py`，
   9 个仓库已初始化并通过 `check`，本地改动固化在 `vendor/patches/`。
 - 已为 slang 驱动增加宏展开注解选项，可输出带调用点原文注释的预处理文件。
-- 参数 override 报告、真实模块分析器、netlist 序列化 Python 绑定仍是待办。
+- 参数 override 报告与真实模块分析器仍是待办；netlist 序列化 Python 绑定已完成。
 
 * 目录与构建（2026-12-13 重构后）
 
@@ -369,8 +369,8 @@ PYTHONPATH=<stage>/pyroot:<build>/bindings/python:<build>/_deps/slang-build/bind
   4. `AnalysisManager.analyze()`
   5. `Compilation.unfreeze()`
   6. `NetlistGraph.build()`
-- 已绑定查询：get_drivers、get_comb_fan_in/out、get_sensitivity、get_constant_drivers、find_nodes(_regex)、PathFinder。
-- 未绑定：NetlistSerializer（保存/加载）、NetlistDiagnostics、DOT 输出、CLI 报表格式化、统计。
+- 已绑定查询与序列化：get_drivers、get_comb_fan_in/out、get_sensitivity、get_constant_drivers、find_nodes(_regex)、PathFinder、NetlistSerializer（保存/加载，见 slang-mhdlc-py 一节）。
+- 仍未绑定：NetlistDiagnostics、DOT 输出、CLI 报表格式化、统计（继续使用 CLI 或上层 Python 查询）。
 - 因此可以做到“分析能力等价”，但不是开箱即用的 CLI 全功能等价。
 
 ** slang-netlist 与 pyslang 的共用与差异
@@ -629,95 +629,306 @@ AnnotateMacros = 1 << 5
 * 待办事项
 
 ** 分析器
-- [ ] 用真实模块分析替换 `placeholder_result()`。
-- [ ] 在“一次 elaborate”与“逐模块重新 elaborate”之间选定架构；优先一次导出模块级产物或使用 netlist save/load。
-- [ ] 增加分析结果版本号与失效策略（分析器逻辑、RTL、依赖变化）。
+1. [ ] 用真实模块分析替换 `placeholder_result()`。
+2. [X] 在“一次 elaborate”与“逐模块重新 elaborate”之间选定架构；优先一次导出模块级产物或使用 netlist save/load。（已实现为 `slang_mhdlc_py` 单进程一次 build 常驻查询；`--load-netlist` 经 `NetlistSerializer` 反序列化。）
+3. [X] 增加分析结果版本号与失效策略（分析器逻辑、RTL、依赖变化）。（schema/meta 与结果行记录 `analyzer_version`；Makefile 依赖 `analyze_module.py`、`schema.sql`、依赖 CSV 及 RTL/传递 include，已验证增量重跑。）
 
 ** 参数与宏
-- [ ] 新增 `report_params.py`：实例参数有效值 + isOverridden + 聚合统计。
-- [ ] 如需 override 表达式原文，解析实例语法节点，而非 ParameterSymbol。
-- [ ] 评估头文件依赖导致的 416 模块重建是否可接受；可选 `--no-include-closure`。
+1. [ ] 新增 `report_params.py`：实例参数有效值 + isOverridden + 聚合统计。（`slang_mhdlc_py params` 已提供单实例 effective value/is_overridden；独立脚本与聚合统计未实现。）
+2. [ ] 如需 override 表达式原文，解析实例语法节点，而非 ParameterSymbol。（当前 `params` 只读 ParameterSymbol，不返回表达式原文。）
+3. [X] 评估头文件依赖导致的 416 模块重建是否可接受；可选 `--no-include-closure`。（已评估：传递 include 依赖真实存在，416 模块重建语义正确、可接受；可选开关未实现。）
 
 ** 编译器
-- [ ] regex connrule 性能回归：用 `tests/slang-mhdlc/top_integration/mhdl/95P`
-  中 `pcie*.mhdl`、`cmn700_ptwrp.mhdl` 等大量 `s/pattern/replacement/` 规则
-  测试编译性能，统计规则数/连接数、wall time 与峰值内存，确认没有
-  “规则数 × 连接数”异常退化，并补充可重复的基准或阈值检查。
-- [X] 核对 IEEE 1800-2017 对单独文件 package 可见性的规定（§3.12.1
-  compilation units、§26.1–26.3 packages）：
-  - modules、primitives、programs、interfaces、packages 在所有 compilation
-    unit 中可见，但 package 内的声明仍需 `import` 或 `pkg::name` 才能引用；
-    “package 写在同一编译命令里”不等于成员全局可见。
-  - “The compilation of a package shall precede the compilation of scopes
-    in which the package is imported”，导入方先编译/先出现时不保证可见。
-  - `$unit`（compilation-unit scope）中、package 外的声明只在所属
-    compilation unit 内可见；若工具把全部文件当作一个 compilation unit，
-    则按该 unit 内的声明顺序可见，否则跨文件不可见。include 进来的内容
-    属于 include 它的文件所在的 compilation unit。
-  - 当前 slang-mhdlc 逐 `.mhdl` 文件推断，`collectPackageConstants` 只看
-    当前文件的 package，因此跨文件 `import` 的常量不参与折叠，只报
-    `mhdl::infer.unresolved-decl-width` 并在生成 SV 中保留原文（`~/tmp/
-    private/pkgvis` 已用 package 先/后两种顺序验证，行为一致）。
-- [X] 补跨文件 package 支持与测试：driver 按文件列表顺序累积成功编译文件的
-  package 常量表，后续文件通过 `import` 或 `pkg::NAME` 折叠；包在后时保持
-  `mhdl::infer.unresolved-decl-width`，与 IEEE 编译顺序规则一致。导入方
-  package 未 import 时成员不可见、限定引用可解析、同文件 package 仍优先。
-  `.mhdl` 隐式模块把文件级声明都视作模块成员，因此 `$unit` 没有独立的
-  compilation-unit scope 可测，测试覆盖见 `driver/run_test.sh` 的
-  `sep_import/sep_qualified/sep_noimport/sep_late` 与
-  `[infer][params][package]`。测试目录重组后归入 `parameter/`。
-- [ ] 符号上升范围（`[0:W-1]`）的声明宽度：内部宽度目前沿用下降假设
-  （`2-W`），仅边界检查使用折叠后的 span；补 max/min 宽度表达式后统一。
-- [ ] generate pass-through 分支中的 `metahdl` 命令原样泄漏到输出：常量
-  `if`/`case` 分支体只含普通 SV/rawcode 成员时整块 pass-through，
-  `metahdl message/exit/control` 文本被写进生成文件且不执行；激活分支则
-  报 `mhdl::infer.generate-unsupported`。已记入手册 Known Limitations
-  “Compiler Commands”；考虑在 generate 分析阶段统一拒绝命令。
-- [ ] compare_wx 已知差异收敛：3 个 `ifdef RTL_ASSERTION_ON` 内 assertion
-  代码、1 个 unpacked 数组声明写法（见 `expected_logic.tsv`）。
+1. [X] regex connrule 性能回归：用 `tests/slang-mhdlc/top_integration/mhdl/95P`
+    中 `pcie*.mhdl`、`cmn700_ptwrp.mhdl` 等大量 `s/pattern/replacement/` 规则
+    测试编译性能，统计规则数/连接数、wall time 与峰值内存，确认没有
+    “规则数 × 连接数”异常退化，并补充可重复的基准或阈值检查。
+    （已由 `tests/slang-mhdlc/realproj/perf/run_test.sh` 固化基准与阈值：`regex-compiles ≤ rules`、wall/RSS 上限，见 2026-12-12 R6 记录。）
+2. [X] 核对 IEEE 1800-2017 对单独文件 package 可见性的规定（§3.12.1
+    compilation units、§26.1–26.3 packages）：
+    - modules、primitives、programs、interfaces、packages 在所有 compilation
+      unit 中可见，但 package 内的声明仍需 `import` 或 `pkg::name` 才能引用；
+      “package 写在同一编译命令里”不等于成员全局可见。
+    - “The compilation of a package shall precede the compilation of scopes
+      in which the package is imported”，导入方先编译/先出现时不保证可见。
+    - `$unit`（compilation-unit scope）中、package 外的声明只在所属
+      compilation unit 内可见；若工具把全部文件当作一个 compilation unit，
+      则按该 unit 内的声明顺序可见，否则跨文件不可见。include 进来的内容
+      属于 include 它的文件所在的 compilation unit。
+    - 当前 slang-mhdlc 逐 `.mhdl` 文件推断，`collectPackageConstants` 只看
+      当前文件的 package，因此跨文件 `import` 的常量不参与折叠，只报
+      `mhdl::infer.unresolved-decl-width` 并在生成 SV 中保留原文（`~/tmp/
+      private/pkgvis` 已用 package 先/后两种顺序验证，行为一致）。
+3. [X] 补跨文件 package 支持与测试：driver 按文件列表顺序累积成功编译文件的
+    package 常量表，后续文件通过 `import` 或 `pkg::NAME` 折叠；包在后时保持
+    `mhdl::infer.unresolved-decl-width`，与 IEEE 编译顺序规则一致。导入方
+    package 未 import 时成员不可见、限定引用可解析、同文件 package 仍优先。
+    `.mhdl` 隐式模块把文件级声明都视作模块成员，因此 `$unit` 没有独立的
+    compilation-unit scope 可测，测试覆盖见 `driver/run_test.sh` 的
+    `sep_import/sep_qualified/sep_noimport/sep_late` 与
+    `[infer][params][package]`。测试目录重组后归入 `parameter/`。
+4. [ ] 符号上升范围（`[0:W-1]`）的声明宽度：内部宽度目前沿用下降假设
+    （`2-W`），仅边界检查使用折叠后的 span；补 max/min 宽度表达式后统一。
+5. [ ] generate pass-through 分支中的 `metahdl` 命令原样泄漏到输出：常量
+    `if`/`case` 分支体只含普通 SV/rawcode 成员时整块 pass-through，
+    `metahdl message/exit/control` 文本被写进生成文件且不执行；激活分支则
+    报 `mhdl::infer.generate-unsupported`。已记入手册 Known Limitations
+    “Compiler Commands”；考虑在 generate 分析阶段统一拒绝命令。
+6. [ ] compare_wx 已知差异收敛：3 个 `ifdef RTL_ASSERTION_ON` 内 assertion
+    代码、1 个 unpacked 数组声明写法（见 `expected_logic.tsv`）。
+
+** 编译器：全面 Review 发现的问题（2026-12-15）
+
+前端、推断、Lowering、测试/文档四路独立 Review 的结论。先记录待办，
+再按 superpowers 计划实施：
+
+1. [X] deferred 依赖解析顺序 bug：top 先例化 `xmod` 后例化 `dep`，
+    `dep.sv` 同时定义 `xmod`/`dep` 时，第一轮无法找到的 `xmod` 被放进
+    deferred 列表，后续加载 `dep.sv` 后未复查 `knownModules_`，误报
+    `mhdl::driver.missing-module`；调整顺序后可复现通过。
+    （已修复：`mhdlc/src/driver.cpp` 的 deferred 循环把
+    `knownModules_.contains(dependency.moduleName)` 视为已满足；driver 回归
+    `defer_x_first`/`defer_dep_first` 两种调用顺序均通过并过 Verilator。
+    残留 minor：后续命令行 `.mhdl` 文件 `modname != 文件 stem` 的 deferred
+    查找仍可能失败，见下方开发记录。）
+2. [X] `metahdl outfile` 未限制路径：`outfile "../escape"` 或绝对路径可
+    把生成文件写到 `-o` 目录之外。需要拒绝路径分量/绝对路径或强制
+    展平在输出目录内，并补 driver 回归。
+    （已修复：`Compiler::writeOutput` 在拼接路径前用 `isSafeOutfileName`
+    拒绝绝对路径、`/`、`\`、`.`/`..`，报 `mhdl::driver.outfile` 且不写
+    文件；driver `outfile_escape` 回归与手工边界用例通过。诊断暂无
+    directive 源位置。）
+3. [X] 过程局部宽度丢失：`always` 内 `logic [7:0] temp; y = temp | b;`
+    时 RHS 在模块 scope 求值，local 侧 Unknown 被 `max` 吞掉，`y` 被推成
+    4 bit。需保留 block scope 或持久化 local 宽度，并补 oracle/mixed RHS
+    用例。
+    （已修复：`WidthConstraint::localTypes` 与持久 constraint scope 保留
+    过程局部类型/宽度，并覆盖 generate 体局部变量；Catch2
+    `[infer][width][locals]` 与 `[infer][generate]` 局部宽度回归通过。）
+4. [X] local/package 同名 unpacked 类型被误判同类型：local
+    `frame_t` 与 `frame_pkg::frame_t` canonical package 为空时按“缺省
+    包匹配任意包”处理，整体拷贝/连接无类型诊断。需要 namespace local
+    canonical identity 并要求 package 精确匹配。
+    （已修复：unpacked 本地类型 canonical identity 命名空间为
+    `module:<module>::<name>`，package typedef 保持精确 `canonicalPackage`；
+    `sameUnpackedValueType`/`sameTypeState` 要求类型身份匹配；Catch2
+    `[infer][direction][unpacked][negative]` 与 `[identity]` 回归通过。
+    packed typedef 原有 local-shadow 兼容规则不变。）
+5. [X] 实例数组 + MetaHDL 连接规则原样输出：`moda u[1:0] (pfx_ +);`
+    等生成非法 SV/漏连接。需要拒绝或展开规则，并加 golden 负例。
+    （已修复：`instanceArrayRequiresScalarExpansion` 在模块与
+    generated-instance lowering 拒绝规则/dotless/bare/implicit default，
+    报 `mhdl::lower.instance-array` 且无输出；显式 `.port(actual)`/`.port()`
+    保持原有输出；golden `instance_array_rules` 与 Catch2
+    `[lower][inst][array]` 通过。）
+6. [X] `include_mode preserve` 端口/信号重复发射：被 preserve 的 include
+    原样回放，同时端口/nonport 又被合成，导致重复/非法声明。需要
+    `includedLocation` 过滤或明确拒绝，并加 golden 用例。
+    （已修复：`validatePreservedIncludes` 在输出前拒绝被 preserve include
+    中的 port/net/variable/nonport，报 `mhdl::lower.preserved-include` 且无
+    输出；Catch2 `[e2e][compile][include][negative]` 覆盖
+    input/wire/logic/force input/nonport 与嵌套 include，原参数/typedef/
+    函数/实例/语句过滤保留。）
+7. [X] generate 内 ff/fsm 被 later EVAR 反向影响：`orderBase` 取所有
+    control 的最大值，导致 generate 内 ff 使用其后才声明的 clock。
+    需按 generate 构造源序 clamp。
+    （已修复：`lower_generate.cpp` 以 generate 构造在模块体中的源区间
+    clamp `constructOrder`，`infer/generate.cpp` 同步计算，保证推断端口与
+    生成 always_ff/fsm 一致；Catch2 `[lower][generate][control]` 覆盖 loop
+    前后控制、reset 及 fsm 共 6 个用例通过。）
+8. [X] regex 连接规则非法时报错刷屏：同一 BadRule/regex 每个连接一条。
+    需要按 rule 去重。
+    （已修复：`net_graph.cpp` 在连接循环前按
+    `RegexRuleStatus::BadRule`/`BadRegex` 报一次错误，并按每模块规则文本
+    集合去重；定位改为规则 token；Catch2
+    `invalid regex rule reports one diagnostic per rule` 验证 8 个连接只报
+    1 条、两条非法规则报 2 条。）
+9. [X] 测试/文档同步：workbook 开发记录与 TODO 状态、`mhdlc/README.md`
+    26 个过滤组/49 个 golden case、autogen unpacked 正例与
+    coverage_audit S6、`-verilog` unpacked 负例、用户手册 outfile/
+    include/instance-array 行为说明；补充 Token Concatenation 章的
+    `` `` `` lexer 边界拼接说明（`i_`A``_i` -> `i_3_i`）。
+    （2026-12-15：文档与测试同步完成；全量串行 ctest 44/44 通过，
+    日志 `/tmp/ctest_comprehensive_review_final.log`。golden 为 49 条
+    manifest：44 个逐字节快照 + 5 个 `@error` 负例。）
+10. [X] DWC x16 全 module 声明裁剪对比回归：对 x16 DWC 下每个 module
+    生成一个 mhdl 版本，去掉端口声明与变量声明，保留参数、package 与
+    全部内部逻辑；逐 module 编译并与原始 DWC module 对比，分析差异是
+    工具 bug 还是声明裁剪过多导致。要求覆盖每个 module，纳入回归
+    runner/ctest，并输出逐 module 差异报告。
+    （2026-12-15 完成：新增 `tests/slang-mhdlc/realproj/dwc/x16_strip/`
+    的 `dwc_strip_module generate|normalize`、`classify.py`（按声明名区分
+    MISSING_DECL_USED / MISSING_DECL_UNUSED / DECL_TYPE_DIFF /
+    EXTRA_DECL，保留 BODY_DIFF、MODULE_MISMATCH、COMPILE_FAIL；
+    `classify_test.py` 12/12 通过）与 `run_test.sh`；覆盖
+    `DWC_pcie_ctl.local.f` 的 543 个 `.sv` / 540 个 module，540/540 个
+    module 都有报告行，0 generation failure、0 duplicate name。ctest
+    `dwc-x16-strip` 已注册（TIMEOUT 1200、SKIP_RETURN_CODE 4）。基线：
+    compile ok 219 / compile fail 321（rc=1 262、rc=139 SIGSEGV 59）；
+    MATCH 0、MISSING_DECL_UNUSED 22–23、MISSING_DECL_USED 133–134
+    （4 个 NUL/non-ASCII 损坏模块导致两分类在运行间互换 1 行，总和恒为
+    156）、DECL_TYPE_DIFF 61、EXTRA_DECL 0、BODY_DIFF 2、
+    MODULE_MISMATCH 0、COMPILE_FAIL 321。根因分类与缺陷 TODO 见下节；
+    全量串行 ctest 45/45 通过。）
+
+** 编译器：DWC x16 声明裁剪回归暴露的缺陷（2026-12-15）
+
+来源：`tests/slang-mhdlc/realproj/dwc/x16_strip/report.tsv`（540 module、
+543 个 `.sv`；基线见上）。按 Task 4 Step 5 的根因分类：
+`MISSING_DECL_USED`、`DECL_TYPE_DIFF`、`EXTRA_DECL`、`BODY_DIFF` 与带
+used identifier 的 `COMPILE_FAIL` 为编译器缺陷；`COMPILE_FAIL` 因缺
+依赖 module 为语料/生成器限制；`MISSING_DECL_UNUSED` 且 identifier 确实
+不在剩余 body 为 over-deletion；`MODULE_MISMATCH` 为 0。逐项转成待办：
+
+1. [ ] 生成 SV 的 `localparam`/`parameter` 类型文本混入 NUL/非 ASCII
+   字节（4 个 module：`pex16_cdm_rasdes_ec_ramcont`、
+   `pex16_DWC_pcie_amba_client_cpl_dword_algn`、
+   `pex16_DWC_pcie_ctl_bcm48_sv`、`pex16_serdes_pipe_rx_128b130b_decode`）。
+   例 `pex16_serdes_pipe_rx_128b130b_decode.sv:32-33` 的 `localparam`
+   类型位置是 `M-J&M-nM-IM-'_JM-4^A^@...` 堆垃圾，生成的 `.mhdl` 输入
+   干净；normalize 产生垃圾 PARAM/空 BODY，使分类在
+   MISSING_DECL_UNUSED/MISSING_DECL_USED 间随运行翻转 1 行（22/134 与
+   23/133，总和恒为 156）。期望：输出合法 SV 且字节确定。最小复现：
+   `mhdlc -mb mhdl -ib "$DWC_SRC" -o sv
+   mhdl/pex16_serdes_pipe_rx_128b130b_decode.mhdl` 后检查生成 SV 第 32–33
+   行。
+2. [ ] `mhdlc` 对 59 个 module 以 SIGSEGV（rc=139）崩溃：35 个日志无
+   error 诊断，24 个先打印诊断后崩溃（unknown-port 7、missing-module 7、
+   generate-bounds-unresolved 7、mda-shape-unresolved 3）。例
+   `pex16_DW_sbc`（`log/pex16_DW_sbc.log` 仅 `Segmentation fault: 11`）。
+   期望：不崩溃并给出可操作诊断。
+3. [ ] 声明类型文本/宽度推断不一致：`DECL_TYPE_DIFF` 首分类 61 行；
+   排除 4 个损坏 module 后，205/215 个编译成功 module 至少有一个 port
+   类型差异，共 3478 个 port type diff（PARAM 0）。分类：隐式/wire/reg
+   到 logic 文本 2150（172 module）、丢失 packed 维度 936（158）、
+   packed 维度文本不同 268（91）、用户定义类型被扁平化为 logic 49
+   （25）、interface/用户定义 port 扁平化 23（10）、新增 packed 维度 47
+   （14）、方向改变 5（3）。例 `pex16_xmlh_pipe` 原
+   `txdata input[(NL*NB*8)-1:0]txdata` 生成 `inputlogictxdata`（维度
+   丢失），`pex16_DWC_pcie_ctl_bcm46_a` 原
+   `datain input[WIDTH-1:0]datain` 生成 `inputlogicdatain`。
+4. [ ] 缺声明但生成 body 仍使用（`MISSING_DECL_USED` 非损坏 133 行，
+   另有 6 行因 normalize 拼接 token 被词边界漏判为 UNUSED，共 139
+   行）：其中 103 行首个缺声明被生成器降为内部 `logic` 声明而非 port
+   （101 行 `MISSING_DECL_USED` + 2 行漏判；例
+   `pex16_DWC_pcie_ctl_bcm46_a` 的 `fixdata` 生成
+   `logic [WIDTH-1:0] fixdata;`），其余 36 行在生成 SV 中使用但完全未
+   声明（32 + 4 行漏判；例 `pex16_DWC_pcie_ctl_bcmmod48` 的 `data_in`、
+   `pex16_DWC_pcie_ctl_bcm86` 的 `diag_n`、
+   `pex16_DWC_pcie_ctl_bcmmod51` 的 `parked` 仅 `assign parked = ...;`）。
+   另 `pex16_xmlh_pipe` 的 `ltssm_lpbk_slave_lut` 在生成 SV 中只剩重命名
+   端口 `ltssm_lpbk_slave_lut_i` 与注释（无真实使用），属单独的
+   重命名/丢弃缺陷，不计入本条的 used 行。期望：stripped 声明被推断为
+   正确方向/宽度的 port 或至少声明，不能悬空引用。
+5. [ ] `EXTRA_DECL`/`BODY_DIFF`/额外声明：首分类 `EXTRA_DECL` 0 行，
+   但 117 个非损坏编译成功 module 共多出 788 个 port 声明（例
+   `dout_r`、`en_int`、`mem`、`i`），作为次分类与缺声明/类型差异共存；
+   `BODY_DIFF` 2 行：`pex16_serdes_pipe_tx_8b10b_subencode` 生成多出
+   `logic en_40;`，`pex16_DWC_pcie_ltim_gc_lc_fifo_wr_logic` 的
+   `r_ctag0_count` 宽度由 `[P_CTAG_COUNTER_WIDTH-1:0]` 变为裸 `logic`
+   （另有 3 个 missing body item、1 个 extra body item）。期望：不多发
+   声明、不改写/丢弃原声明。
+6. [ ] 非崩溃、首错非 missing-module 的 `COMPILE_FAIL`（rc=1 共 197 行）：
+   `mhdl::infer.unknown-port` 77（例 `pex16_cdm_cfg_reg` 依赖
+   `pex16_cdm_pm_reg` 无 port `cfg_upd_pmcsr`）、
+   `generate-bounds-unresolved` 60、`mda-shape-unresolved` 40、
+   `unresolved-width` 9、`unknown-type` 7（例
+   `pex16_DWC_pcie_amba_mstr_cpl_ctl_luts` 的 local typedef 引用未知
+   `P_DATA_TYPE`）、`ExpectedIdentifier` 3（`pex16_cxs_rx_top` 等使用
+   `.*` named connection）、`generate-cross-block-reference` 1。期望：
+   逐项定位并缩小为可推断/可诊断场景。
+7. [ ] 缺依赖 module/interface（语料/生成器限制，非编译器缺陷）：95
+   行编译日志含 `mhdl::driver.missing-module`（83 行 rc=1、12 行
+   rc=139；共 55 个不同名字）。主因 `.svh` 中 interface 未进 `.sv`
+   文件列表（例 `pex16_DW_sbc_cdc_sync_if.svh`），以及交付源码树中不
+   存在 `cdc_synczr_rst`（69 次）、`hj_nand2`（33 次）、`DW_minmax`
+   （9 次）。期望：生成/驱动流程解析 `.svh` 中的 interface 定义，或在
+   报告中显式排除外部 vendor primitive。
+8. [ ] 测试工具分类限制：`strip_module normalize` 把 token 无分隔拼接
+   （如 `assignparked=1'b0`），`classify.py` 的 `identifier_in_body`
+   词边界搜索因此把 6 行真 `MISSING_DECL_USED` 判成
+   `MISSING_DECL_UNUSED`（例 `pex16_DWC_pcie_ctl_bcmmod51` 的
+   `parked`、`pex16_DWC_pcie_ctl_bcm55` 的 `granted`）。期望：normalize
+   保留 token 边界或在分类时检查原始生成 SV，并补回归。
+
+根因结论：`MISSING_DECL_UNUSED` 中 13 行为 identifier 确实不在剩余
+body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
+`core_rst_n`、`pex16_DWC_pcie_axi_gm_mcb_arb` 的 `clk`/`rstn`；
+`pex16_xmlh_pipe` 的 `ltssm_lpbk_slave_lut` 仅剩重命名端口
+`ltssm_lpbk_slave_lut_i` 与注释，属单独的重命名/丢弃缺陷而非 used），
+不是编译器缺陷；3–4 行为 NUL/non-ASCII 损坏导致的分类噪声；6 行见
+第 8 条。`MODULE_MISMATCH` 0 行。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
 来源：`tests/slang-mhdlc/syntax/svug/` 的 11 个 SKIP（README skip register
 有最小复现、指南页码与替代覆盖）。逐项转成待办：
 
-- [ ] 未限定 enum 标号在表达式中被当作网提升为输入端口
-  （`input logic GREEN`），生成模块遮蔽 enum 字面量，elaboration 报
-  `[Redefinition]`。用例 `c01_enum_literals`（Table 1 p.16）。期望：
-  枚举字面量按 enum 上下文解析，不产生端口。
-- [ ] `always_ff` 多事件控制原样输出，生成 SV 违反 IEEE 1800-2017
-  9.2.2.4，slang 报 `[AlwaysFFEventControl]`。用例
-  `c05_ff_multiple_events`（Ch.5 p.109）。期望：与 `always` 同语义的
-  合法化（拆进程或保留 `always`）并保持寄存器语义。
-- [ ] 显式 modport 实际参数 `.try_port(t.sendmode)` 被拒绝
-  `[mhdl::infer.unresolved-interface]`（只接受简单实例名）。用例
-  `c06_modport_select`（Ch.6 pp.131、138）。期望：实际参数可为
-  `inst.modport`，按所选 modport 校验成员方向。
-- [ ] interface 自身端口在实例连接时被静默丢弃：生成
-  `iface inst();` 无诊断。用例 `c06_iface_instance_ports`
-  （Ch.6 p.148）。期望：保留实参连接（`inst(.clock(clock), ...)`）或
-  至少给出明确 unsupported 诊断。
-- [ ] module body 的 unpacked struct 类型（含作为模块端口）报
-  `[mhdl::infer.unknown-type]`。用例 `c08_unpacked_struct`
-  （Ch.8 pp.178、187）。期望：支持 unpacked struct 声明与端口。
-- [ ] module 自身端口上的 parameter type 报
-  `[mhdl::infer.unknown-type]`。用例 `c08_parameter_type_ports`
-  （Ch.8 p.184）。期望：数据类型参数用于本模块端口类型。
-- [ ] 变量索引的 unpacked MDA 端口报
-  `[mhdl::infer.mda-shape-unresolved]`。用例 `c08_mda_variable_index`
-  （Ch.8 p.192）。期望：循环变量索引下形状可证明或给出更精确提示。
-- [ ] packed union 嵌套在 struct 内被 parser 拒绝
-  `[ExpectedDeclarator]`。用例 `c08_union_in_struct`（Ch.8 p.190）。
-  期望：支持嵌套 union 布局（IB 类型表与宽度推断同步）。
-- [ ] 未预定义 `SYNTHESIS`（及 `VERILOG_*`）宏，条件分支走 else，
-  无诊断。用例 `c08_predefined_synthesis`（Ch.1 pp.47-48）。期望：按
-  目标 SV 版本预定义（或提供等价 `-D` 约定并文档化）。
-- [ ] 未预定义 `SYSTEMVERILOG` 宏。用例
-  `c08_predefined_systemverilog`（Ch.8 p.205）。期望：同上。
-- [ ] 声明内 pragma 注释被丢弃（`// synopsys enum` 行注释与
-  `/* synopsys enum colors */` 行内块注释均丢失；statement/case-header
-  形式保留）。用例 `c09_pragma_inline`（Ch.9 pp.221、223）。期望：
-  parameter/声明位置也保留 pragma 注释。
+1. [ ] 未限定 enum 标号在表达式中被当作网提升为输入端口
+    （`input logic GREEN`），生成模块遮蔽 enum 字面量，elaboration 报
+    `[Redefinition]`。用例 `c01_enum_literals`（Table 1 p.16）。期望：
+    枚举字面量按 enum 上下文解析，不产生端口。
+2. [ ] `always_ff` 多事件控制原样输出，生成 SV 违反 IEEE 1800-2017
+    9.2.2.4，slang 报 `[AlwaysFFEventControl]`。用例
+    `c05_ff_multiple_events`（Ch.5 p.109）。期望：与 `always` 同语义的
+    合法化（拆进程或保留 `always`）并保持寄存器语义。
+3. [ ] 显式 modport 实际参数 `.try_port(t.sendmode)` 被拒绝
+    `[mhdl::infer.unresolved-interface]`（只接受简单实例名）。用例
+    `c06_modport_select`（Ch.6 pp.131、138）。期望：实际参数可为
+    `inst.modport`，按所选 modport 校验成员方向。
+4. [ ] interface 自身端口在实例连接时被静默丢弃：生成
+    `iface inst();` 无诊断。用例 `c06_iface_instance_ports`
+    （Ch.6 p.148）。期望：保留实参连接（`inst(.clock(clock), ...)`）或
+    至少给出明确 unsupported 诊断。
+5. [X] module body 的 unpacked struct/union 类型（含作为模块端口）报
+    `[mhdl::infer.unknown-type]`。用例 `c08_unpacked_struct`
+    （Ch.8 pp.178、187）。期望：支持 unpacked struct/union 声明、
+    端口推断与自动互连，宽度按 packed 同规则（struct 成员求和、union
+    取最宽成员）；不对 unpacked 类型假设布局，禁止以 packed 方式整体
+    赋值（如 `'0`）；遇到时发出 warning 建议改为 packed；规则只作用于
+    mhdl 编译，不影响 design analysis mode。
+    计划（2026-12-15）：
+    - 类型元数据增加 unpacked 标记（`IbTypeInfo`/`IbTypeMemberInfo`、
+      `PortInfo`、`DeclIR`、`TypeState`、`InferredSignal`）；IB 与 local
+      typedef 解析按 packed 同规则计算宽度并保留成员布局；
+    - 推断阶段对 unpacked 类型发出 `mhdl::infer.unpacked-type` warning；
+      端口推断/自动互连沿用 typed port 规则；
+    - 整体赋值校验拒绝 unpacked 的 packed 方式赋值（如 `'0`、字面量、
+      拼接、cast、pattern、不同/未类型化 RHS），诊断
+      `mhdl::infer.unpacked-assignment`；允许同类型整体拷贝和成员赋值；
+    - 更新 SVUG `c08_unpacked_struct`（移出 skip）与 README；新增 3–5 个
+      Catch2/golden 变体用例并纳入 ctest、过 Verilator gate；更新用户
+      手册 org/tex/pdf；独立 Agent review 后跑全量串行 ctest。
+    完成情况（2026-12-15）：unpacked 元数据、宽度/成员布局与类型身份已
+    实现；编译期发出 `mhdl::infer.unpacked-type` warning，packed 方式
+    整体赋值/cast/assignment pattern/复合赋值报
+    `mhdl::infer.unpacked-assignment`，unpacked 类型带 packed 维度报
+    `mhdl::infer.unsupported-decl-width`，仅 mhdl 编译模式生效。SVUG
+    `c08_unpacked_struct` 已移出 skip 并通过（带预期 warning 与 Verilator
+    lint）；autogen 正例 `t_struct_unpacked` 产生 2 条预期 warning 并过
+    Verilator；golden 覆盖 `unpacked_types`、`unpacked_ib_ports`、
+    `unpacked_alias_inline`、`unpacked_assign_zero`、`unpacked_packed_dims`
+    与 `-verilog` 负例 `unpacked_verilog`；Catch2
+    `[infer][direction][unpacked]`、`[infer][width][unpacked]`、
+    `[ib-parser][unpacked]` 通过；用户手册 org/tex/pdf 已同步。
+6. [ ] module 自身端口上的 parameter type 报
+    `[mhdl::infer.unknown-type]`。用例 `c08_parameter_type_ports`
+    （Ch.8 p.184）。期望：数据类型参数用于本模块端口类型。
+7. [ ] 变量索引的 unpacked MDA 端口报
+    `[mhdl::infer.mda-shape-unresolved]`。用例 `c08_mda_variable_index`
+    （Ch.8 p.192）。期望：循环变量索引下形状可证明或给出更精确提示。
+8. [ ] packed union 嵌套在 struct 内被 parser 拒绝
+    `[ExpectedDeclarator]`。用例 `c08_union_in_struct`（Ch.8 p.190）。
+    期望：支持嵌套 union 布局（IB 类型表与宽度推断同步）。
+9. [ ] 未预定义 `SYNTHESIS`（及 `VERILOG_*`）宏，条件分支走 else，
+    无诊断。用例 `c08_predefined_synthesis`（Ch.1 pp.47-48）。期望：按
+    目标 SV 版本预定义（或提供等价 `-D` 约定并文档化）。
+10. [ ] 未预定义 `SYSTEMVERILOG` 宏。用例
+    `c08_predefined_systemverilog`（Ch.8 p.205）。期望：同上。
+11. [ ] 声明内 pragma 注释被丢弃（`// synopsys enum` 行注释与
+    `/* synopsys enum colors */` 行内块注释均丢失；statement/case-header
+    形式保留）。用例 `c09_pragma_inline`（Ch.9 pp.221、223）。期望：
+    parameter/声明位置也保留 pragma 注释。
 
 ** 测试目录重组（M2 开发任务完成后执行）
 把 `tests/slang-mhdlc` 按编译器功能领域重组成子目录，保留现有 runner：
@@ -725,23 +936,23 @@ AnnotateMacros = 1 << 5
 迁移时保持 mhdl → SV 生成用例、`-CL` 基准与 runner 的 `--build` 约定；
 新增用例优先无产品代码改动，只暴露缺口并记录预期失败。
 
-- [ ] `preprocessor`：覆盖 SV IEEE 标准宏语法与 mhdl 扩展宏语法；学习并
-  测试 metahdl vpp 额外识别的 `` ` `` 开头 directive（如 `` `timescale ``、
-  `` `protect ``、`` `endprotect `` 等）的用法。先只建测试，不新增支持。
-- [ ] `syntax`：覆盖 slang 支持的语法与 MetaHDL 扩展语法，重点检查
-  mhdl → SV 的 CST 保真输出。
-- [ ] `parameter`：参数化与参数追踪；覆盖 interface、function、struct、
-  常数参数、array 类型常数等位置的 parameter。只开发测试，不改代码。
-- [ ] `infer`：模块例化、端口连接规则，以及 interface/struct 等类型在这些
-  场景下的推断与 propagation。用
-  `/Users/zh0019/works/h/naqu/src/naqu/design/top/mhdl/95P` 的文件作为输入；
-  去掉在 `/Users/zh0019/works/h/naqu/src/naqu/design/` 下找不到定义的模块
-  例化。
-- [ ] `control`：MetaHDL 指令控制，例如 `metahdl filename`（含 MVAR/EVAR
-  语义、位置与覆盖规则）。
-- [ ] `realproj`：真实设计回归，至少覆盖
-  `/Users/zh0019/works/h/naqu/src/naqu/design/pcie/mhdl`、
-  `.../security/design/mhdl`、`.../smmu/mhdl`。
+1. [X] `preprocessor`：覆盖 SV IEEE 标准宏语法与 mhdl 扩展宏语法；学习并
+    测试 metahdl vpp 额外识别的 `` ` `` 开头 directive（如 `` `timescale ``、
+    `` `protect ``、`` `endprotect `` 等）的用法。先只建测试，不新增支持。
+2. [X] `syntax`：覆盖 slang 支持的语法与 MetaHDL 扩展语法，重点检查
+    mhdl → SV 的 CST 保真输出。
+3. [X] `parameter`：参数化与参数追踪；覆盖 interface、function、struct、
+    常数参数、array 类型常数等位置的 parameter。只开发测试，不改代码。
+4. [X] `infer`：模块例化、端口连接规则，以及 interface/struct 等类型在这些
+    场景下的推断与 propagation。用
+    `/Users/zh0019/works/h/naqu/src/naqu/design/top/mhdl/95P` 的文件作为输入；
+    去掉在 `/Users/zh0019/works/h/naqu/src/naqu/design/` 下找不到定义的模块
+    例化。
+5. [X] `control`：MetaHDL 指令控制，例如 `metahdl filename`（含 MVAR/EVAR
+    语义、位置与覆盖规则）。
+6. [X] `realproj`：真实设计回归，至少覆盖
+    `/Users/zh0019/works/h/naqu/src/naqu/design/pcie/mhdl`、
+    `.../security/design/mhdl`、`.../smmu/mhdl`。
 
 *** 领域测试补充（2026-12-12）
 
@@ -767,30 +978,30 @@ AnnotateMacros = 1 << 5
   `mhdl::driver.unknown-control` 并保留默认输出名，没有 `outfile` 别名。
 
 ** pyslang / netlist
-- [ ] 为 pyslang_netlist 增加 NetlistSerializer 绑定（save/load）。
-- [ ] 增加 NetlistDiagnostics、DOT、寄存器/报表格式化绑定，或继续调用 CLI。
-- [ ] 评估 Python 内 build netlist 的稳定性与内存占用。
+1. [X] 为 pyslang_netlist 增加 NetlistSerializer 绑定（save/load）。（已绑定 `serialize`/`deserialize`，见 `pyslang_netlist.cpp` 与 `test_load_netlist.py`。）
+2. [X] 增加 NetlistDiagnostics、DOT、寄存器/报表格式化绑定，或继续调用 CLI。（`slang_mhdlc_py` 提供 `registers` 查询与 `fmt.py` 表格渲染；DOT 与诊断继续用 CLI/pyslang 接口。）
+3. [X] 评估 Python 内 build netlist 的稳定性与内存占用。（DWC x16 实测：Release 下 build 约 4.0 s，1,227,327 节点/1,952,184 边，常驻 RSS 2.6–2.8 GB；Debug 触发上游断言，需用 Release。）
 
 ** 仓库与工具
-- [X] 把 tmp 下的自研脚本迁入本仓库 `scripts/`。
-- [ ] 为迁移后的脚本补充自动化运行示例与回归测试；当前分析框架已支持 `WORKDIR`。
-- [X] 决定 vendored 源代码的版本管理方式：`src/` 快照 + cache 完整 clone +
-  local snapshot/patch + lock。
-- [ ] 如需在 submodule 内做本地修改，扩展 `vendor.py` 单独跟踪 submodule patch。
-- [ ] 重新生成 DWC 测试报告，纳入单根修复和宏注解结果。
-- [ ] 为 workbook 中的命令建立可执行脚本，减少手工步骤。
-- [ ] generate 循环内普通 `assign` 引用的未声明网未进入模块推断：读不声明、
-  写不计 driver（块外再读会被误推成 input 端口），可生成依赖隐式网的 SV。
-  用例：`assign tmp = din[i];`（块内读写）与
-  `assign picked[i] = din[i];`（块内写、块外读 → input 端口 + 标量索引告警）。
-  期望：与连接网一致的迭代局部隐式网（块内声明）并在块外引用时报
-  `mhdl::infer.generate-cross-block-reference`；或显式提升到模块级。
-  已在 user manual 的 Known Limitations 记录，暂要求用户显式声明。
+1. [X] 把 tmp 下的自研脚本迁入本仓库 `scripts/`。
+2. [ ] 为迁移后的脚本补充自动化运行示例与回归测试；当前分析框架已支持 `WORKDIR`。（仅 `tests/scripts/test_vendor.py` 覆盖 `vendor.py`；层次/模块依赖/分析框架脚本仍缺自动化回归。）
+3. [X] 决定 vendored 源代码的版本管理方式：`src/` 快照 + cache 完整 clone +
+    local snapshot/patch + lock。
+4. [ ] 如需在 submodule 内做本地修改，扩展 `vendor.py` 单独跟踪 submodule patch。（未实现；当前 submodule 内本地修改不单独跟踪。）
+5. [ ] 重新生成 DWC 测试报告，纳入单根修复和宏注解结果。
+6. [ ] 为 workbook 中的命令建立可执行脚本，减少手工步骤。（已有 `build/build.sh`、`build/check_dependency.sh`、`scripts/release.sh`；快速命令中的层次/依赖图与分析流程仍为手工步骤。）
+7. [ ] generate 循环内普通 `assign` 引用的未声明网未进入模块推断：读不声明、
+    写不计 driver（块外再读会被误推成 input 端口），可生成依赖隐式网的 SV。
+    用例：`assign tmp = din[i];`（块内读写）与
+    `assign picked[i] = din[i];`（块内写、块外读 → input 端口 + 标量索引告警）。
+    期望：与连接网一致的迭代局部隐式网（块内声明）并在块外引用时报
+    `mhdl::infer.generate-cross-block-reference`；或显式提升到模块级。
+    已在 user manual 的 Known Limitations 记录，暂要求用户显式声明。
 
 ** RTL 阅读能力
-- [ ] 开发 Driver 追踪脚本：输入信号（可精确到 bit），用 `drivers -> fan_in -> where`
-      找出精确驱动逻辑，并从 fan_in 中提取驱动该信号的 `assign` 与 `always` 语句块。
-- [ ] 开发 RTL 阅读 SKILL：逐块阅读 RTL（`assign`/`always`/`generate` 等），总结每块的功能。
+1. [ ] 开发 Driver 追踪脚本：输入信号（可精确到 bit），用 `drivers -> fan_in -> where`
+    找出精确驱动逻辑，并从 fan_in 中提取驱动该信号的 `assign` 与 `always` 语句块。
+2. [ ] 开发 RTL 阅读 SKILL：逐块阅读 RTL（`assign`/`always`/`generate` 等），总结每块的功能。
 
 * 风险与注意事项
 
@@ -4100,3 +4311,129 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 - 验证：全量串行 `ctest --test-dir build --output-on-failure` 44/44 通过
   （226.26 s，日志 `/tmp/ctest_verilator_final2.log`）；所有生成 SV 的
   Verilator gate 生效且通过。
+* 开发记录（2026-12-15）：全面 Review 修复、unpacked 覆盖与文档同步（Task 1–9）
+- 计划：`docs/plans/2026-12-15-mhdc-comprehensive-review-remediation.md`。
+- 任务：按 2026-12-15 全面 Review 修复计划完成 driver、推断、lowering、
+  regex 去重与测试/文档同步，并补齐 SVUG unpacked struct/union 覆盖。
+- 代码修复（`mhdlc/`）：
+  * `src/driver.cpp`：deferred 依赖循环复查 `knownModules_.contains`，
+    修复 `xmod`/`dep` 先例化时的 `mhdl::driver.missing-module` 误报；
+    `writeOutput` 在拼接路径前用 `isSafeOutfileName` 拒绝绝对路径、`/`、`\`、
+    `.`/`..`，报 `mhdl::driver.outfile` 且不产生输出文件。
+  * `include/mhdlc/infer/width.hh`、`src/infer/infer.cpp`、
+    `src/infer/width.cpp`、`src/infer/net_graph.cpp`、`src/ib_parser.cpp`、
+    `include/mhdlc/infer/ir.hh`、`src/infer/ir.cpp`：持久 constraint scope
+    保存过程局部声明类型/宽度（含 generate 体局部变量）；unpacked 本地类型
+    canonical identity 使用 `module:<module>::<name>`，package 类型精确匹配
+    `canonicalPackage`；非法连接 regex 规则在连接循环前报一次并按每模块规则
+    文本去重。
+  * `src/lower/lower_inst.cpp`、`src/lower/lower.cpp`、
+    `src/lower/lower_generate.cpp`、`src/infer/generate.cpp`：
+    instance-array 仅在显式 `.port(actual)`/`.port()` 时保留数组，规则/
+    dotless/bare/implicit default 报 `mhdl::lower.instance-array` 且无输出；
+    preserve include 中的 port/net/variable/nonport 在输出前报
+    `mhdl::lower.preserved-include`；generate 构造按源码区间 clamp ff/fsm
+    的 control 顺序，推断与 lowering 一致。
+- 诊断：`mhdl::driver.outfile`、`mhdl::lower.instance-array`、
+  `mhdl::lower.preserved-include`、`mhdl::infer.unpacked-type`（warning）、
+  `mhdl::infer.unpacked-assignment`、`mhdl::infer.unsupported-decl-width`、
+  `mhdl::verilog-unsupported`、`mhdl::infer.bad-connection-rule`。
+- 测试（`tests/slang-mhdlc/`）：
+  * 新增 autogen 正例 `syntax/autogen/mhdl/t_struct_unpacked.mhdl`，输出 2 条
+    预期 `mhdl::infer.unpacked-type` warning 并通过 Verilator；更新
+    `coverage_audit.md` S6、autogen README 行与计数（98 正例 + 8 个
+    Verilog-2001 子集）。
+  * 新增 golden 负例 `syntax/golden/mhdl/unpacked_verilog.mhdl` 与
+    `cases.conf` 的 `unpacked_verilog|unpacked_verilog.mhdl|-CL -verilog
+    @error:mhdl::verilog-unsupported@||`；确认非零退出、命中诊断且无输出。
+    golden 当前共 49 条 manifest（44 个逐字节快照 + 5 个 `@error` 负例；
+    原计划/TODO 中“47 = 44 + 3”为旧计数，新增前后已存在的负例为
+    `instance_array_rules`、`interface_array_loop_oob`、`unpacked_assign_zero`、
+    `unpacked_packed_dims`、`unpacked_verilog`）。
+  * 现有回归：driver `defer_x_first`/`defer_dep_first`/`outfile_escape`，
+    Catch2 `[infer][width][locals]`、`[infer][direction][unpacked]`、
+    `[infer][direction][unpacked][identity]`、`[lower][inst][array]`、
+    `[e2e][compile][include][negative]`、`[lower][generate][control]`、
+    `regex-syntax` 均通过；SVUG `c08_unpacked_struct` 移出 skip 并通过，
+    SVUG 82 用例 72 PASS / 10 SKIP（Verilator 72/72）；autogen 98 PASS，
+    golden 49 条全部通过。
+  * 手工验证 Token Concatenation：`` `define A 3`` +
+    `assign i_`A``_i = 1;` 生成 `assign i_3_i = 1;`。
+- 文档：`mhdlc/README.md` 测试清单改为 26 个 Catch2 过滤组、49 条 golden
+  manifest、autogen/svug/golden/e2e/suite Verilator gate 说明；
+  `docs/user_manual/org/metahdl_doc.org` 更新 `outfile` 文件名限制、
+  instance-array 显式连接与拒绝规则、preserved include 限制、generate
+  ff/fsm EVAR 源序、Verilog-2001 unpacked 类型拒绝（Known Limitations），
+  以及 Token Concatenation 的 `` `` `` lexer 边界拼接示例
+  （`i_`A``_i` -> `i_3_i`）；org/tex/pdf 已同步重建
+  `docs/user_manual/metahdl_doc.pdf`（100 页）。
+- 验证：`cmake --build build -j8` 无待编译项；
+  `ctest --test-dir build -R '^(autogen|golden|svug|lower-verilog|e2e-compile)$'
+  --output-on-failure` 5/5 通过；最终全量串行
+  `ctest --test-dir build --output-on-failure` 44/44 通过
+  （231.22 s，日志 `/tmp/ctest_comprehensive_review_final.log`），
+  `analysis-dispatch`/`analysis-regression`/`analysis-python` 均在通过
+  列表中，design-analysis 行为未受影响。
+- 残留 minor/deferred：后续命令行 `.mhdl` 文件 `modname != 文件 stem` 的
+  deferred 查找仍可能失败（已在本条 TODO 注明）；`mhdl::driver.outfile`
+  诊断无 directive 源位置；generate 体局部 RHS 可能产生重复的推断宽度
+  诊断；`stableScopeOf` 的临时 scope fallback 当前不可达；module-local
+  packed typedef identity 保持 bare spelling 以保留既有 packed shadow
+  兼容；preserved-include negative e2e 只断言非零退出与无输出（未逐例断言
+  诊断码）；regex 非法规则按 module/generate scope 分别去重，跨 scope
+  复用同一非法文本仍会各报一次且缺专项测试；coverage_audit 头部保留
+  2026-12-12 的审计时基线；README gate 列表以“preprocessor 套件”概括
+  `dwc-macro-include`，未逐项点名。
+* 开发记录（2026-12-15）：DWC x16 声明裁剪回归（Task 1–4）
+- 计划：`docs/plans/2026-12-15-dwc-x16-declaration-strip-regression.md`。
+- 任务：按 2026-12-15 DWC x16 声明裁剪回归计划完成生成/归一化工具、
+  classifier、全 module runner/ctest 与 Task 4 分析、根因分类及 workbook
+  记录。
+- 测试工具（`tests/slang-mhdlc/realproj/dwc/x16_strip/`）：
+  * `strip_module.cpp`：`dwc_strip_module generate|normalize`；generate 为
+    x16 每个 module 生成声明裁剪的 `.mhdl`（保留参数、package import/
+    typedef、实例、generate、函数/任务与内部逻辑），normalize 输出
+    `MODULE/PARAM/PORT/BODY` 规范化文本。
+  * `classify.py`：`declaration_diff` 按名称拆分缺声明、同名类型文本差异
+    （`DECL_TYPE_DIFF`）与多出声明的 name；保留 `MISSING_DECL_USED`/
+    `MISSING_DECL_UNUSED`、`EXTRA_DECL`、`BODY_DIFF`、`MODULE_MISMATCH`、
+    `COMPILE_FAIL`。`classify_test.py` 12 个 fixture 通过（新增 param/port
+    `DECL_TYPE_DIFF` 用例与 missing/type-diff/extra 优先级用例）。
+  * `run_test.sh`：逐 module 编译/normalize/classify，生成
+    `report.tsv`/`report.md`；`--build` 先构建 `mhdlc` 与
+    `dwc_strip_module`；`ctest` 目标 `dwc-x16-strip` 已注册（`TIMEOUT
+    1200`、`SKIP_RETURN_CODE 4`）。
+  * `tests/slang-mhdlc/realproj/dwc/README.md` 增加 `dwc-x16-strip` 套件
+    说明、运行命令和基线，并注明损坏 module 的计数波动。
+- 全量运行（540 modules / 543 个 `.sv`；0 generation failure、0 duplicate
+  name；540/540 报告行）：
+  * 编译：ok 219、fail 321（rc=1 262、rc=139 SIGSEGV 59）。
+  * 分类（最终全量 ctest 运行）：MATCH 0、MISSING_DECL_UNUSED 23、
+    MISSING_DECL_USED 133、DECL_TYPE_DIFF 61、EXTRA_DECL 0、BODY_DIFF 2、
+    MODULE_MISMATCH 0、COMPILE_FAIL 321；另一次运行因 4 个 NUL/non-ASCII
+    损坏 module 得到 22/134，两缺失分类总和恒为 156。
+  * 根因（Task 4 Step 5）：`MISSING_DECL_USED`（非损坏 133 行：101 行
+    降为内部 logic、32 行未声明；另有 6 行被拼接 token 漏判为 UNUSED，
+    合计语义上 139 行）、`DECL_TYPE_DIFF`（205/215 个非损坏编译成功
+    module 有 3478 个 port 类型差异：implicit→logic 2150、丢 packed 维度
+    936、维度文本不同 268、用户类型扁平化 49、interface/用户 port 扁平
+    化 23、新增维度 47、方向变化 5）、次分类 788 个额外 port（117
+    module）、`BODY_DIFF` 2、非崩溃且首错非 missing-module 的
+    `COMPILE_FAIL` 197
+    （unknown-port 77、generate-bounds 60、mda-shape 40、unresolved-width
+    9、unknown-type 7、ExpectedIdentifier 3、cross-block 1）为编译器缺陷；
+    95 行日志含 `mhdl::driver.missing-module`（83 rc=1、12 rc=139；55 个
+    名字，含 `.svh` interface 与树外 vendor primitive）为语料/生成器限制；
+    13 行真正 unused 为 over-deletion（含 `pex16_xmlh_pipe` 的
+    `ltssm_lpbk_slave_lut`：仅剩重命名端口 `ltssm_lpbk_slave_lut_i` 与
+    注释，属单独的重命名/丢弃缺陷，非 used）；MODULE_MISMATCH 0。
+  * 4 个生成 SV 的 localparam/parameter 类型文本含 NUL/非 ASCII 垃圾导致
+    分类波动；59 个 SIGSEGV（35 无诊断，24 有前置诊断）。
+- 文档：`docs/workbook.org` item 10 标记 `[X]`，新增
+  `** 编译器：DWC x16 声明裁剪回归暴露的缺陷（2026-12-15）`（8 条 TODO，
+  含 over-deletion 结论）；本开发记录。
+- 验证：`python3 .../classify_test.py` 12/12；`bash .../run_test.sh --build`
+  540 rows；`ctest --test-dir build -R '^dwc-x16-strip$' --output-on-failure`
+  1/1；`cmake --build build -j8` 无待编译项；全量串行
+  `ctest --test-dir build --output-on-failure` 45/45 通过
+  （319.98 s，日志 `/tmp/ctest_final_all_45.log`）。

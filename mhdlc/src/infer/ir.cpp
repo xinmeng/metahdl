@@ -5,6 +5,7 @@
 #include <set>
 #include <utility>
 
+#include "mhdlc/infer/width.hh"
 #include "mhdlc/lower/lower_internal.hh"
 #include "mhdlc/module_db.hh"
 
@@ -466,6 +467,10 @@ struct DeclaredType {
   std::string typePackage;
   std::string typeText;
   IbTypeKind typeKind = IbTypeKind::Unknown;
+  bool unpacked = false;
+  std::string canonicalName;
+  std::string canonicalPackage;
+  bool packedSelectorsOnUnpacked = false;
   bool resolved = false;
   std::string widthExpr;
   bool widthUnknown = true;
@@ -511,6 +516,11 @@ DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db,
     result.typeName = info->name;
     result.typePackage = info->package;
     result.typeKind = info->kind;
+    result.unpacked = info->unpacked;
+    result.canonicalName =
+        info->canonicalName.empty() ? info->name : info->canonicalName;
+    result.canonicalPackage = info->canonicalPackage;
+    result.packedSelectorsOnUnpacked = info->packedSelectorsOnUnpacked;
     result.resolved = true;
     result.widthExpr = info->widthExpr;
     result.widthUnknown = info->widthUnknown;
@@ -520,14 +530,27 @@ DeclaredType resolveDeclaredType(const DataTypeSyntax* type, const ModuleDB& db,
     case SyntaxKind::StructType:
       result.isTyped = true;
       result.typeKind = IbTypeKind::Struct;
+      result.unpacked =
+          type->as<StructUnionTypeSyntax>().packed.kind == parsing::TokenKind::Unknown;
+      result.canonicalName = inlineTypeIdentity(*type);
+      result.packedSelectorsOnUnpacked =
+          result.unpacked &&
+          !type->as<StructUnionTypeSyntax>().dimensions.empty();
       break;
     case SyntaxKind::UnionType:
       result.isTyped = true;
       result.typeKind = IbTypeKind::Union;
+      result.unpacked =
+          type->as<StructUnionTypeSyntax>().packed.kind == parsing::TokenKind::Unknown;
+      result.canonicalName = inlineTypeIdentity(*type);
+      result.packedSelectorsOnUnpacked =
+          result.unpacked &&
+          !type->as<StructUnionTypeSyntax>().dimensions.empty();
       break;
     case SyntaxKind::EnumType:
       result.isTyped = true;
       result.typeKind = IbTypeKind::Enum;
+      result.canonicalName = inlineTypeIdentity(*type);
       break;
     default:
       return result;
@@ -598,6 +621,10 @@ void appendDeclarators(std::vector<DeclIR>& out, DeclIR::Kind kind,
     decl.typePackage = declaredType.typePackage;
     decl.typeText = declaredType.typeText;
     decl.typeKind = declaredType.typeKind;
+    decl.typeUnpacked = declaredType.unpacked;
+    decl.typeCanonicalName = declaredType.canonicalName;
+    decl.typeCanonicalPackage = declaredType.canonicalPackage;
+    decl.typePackedSelectorsOnUnpacked = declaredType.packedSelectorsOnUnpacked;
     decl.typeResolved = declaredType.resolved;
     decl.typeWidthExpr = declaredType.widthExpr;
     decl.typeWidthUnknown = declaredType.widthUnknown;
@@ -619,8 +646,16 @@ void addDeclarators(ModuleIR& ir, DeclIR::Kind kind, const MemberSyntax& member,
   const size_t begin = ir.decls.size();
   appendDeclarators(ir.decls, kind, member, type, declarators, isPort, hasDirection,
                     direction, db, inGenerate, ir.moduleScope.get());
-  for (size_t index = begin; index < ir.decls.size(); ++index)
-    ir.moduleScope->addSignal(ir.decls[index].name, ir.decls[index].type);
+  for (size_t index = begin; index < ir.decls.size(); ++index) {
+    const DeclIR& decl = ir.decls[index];
+    size_t dims = 0;
+    if (decl.declarator)
+      dims = decl.declarator->dimensions.size();
+    else
+      dims = static_cast<size_t>(std::count(
+          decl.unpackedDimsText.begin(), decl.unpackedDimsText.end(), '['));
+    ir.moduleScope->addSignal(decl.name, decl.type, dims);
+  }
 }
 
 void appendPortDeclarations(std::vector<DeclIR>& out, const PortDeclarationSyntax& decl,
@@ -668,9 +703,15 @@ void addPortDeclaration(ModuleIR& ir, const PortDeclarationSyntax& decl,
   const size_t begin = ir.decls.size();
   appendPortDeclarations(ir.decls, decl, db, inGenerate, ir.moduleScope.get());
   for (size_t index = begin; index < ir.decls.size(); ++index) {
-    ir.moduleScope->addSignal(ir.decls[index].name,
-                              ir.decls[index].isInterface ? nullptr
-                                                          : ir.decls[index].type);
+    const DeclIR& decl = ir.decls[index];
+    size_t dims = 0;
+    if (decl.declarator)
+      dims = decl.declarator->dimensions.size();
+    else
+      dims = static_cast<size_t>(std::count(
+          decl.unpackedDimsText.begin(), decl.unpackedDimsText.end(), '['));
+    ir.moduleScope->addSignal(decl.name,
+                              decl.isInterface ? nullptr : decl.type, dims);
   }
 }
 
@@ -831,6 +872,11 @@ void mergeNonPortDeclarations(std::vector<DeclIR>& decls,
       placeholder.typePackage = shape.typePackage;
       placeholder.typeText = shape.typeText;
       placeholder.typeKind = shape.typeKind;
+      placeholder.typeUnpacked = shape.typeUnpacked;
+      placeholder.typeCanonicalName = shape.typeCanonicalName;
+      placeholder.typeCanonicalPackage = shape.typeCanonicalPackage;
+      placeholder.typePackedSelectorsOnUnpacked =
+          shape.typePackedSelectorsOnUnpacked;
       placeholder.typeResolved = shape.typeResolved;
       placeholder.typeWidthExpr = shape.typeWidthExpr;
       placeholder.typeWidthUnknown = shape.typeWidthUnknown;
@@ -859,7 +905,8 @@ void collectDirectLocals(const TList& items, Scope& scope) {
         auto& decl = item->template as<DataDeclarationSyntax>();
         for (auto* declarator : decl.declarators) {
           if (declarator && !declarator->name.isMissing())
-            scope.addLocal(std::string(declarator->name.valueText()), decl.type);
+            scope.addLocal(std::string(declarator->name.valueText()), decl.type,
+                           declarator->dimensions.size());
         }
         break;
       }
@@ -867,7 +914,8 @@ void collectDirectLocals(const TList& items, Scope& scope) {
         auto& decl = item->template as<NetDeclarationSyntax>();
         for (auto* declarator : decl.declarators) {
           if (declarator && !declarator->name.isMissing())
-            scope.addLocal(std::string(declarator->name.valueText()), decl.type);
+            scope.addLocal(std::string(declarator->name.valueText()), decl.type,
+                           declarator->dimensions.size());
         }
         break;
       }
@@ -880,14 +928,16 @@ void collectDirectLocals(const TList& items, Scope& scope) {
         const DataTypeSyntax* type = headerDataType(*decl.header);
         for (auto* declarator : decl.declarators) {
           if (declarator && !declarator->name.isMissing())
-            scope.addLocal(std::string(declarator->name.valueText()), type);
+            scope.addLocal(std::string(declarator->name.valueText()), type,
+                           declarator->dimensions.size());
         }
         break;
       }
       case SyntaxKind::ForVariableDeclaration: {
         auto& decl = item->template as<ForVariableDeclarationSyntax>();
         if (decl.declarator && !decl.declarator->name.isMissing())
-          scope.addLocal(std::string(decl.declarator->name.valueText()), decl.type);
+          scope.addLocal(std::string(decl.declarator->name.valueText()), decl.type,
+                         decl.declarator->dimensions.size());
         break;
       }
       default:
@@ -927,17 +977,27 @@ std::unique_ptr<Scope> Scope::createGenerateScope(const Scope& parent) {
   return scope;
 }
 
-void Scope::addLocal(std::string_view name, const DataTypeSyntax* type) {
-  locals_.insert(std::string(name));
+void Scope::addLocal(std::string_view name, const DataTypeSyntax* type,
+                     size_t unpackedDims) {
+  const std::string key(name);
+  locals_.insert(key);
   if (type)
-    localTypes_.insert_or_assign(std::string(name), type);
+    localTypes_.insert_or_assign(key, type);
+  if (unpackedDims > 0)
+    localUnpackedDims_.insert_or_assign(key, unpackedDims);
+  else
+    localUnpackedDims_.try_emplace(key, 0);
 }
 
-void Scope::addSignal(std::string_view name, const DataTypeSyntax* type) {
+void Scope::addSignal(std::string_view name, const DataTypeSyntax* type,
+                      size_t unpackedDims) {
   const std::string key(name);
   signals_.emplace(key, type);
   if (type && signals_[key] == nullptr)
     signals_[key] = type;
+  auto [it, inserted] = signalUnpackedDims_.emplace(key, unpackedDims);
+  if (!inserted && unpackedDims > 0 && it->second == 0)
+    it->second = unpackedDims;
 }
 
 void Scope::addParam(std::string_view name, const ExpressionSyntax* defaultValue,
@@ -1034,6 +1094,16 @@ const DataTypeSyntax* Scope::localType(std::string_view name) const {
 const DataTypeSyntax* Scope::signalType(std::string_view name) const {
   auto it = signals_.find(std::string(name));
   return it == signals_.end() ? nullptr : it->second;
+}
+
+size_t Scope::localUnpackedDims(std::string_view name) const {
+  auto it = localUnpackedDims_.find(std::string(name));
+  return it == localUnpackedDims_.end() ? 0 : it->second;
+}
+
+size_t Scope::signalUnpackedDims(std::string_view name) const {
+  auto it = signalUnpackedDims_.find(std::string(name));
+  return it == signalUnpackedDims_.end() ? 0 : it->second;
 }
 
 const ExpressionSyntax* Scope::paramDefault(std::string_view name) const {
@@ -1264,6 +1334,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
   ir.name = std::string(moduleName);
   ir.syntax = &unit;
   ir.moduleScope = std::make_unique<Scope>();
+  ir.moduleScope->setModuleName(ir.name);
 
   // Module-body typedefs form the local type table before any declaration is
   // resolved: a local definition shadows an IB typedef with the same name, so
@@ -1510,7 +1581,8 @@ std::unique_ptr<Scope> createSubroutineScope(const FunctionDeclarationSyntax& su
         auto& functionPort = port->as<FunctionPortSyntax>();
         if (!functionPort.declarator->name.isMissing())
           scope->addLocal(std::string(functionPort.declarator->name.valueText()),
-                          functionPort.dataType);
+                          functionPort.dataType,
+                          functionPort.declarator->dimensions.size());
       }
     }
   }

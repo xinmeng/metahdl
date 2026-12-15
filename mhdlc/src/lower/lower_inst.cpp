@@ -464,6 +464,36 @@ bool isInstanceArray(const infer::InferredInstance& instance) {
   return instance.syntax && !instance.syntax->arrayDims.empty();
 }
 
+bool instanceArrayRequiresScalarExpansion(const infer::InferredInstance& instance) {
+  if (!instance.syntax)
+    return false;
+
+  // Explicit `.port(...)` items keep their source form, including an empty
+  // `.port()`; every rule, dotless/bare item, or port omitted from the source
+  // list needs per-instance expansion and cannot be replayed as an array.
+  std::vector<std::string_view> explicitPorts;
+  for (const auto* item : instance.syntax->items) {
+    if (!item)
+      continue;
+    if (item->kind == SyntaxKind::MetaHDLConnectionRule)
+      return true;
+    if (item->kind != SyntaxKind::MetaHDLInstanceConnection)
+      continue;
+    const auto& connection = item->as<MetaHDLInstanceConnectionSyntax>();
+    if (connection.dot.isMissing() || connection.openParen.isMissing() ||
+        connection.closeParen.isMissing())
+      return true;
+    explicitPorts.push_back(connection.portName.valueText());
+  }
+  for (const auto& connection : instance.connections) {
+    const std::string_view portName(connection.portName);
+    if (std::find(explicitPorts.begin(), explicitPorts.end(), portName) ==
+        explicitPorts.end())
+      return true;
+  }
+  return false;
+}
+
 void appendInstanceBlock(std::string& out, const infer::InferredInstance& instance,
                          std::string_view instanceName, const EmitContext& ctx,
                          int indent) {

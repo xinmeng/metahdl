@@ -77,21 +77,31 @@ M1 编译器模式限制：
   `run_python_tests.sh`（运行 vendored `slang_mhdlc_py` 的
   `python-shell-tests`）。
 
-- Catch2 单测：`mhdlc_tests`，按 21 个过滤组注册（完整列表见
+- Catch2 单测：`mhdlc_tests`，按 26 个过滤组注册（完整列表见
   `ctest --test-dir build -N`）：`options`、`input-resolver`、
   `ib-parser`、`module-db`、`mhdl-pp`、`mhdl-parser`、`infer-ir`、
-  `infer-direction`、`infer-width`、`infer-oracle`、`infer-params`、
-  `infer-fsm`、`infer-control`、`lower-skeleton`、`lower-ff`、`lower-fsm`、
-  `lower-inst`、`lower-fidelity`、`lower-verilog`、`metahdl-vars`、
-  `e2e-compile`。
+  `infer-direction`、`regex-syntax`、`infer-width`、`infer-oracle`、
+  `infer-params`、`parameter-domain`、`infer-fsm`、`infer-control`、
+  `infer-generate`、`lower-skeleton`、`lower-ff`、`lower-fsm`、
+  `lower-inst`、`lower-generate`、`lower-fidelity`、`lower-verilog`、
+  `metahdl-vars`、`e2e-compile`、`dwc-macros`。
 - 集成测试：`analysis-dispatch`（桩 Python 验证 argv/退出码透传）、
   `driver`（SV/MHDL 编译、`-f`、`-l`、用法错误、M1 fail-closed 诊断）、
   `e2e-basic`（输出镜像、`-verilog`、`-CL/-L`、`-C`、`-f`、message/exit、
   循环/缺失依赖、`-mb`/`-ib` 子目录与 `METAHDL_SEARCH_PATH` include 搜索）、
-  `e2e-compile`（生成代码 slang parse+elaborate）、`golden`（16 个逐字节
-  快照，全部带 `-CL` 并固定 `` `line `` 指令；覆盖 ff/fsm/fsm_nc、预处理
-  `for/while/switch/let/::`、例化规则、metahdl 变量、nonport/rawcode、
-  package/import、初始化声明、SV 直通、注释/缩进保真（`verbatim`）与
-  指令锚点（`line_directives`））、
+  `e2e-compile`（生成代码 slang parse+elaborate）、`golden`（49 条 manifest：
+  44 个逐字节快照 + 5 个 `@error` 负例，全部带 `-CL` 并固定 `` `line `` 指令；
+  覆盖 ff/fsm/fsm_nc、预处理 `for/while/switch/let/::`、例化规则与 instance-array、
+  interface/arrayed interface、generate、metahdl 变量、nonport/rawcode、
+  package/import、初始化声明、packed/unpacked struct/union、SV 直通、
+  注释/缩进保真（`verbatim`）与指令锚点（`line_directives`））、
+  `autogen`（98 个正例编译并做 Verilator lint，另有 Verilog-2001 子集）、
+  `svug`（82 个 Synopsys 用户指南用例，72 PASS / 10 SKIP，含 Verilator lint）、
   `dwc`（外部 DWC PCIe 集成，无源码时 SKIP）。
+- Verilator gate：`golden`、`autogen`、`svug`、`e2e-basic`、`driver`、
+  preprocessor 套件，以及 `dwc`、`real-mhdl`、`top-integration`、
+  `security-smmu`、`perf` 等 realproj 套件通过
+  `tests/slang-mhdlc/verilator_lint.sh` 对生成的 SV 输出做 lint；
+  `wx-compare` 仅做与 wx 的差分对比，不做 lint；`e2e-compile` 仅做
+  slang parse+elaborate。负例必须非零退出、命中预期诊断且不产生输出文件。
 

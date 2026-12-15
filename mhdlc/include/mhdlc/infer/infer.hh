@@ -102,6 +102,11 @@ struct InferredSignal {
   /// Source type text for lowering (`frame_s`, `struct packed { ... }`).
   std::string typeText;
   IbTypeKind typeKind = IbTypeKind::Unknown;
+  /// True when the signal's type is an unpacked struct/union (or an alias).
+  bool typeUnpacked = false;
+  /// Canonical identity of the signal's type.
+  std::string typeCanonicalName;
+  std::string typeCanonicalPackage;
   /// Driver kind from the net graph (W4b2 wire/reg classification).
   DriverKind driverKind = DriverKind::None;
   slang::SourceLocation location;
@@ -401,6 +406,7 @@ struct GenerateInferenceContext {
   std::vector<WidthConstraint>& constraints;
   const AssignmentCallback* onAssignment = nullptr;
   const SelectChainCallback* onSelectChain = nullptr;
+  const InitializerCallback* onInitializer = nullptr;
   std::vector<std::unique_ptr<GenerateIterationScope>>& scopes;
   /// Every local name introduced by any generate iteration, in source spelling.
   /// Outer-net merging skips these: they belong to a block scope, not to the

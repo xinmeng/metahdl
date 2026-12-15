@@ -499,6 +499,9 @@ InferredSignal makeLocalSignal(const DeclIR& decl, GenerateIterationScope& state
     signal.typePackage = typeIt->second.typePackage;
     signal.typeText = typeIt->second.typeText;
     signal.typeKind = typeIt->second.typeKind;
+    signal.typeUnpacked = typeIt->second.unpacked;
+    signal.typeCanonicalName = typeIt->second.canonicalName;
+    signal.typeCanonicalPackage = typeIt->second.canonicalPackage;
   }
   if (auto widthIt = state.widths.find(decl.name); widthIt != state.widths.end())
     signal.width = widthIt->second;
@@ -533,10 +536,42 @@ InferredInstance makeLocalInstance(const ResolvedInstance& resolved,
   return instance;
 }
 
+/// Number of module-body traversal orders consumed by one member in
+/// buildModuleIR: ordinary members consume one, while an explicit
+/// `generate ... endgenerate` region recurses into its nested members.
+size_t moduleMemberOrderSpan(const MemberSyntax& member) {
+  if (member.kind != SyntaxKind::GenerateRegion)
+    return 1;
+  size_t span = 1;
+  for (const auto* nested : member.as<GenerateRegionSyntax>().members) {
+    if (nested)
+      span += moduleMemberOrderSpan(*nested);
+  }
+  return span;
+}
+
+/// Returns the [begin, end) module-body order range occupied by top-level
+/// generate construct @a node, matching buildModuleIR's traversal order.
+std::pair<size_t, size_t> generateConstructOrderRange(
+    const ModuleIR& ir, const GenerateNodeIR& node) {
+  size_t next = 0;
+  for (const auto& member : ir.body) {
+    if (!member.syntax)
+      continue;
+    const size_t begin = next;
+    const size_t span = moduleMemberOrderSpan(*member.syntax);
+    if (member.node == &node)
+      return {begin, begin + span};
+    next += span;
+  }
+  return {0, 1};
+}
+
 void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    const Scope& parentScope, const ParamEnv& parentParams,
                    GenerateInferenceContext& context,
-                   std::vector<InferredGenerate>& out, bool forced);
+                   std::vector<InferredGenerate>& out, bool forced,
+                   size_t constructOrder, size_t constructEnd);
 
 /// Builds and infers one loop iteration or one selected if/case branch.
 ///
@@ -549,7 +584,8 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
                 const GenerateSubst& subst, bool bindGenvar,
                 const Scope& parentScope, const ParamEnv& parentParams,
                 GenerateInferenceContext& context,
-                std::vector<InferredGenerate>& out) {
+                std::vector<InferredGenerate>& out,
+                size_t constructOrder, size_t constructEnd) {
   auto holder = std::make_unique<GenerateIterationScope>();
   GenerateIterationScope* state = holder.get();
   // The iteration environment survives the call: generated constraints keep a
@@ -585,7 +621,13 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   for (const DeclIR& decl : branch.decls) {
     if (decl.name.empty())
       continue;
-    state->scope->addSignal(decl.name, decl.type);
+    size_t dims = 0;
+    if (decl.declarator)
+      dims = decl.declarator->dimensions.size();
+    else
+      dims = static_cast<size_t>(std::count(
+          decl.unpackedDimsText.begin(), decl.unpackedDimsText.end(), '['));
+    state->scope->addSignal(decl.name, decl.type, dims);
     const WidthExpr width =
         declarationWidth(decl, *state->scope, context.diagnostics);
     state->widths.emplace(decl.name, width);
@@ -674,19 +716,19 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
 
   local.decls = branch.decls;
   local.params = branch.params;
-  // Module-level EVAR controls (clock/reset/relaxedfsm) apply to generated
-  // blocks as well; generated block orders come after every module control.
+  // Module-level EVAR controls apply only when their source order precedes the
+  // generated block's construct-relative order; later module controls must not
+  // apply retroactively to an earlier generate construct.
   local.controls = module.controls;
-  size_t orderBase = 1;
-  for (const ControlIR& control : module.controls)
-    orderBase = std::max(orderBase, control.order + 1);
 
   local.instances = branch.instances;
   for (const BlockIR& source : branch.blocks) {
     BlockIR block;
     block.kind = source.kind;
     block.syntax = source.syntax;
-    block.order = orderBase + source.order;
+    block.order = constructOrder + source.order;
+    if (constructEnd > constructOrder)
+      block.order = std::min(block.order, constructEnd - 1);
     if (block.syntax &&
         (block.kind == BlockIR::Kind::Always || block.kind == BlockIR::Kind::Initial ||
          block.kind == BlockIR::Kind::Final)) {
@@ -901,7 +943,8 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
 
   NetGraph localGraph;
   collectNetGraph(local, resolved, localGraph, context.onAssignment,
-                  context.onSelectChain, &context.interfaceAccess);
+                  context.onSelectChain, &context.interfaceAccess,
+                  context.onInitializer);
   const size_t constraintEnd = context.constraints.size();
 
   solveLocalWidths(*state, context.constraints, constraintBegin, constraintEnd,
@@ -1152,7 +1195,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   for (const GenerateMemberIR& member : branch.members) {
     if (member.node)
       walkConstruct(*member.node, subst, localScope, localParams, context, out,
-                    /* forced */ true);
+                    /* forced */ true, constructOrder, constructEnd);
   }
 }
 
@@ -1179,6 +1222,9 @@ void checkSymbolicBranchConsistency(
           previous.typeName == signal.typeName &&
           previous.typePackage == signal.typePackage &&
           previous.typeText == signal.typeText &&
+          previous.typeUnpacked == signal.typeUnpacked &&
+          previous.typeCanonicalName == signal.typeCanonicalName &&
+          previous.typeCanonicalPackage == signal.typeCanonicalPackage &&
           previous.unpackedDimsText == signal.unpackedDimsText &&
           previous.width == signal.width;
       if (same)
@@ -1197,7 +1243,8 @@ void checkSymbolicBranchConsistency(
 void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    const Scope& parentScope, const ParamEnv& parentParams,
                    GenerateInferenceContext& context,
-                   std::vector<InferredGenerate>& out, bool forced) {
+                   std::vector<InferredGenerate>& out, bool forced,
+                   size_t constructOrder, size_t constructEnd) {
   // Pure SystemVerilog constructs at module level stay pass-through: no scope,
   // no local inference and no output change.
   if (!forced && !node.containsMetaHDL)
@@ -1209,7 +1256,8 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
         for (const GenerateMemberIR& member : branch.scope.members) {
           if (member.node)
             walkConstruct(*member.node, parentSubst, parentScope, parentParams,
-                          context, out, /* forced */ true);
+                          context, out, /* forced */ true, constructOrder,
+                          constructEnd);
         }
       }
       return;
@@ -1255,7 +1303,7 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                  /* iteration */ 0, /* value */ 0,
                  WidthExpr::symbol(node.genvarName), subst,
                  /* bindGenvar */ true, parentScope, parentParams, context,
-                 out);
+                 out, constructOrder, constructEnd);
       context.loopRepeats = savedRepeats;
       context.loopRepeatsExact = savedExact;
       return;
@@ -1280,7 +1328,7 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                      branchPlan, /* iteration */ 0, /* value */ 0,
                      WidthExpr::unknown(), parentSubst,
                      /* bindGenvar */ false, parentScope, parentParams, context,
-                     out);
+                     out, constructOrder, constructEnd);
         }
         context.loopRepeatsExact = savedExact;
         checkSymbolicBranchConsistency(node, out, begin, context.diagnostics);
@@ -1296,7 +1344,7 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
       inferScope(context.module, node, node.branches[plan.branch].scope, plan,
                  /* iteration */ 0, /* value */ 0, WidthExpr::unknown(),
                  parentSubst, /* bindGenvar */ false, parentScope, parentParams,
-                 context, out);
+                 context, out, constructOrder, constructEnd);
       return;
     }
   }
@@ -2092,9 +2140,12 @@ std::vector<InferredGenerate> inferGenerateLoops(
     ModuleIR& ir, GenerateInferenceContext& context) {
   std::vector<InferredGenerate> result;
   for (const GenerateMemberIR& member : ir.body) {
-    if (member.node)
-      walkConstruct(*member.node, GenerateSubst(), *ir.moduleScope, context.params,
-                    context, result, /* forced */ false);
+    if (!member.node)
+      continue;
+    const auto [orderBegin, orderEnd] =
+        generateConstructOrderRange(ir, *member.node);
+    walkConstruct(*member.node, GenerateSubst(), *ir.moduleScope, context.params,
+                  context, result, /* forced */ false, orderBegin, orderEnd);
   }
   for (const GenerateMemberIR& member : ir.body) {
     if (member.node)

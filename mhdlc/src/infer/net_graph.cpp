@@ -230,7 +230,8 @@ void applyRegexRule(InstanceConnection& connection, const boost::regex& regex,
 
 void applyRule(std::vector<InstanceConnection>& connections,
                const MetaHDLConnectionRuleSyntax& rule,
-               std::vector<Diagnostic>& diagnostics) {
+               std::vector<Diagnostic>& diagnostics,
+               std::set<std::string>& reportedInvalidRules) {
   ++gConnectionRuleStats.rules;
   if (rule.regex) {
     const std::string text = ruleText(rule.regex);
@@ -239,39 +240,37 @@ void applyRule(std::vector<InstanceConnection>& connections,
     boost::regex regex;
     const RegexRuleStatus status =
         compileRegexRule(text, pattern, replacement, regex);
-    if (status == RegexRuleStatus::Ok)
+    if (status == RegexRuleStatus::Ok) {
       ++gConnectionRuleStats.regexCompiles;
+    }
+    else {
+      // A malformed rule or bad pattern is a property of the rule, not of the
+      // connections it would apply to: report it once per rule.
+      if (reportedInvalidRules.insert(text).second) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.bad-connection-rule",
+            status == RegexRuleStatus::BadRule
+                ? "invalid connection regex rule '" + text + "'"
+                : "invalid connection regex '" + pattern + "'",
+            rule.regex.location()));
+      }
+      return;
+    }
     for (auto& connection : connections) {
       if (connection.unconnected || connection.netName.empty() ||
           connection.direction == PortDir::Interface)
         continue;
       ++gConnectionRuleStats.applications;
-      // Invalid rules stay reported per connection, as before, but the
-      // pattern/compilation work is shared.
-      switch (status) {
-        case RegexRuleStatus::BadRule:
-          diagnostics.push_back(Diagnostic::error(
-              "mhdl::infer.bad-connection-rule",
-              "invalid connection regex rule '" + text + "'"));
-          break;
-        case RegexRuleStatus::BadRegex:
-          diagnostics.push_back(Diagnostic::error(
-              "mhdl::infer.bad-connection-rule",
-              "invalid connection regex '" + pattern + "'", connection.location));
-          break;
-        case RegexRuleStatus::Ok:
-          try {
-            applyRegexRule(connection, regex, replacement);
-          }
-          catch (const boost::regex_error&) {
-            // Compilation succeeded, but a runtime complexity/stack error can
-            // still surface; report it at this connection and keep going like
-            // the per-connection implementation did.
-            diagnostics.push_back(Diagnostic::error(
-                "mhdl::infer.bad-connection-rule",
-                "invalid connection regex '" + pattern + "'", connection.location));
-          }
-          break;
+      try {
+        applyRegexRule(connection, regex, replacement);
+      }
+      catch (const boost::regex_error&) {
+        // Compilation succeeded, but a runtime complexity/stack error can
+        // still surface; report it at this connection and keep going like
+        // the per-connection implementation did.
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.bad-connection-rule",
+            "invalid connection regex '" + pattern + "'", connection.location));
       }
     }
     return;
@@ -351,6 +350,9 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
                                                std::vector<Diagnostic>& diagnostics) {
   std::vector<ResolvedInstance> result;
   result.reserve(ir.instances.size());
+  // Invalid rules are reported once per rule text within the module, however
+  // many connections or instances encounter them.
+  std::set<std::string> reportedInvalidRules;
   for (const auto& instance : ir.instances) {
     ResolvedInstance resolved;
     resolved.instance = &instance;
@@ -420,7 +422,7 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
         }
         else if (item->kind == SyntaxKind::MetaHDLConnectionRule) {
           applyRule(resolved.connections, item->as<MetaHDLConnectionRuleSyntax>(),
-                    diagnostics);
+                    diagnostics, reportedInvalidRules);
         }
       }
     }
@@ -446,20 +448,44 @@ std::string normalizeTypeText(std::string_view text) {
 
 /// True when two type states describe the same type.
 ///
-/// Named types compare by name; a missing package on either side matches any
-/// package (the name is unambiguous enough for the M2 narrow rule). Inline
-/// types have no name and compare by normalized source text.
+/// Named types compare by canonical name. Unpacked types have nominal
+/// per-declaration identity, so a package identity is exact: a package-less
+/// local type never matches a package-qualified type with the same spelling.
+/// Packed typed declarations keep the existing local-shadowing match rule.
+/// Inline types have no name and compare by normalized source text.
 bool sameTypeState(const TypeState& lhs, const TypeState& rhs) {
   if (!lhs.isTyped || !rhs.isTyped)
     return false;
-  if (!lhs.typeName.empty() && !rhs.typeName.empty()) {
+  if (lhs.unpacked != rhs.unpacked)
+    return false;
+  // Canonical identity resolves alias chains (and distinguishes separate
+  // anonymous inline declarations); fall back to the legacy name/text rules
+  // when either side has no canonical identity (e.g. a packed array of a
+  // named typedef keeps its source name only).
+  if (!lhs.canonicalName.empty() && !rhs.canonicalName.empty()) {
+    if (lhs.canonicalName != rhs.canonicalName)
+      return false;
+    if (lhs.unpacked) {
+      if (!lhs.canonicalPackage.empty() || !rhs.canonicalPackage.empty())
+        return lhs.canonicalPackage == rhs.canonicalPackage;
+      return true;
+    }
+    return lhs.canonicalPackage.empty() || rhs.canonicalPackage.empty() ||
+           lhs.canonicalPackage == rhs.canonicalPackage;
+  }
+  if (!lhs.typeName.empty() || !rhs.typeName.empty()) {
+    if (lhs.typeName.empty() || rhs.typeName.empty())
+      return false;
     if (lhs.typeName != rhs.typeName)
       return false;
+    if (lhs.unpacked) {
+      if (!lhs.typePackage.empty() || !rhs.typePackage.empty())
+        return lhs.typePackage == rhs.typePackage;
+      return true;
+    }
     return lhs.typePackage.empty() || rhs.typePackage.empty() ||
            lhs.typePackage == rhs.typePackage;
   }
-  if (!lhs.typeName.empty() || !rhs.typeName.empty())
-    return false;
   return !lhs.typeText.empty() &&
          normalizeTypeText(lhs.typeText) == normalizeTypeText(rhs.typeText);
 }
@@ -491,6 +517,10 @@ TypeState typeStateOf(const mhdlc::PortInfo& port) {
   state.typePackage = port.typePackage;
   state.typeText = port.typeText;
   state.typeKind = port.typeKind;
+  state.unpacked = port.typeUnpacked;
+  state.canonicalName = port.typeCanonicalName;
+  state.canonicalPackage = port.typeCanonicalPackage;
+  state.members = port.members;
   return state;
 }
 
@@ -529,6 +559,9 @@ TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
     state.typePackage = decl.typePackage;
     state.typeText = decl.typeText;
     state.typeKind = decl.typeKind;
+    state.unpacked = decl.typeUnpacked;
+    state.canonicalName = decl.typeCanonicalName;
+    state.canonicalPackage = decl.typeCanonicalPackage;
     auto [it, inserted] = declared.emplace(decl.name, state);
     if (inserted)
       continue;
@@ -624,9 +657,11 @@ class Walker {
 public:
   Walker(const ModuleIR& ir, NetGraph& graph, const AssignmentCallback* onAssignment,
          const SelectChainCallback* onSelectChain,
-         const InterfaceAccessContext* interfaces) :
+         const InterfaceAccessContext* interfaces,
+         const InitializerCallback* onInitializer) :
       ir_(ir), graph_(graph), onAssignment_(onAssignment),
-      onSelectChain_(onSelectChain), interfaces_(interfaces) {}
+      onSelectChain_(onSelectChain), interfaces_(interfaces),
+      onInitializer_(onInitializer) {}
 
   void run() {
     // A net declaration initializer (`wire w = a & b;`) is a continuous net
@@ -639,8 +674,14 @@ public:
     // branch declarations): the generated net itself stays block-local while
     // reads of enclosing signals merge into the module graph.
     for (const auto& decl : ir_.decls) {
-      if (decl.kind != DeclIR::Kind::Net || !decl.declarator ||
-          !decl.declarator->initializer)
+      if (!decl.declarator || !decl.declarator->initializer)
+        continue;
+      if (onInitializer_) {
+        (*onInitializer_)(decl.type, declarationDims(decl), decl.name,
+                          *decl.declarator->initializer->expr, *ir_.moduleScope,
+                          decl.location);
+      }
+      if (decl.kind != DeclIR::Kind::Net)
         continue;
       graph_.addDriver(decl.name, decl.location, &decl);
       readExpression(*decl.declarator->initializer->expr, *ir_.moduleScope);
@@ -694,6 +735,32 @@ public:
   }
 
 private:
+  static size_t declarationDims(const DeclIR& decl) {
+    if (decl.declarator)
+      return decl.declarator->dimensions.size();
+    size_t count = 0;
+    for (char c : decl.unpackedDimsText) {
+      if (c == '[')
+        ++count;
+    }
+    return count;
+  }
+
+  /// Validates every declarator initializer of a local data/net declaration.
+  template<typename TDecl>
+  void walkLocalDeclaration(const TDecl& decl, const Scope& scope) {
+    if (!onInitializer_ || !decl.type)
+      return;
+    for (auto* declarator : decl.declarators) {
+      if (!declarator || !declarator->initializer)
+        continue;
+      const std::string name(declarator->name.valueText());
+      (*onInitializer_)(decl.type, declarator->dimensions.size(), name,
+                        *declarator->initializer->expr, scope,
+                        declarator->name.location());
+    }
+  }
+
   /// Resolves an EVAR-like control (`metahdl clock = X;`) as of @a blockOrder.
   /// Assignments take effect from their source position onward, so a block only
   /// sees assignments that precede it. Without one, @a fallback applies.
@@ -757,7 +824,8 @@ private:
             continue;
           writeTarget(*item->target, *ir_.moduleScope, block.syntax);
           if (onAssignment_)
-            (*onAssignment_)(*item->target, *item->expr, *ir_.moduleScope);
+            (*onAssignment_)(*item->target, *item->expr, *ir_.moduleScope,
+                             AssignmentKind::Blocking);
           readExpression(*item->expr, *ir_.moduleScope);
           if (item->resetValue)
             readExpression(*item->resetValue, *ir_.moduleScope);
@@ -812,7 +880,11 @@ private:
         continue;
       switch (item->kind) {
         case SyntaxKind::DataDeclaration:
+          walkLocalDeclaration(item->as<DataDeclarationSyntax>(), scope);
+          continue;
         case SyntaxKind::NetDeclaration:
+          walkLocalDeclaration(item->as<NetDeclarationSyntax>(), scope);
+          continue;
         case SyntaxKind::TypedefDeclaration:
         case SyntaxKind::ParameterDeclarationStatement:
           continue;
@@ -836,9 +908,15 @@ private:
         for (auto* item : block.items) {
           if (!item)
             continue;
-          if (item->kind == SyntaxKind::DataDeclaration ||
-              item->kind == SyntaxKind::NetDeclaration ||
-              item->kind == SyntaxKind::TypedefDeclaration)
+          if (item->kind == SyntaxKind::DataDeclaration) {
+            walkLocalDeclaration(item->as<DataDeclarationSyntax>(), blockScope);
+            continue;
+          }
+          if (item->kind == SyntaxKind::NetDeclaration) {
+            walkLocalDeclaration(item->as<NetDeclarationSyntax>(), blockScope);
+            continue;
+          }
+          if (item->kind == SyntaxKind::TypedefDeclaration)
             continue;
           if (ExpressionSyntax::isKind(item->kind))
             handleExpression(item->as<ExpressionSyntax>(), blockScope, site);
@@ -890,8 +968,16 @@ private:
             continue;
           if (initializer->kind == SyntaxKind::ForVariableDeclaration) {
             auto& decl = initializer->as<ForVariableDeclarationSyntax>();
-            if (decl.declarator->initializer)
+            if (decl.declarator->initializer) {
+              if (onInitializer_ && decl.type) {
+                (*onInitializer_)(
+                    decl.type, decl.declarator->dimensions.size(),
+                    decl.declarator->name.valueText(),
+                    *decl.declarator->initializer->expr, loopScope,
+                    decl.declarator->name.location());
+              }
               readExpression(*decl.declarator->initializer->expr, loopScope);
+            }
           }
           else if (ExpressionSyntax::isKind(initializer->kind)) {
             handleExpression(initializer->as<ExpressionSyntax>(), loopScope, site);
@@ -987,34 +1073,50 @@ private:
 
   void handleExpression(const ExpressionSyntax& expr, const Scope& scope,
                         const void* site) {
-    if (BinaryExpressionSyntax::isKind(expr.kind)) {
-      auto& binary = expr.as<BinaryExpressionSyntax>();
-      if (isAssignmentKind(expr.kind)) {
+    // A parenthesized assignment `(a = b);` is still an assignment: unwrap the
+    // parentheses before classifying the expression.
+    const ExpressionSyntax* current = &expr;
+    while (current->kind == SyntaxKind::ParenthesizedExpression) {
+      current = current->as<ParenthesizedExpressionSyntax>().expression;
+      if (!current)
+        return;
+    }
+    const ExpressionSyntax& inner = *current;
+    if (BinaryExpressionSyntax::isKind(inner.kind)) {
+      auto& binary = inner.as<BinaryExpressionSyntax>();
+      if (isAssignmentKind(inner.kind)) {
         writeTarget(*binary.left, scope, site);
-        if (onAssignment_)
-          (*onAssignment_)(*binary.left, *binary.right, scope);
-        if (isCompoundAssignmentKind(expr.kind))
+        if (onAssignment_) {
+          const AssignmentKind kind =
+              inner.kind == SyntaxKind::NonblockingAssignmentExpression
+                  ? AssignmentKind::Nonblocking
+                  : (isCompoundAssignmentKind(inner.kind)
+                         ? AssignmentKind::Compound
+                         : AssignmentKind::Blocking);
+          (*onAssignment_)(*binary.left, *binary.right, scope, kind);
+        }
+        if (isCompoundAssignmentKind(inner.kind))
           readExpression(*binary.left, scope);
         readExpression(*binary.right, scope);
         return;
       }
     }
-    if (isIncDecKind(expr.kind)) {
+    if (isIncDecKind(inner.kind)) {
       const ExpressionSyntax* operand = nullptr;
-      if (expr.kind == SyntaxKind::PostincrementExpression ||
-          expr.kind == SyntaxKind::PostdecrementExpression) {
-        operand = expr.as<PostfixUnaryExpressionSyntax>().operand;
+      if (inner.kind == SyntaxKind::PostincrementExpression ||
+          inner.kind == SyntaxKind::PostdecrementExpression) {
+        operand = inner.as<PostfixUnaryExpressionSyntax>().operand;
       }
       else {
-        operand = expr.as<PrefixUnaryExpressionSyntax>().operand;
+        operand = inner.as<PrefixUnaryExpressionSyntax>().operand;
       }
       writeTarget(*operand, scope, site);
       if (onAssignment_)
-        (*onAssignment_)(*operand, *operand, scope);
+        (*onAssignment_)(*operand, *operand, scope, AssignmentKind::Increment);
       readExpression(*operand, scope);
       return;
     }
-    readExpression(expr, scope);
+    readExpression(inner, scope);
   }
 
   void readSelector(const ElementSelectSyntax& select, const Scope& scope) {
@@ -1112,6 +1214,66 @@ private:
           location, baseName, member);
       return;
     }
+    // An unpacked interface signal is supported with packed-rule width
+    // inference; recommend a packed type once per underlying type on the first
+    // access in this module.
+    if (signal->unpacked && interfaces_->diagnostics) {
+      std::string key;
+      const auto scopedKey = [&](std::string_view name, std::string_view package) {
+        if (!package.empty())
+          return std::string(package) + "::" + std::string(name);
+        // An interface-local typedef already carries its owning interface.
+        if (name.starts_with("module:"))
+          return std::string(name);
+        if (!reference.interfaceType.empty())
+          return "module:" + std::string(reference.interfaceType) + "::" +
+                 std::string(name);
+        return std::string(name);
+      };
+      if (!signal->canonicalName.empty())
+        key = scopedKey(signal->canonicalName, signal->canonicalPackage);
+      else if (!signal->typeName.empty())
+        key = scopedKey(signal->typeName, signal->typePackage);
+      else
+        key = "inline:" + std::string(baseName) + "." + std::string(member);
+      if (interfaces_->warnedUnpackedSignals.insert(key).second) {
+        const std::string label =
+            signal->typeName.empty()
+                ? std::string("struct/union")
+                : ((signal->typePackage.empty()
+                        ? std::string()
+                        : signal->typePackage + "::") +
+                   signal->typeName);
+        interfaces_->diagnostics->push_back(Diagnostic::warning(
+            "mhdl::infer.unpacked-type",
+            "unpacked struct/union type '" + label +
+                "' is supported with packed-rule width inference; use a packed "
+                "struct/union type instead",
+            location));
+      }
+      // Nested inline records inside the signal type warn once per canonical
+      // member path, matching the module-level warning deduplication.
+      const auto warnNested =
+          [&](const auto& members, auto&& self) -> void {
+        for (const auto& nested : members) {
+          if (nested.typeName.empty() && nested.unpacked &&
+              !nested.canonicalName.empty()) {
+            const std::string key =
+                scopedKey(nested.canonicalName, nested.canonicalPackage);
+            if (interfaces_->warnedUnpackedSignals.insert(key).second) {
+              interfaces_->diagnostics->push_back(Diagnostic::warning(
+                  "mhdl::infer.unpacked-type",
+                  "unpacked struct/union type is supported with packed-rule "
+                  "width inference; use a packed struct/union type instead",
+                  location));
+            }
+          }
+          if (!nested.members.empty())
+            self(nested.members, self);
+        }
+      };
+      warnNested(signal->members, warnNested);
+    }
 
     // A declared interface instance is a hierarchical reference: SV 25.10
     // makes the modport irrelevant, so only existence is checked.
@@ -1188,6 +1350,18 @@ private:
             if (interfaceMember(*scoped.left, member.identifier.valueText(),
                                 member.identifier.location(), /*write=*/true, scope))
               return;
+          }
+          else if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
+            auto& member = scoped.right->as<IdentifierSelectNameSyntax>();
+            if (interfaceMember(*scoped.left, member.identifier.valueText(),
+                                member.identifier.location(), /*write=*/true,
+                                scope)) {
+              for (auto* select : member.selectors) {
+                if (select)
+                  readSelector(*select, scope);
+              }
+              return;
+            }
           }
           writeTarget(*scoped.left, scope, site);
         }
@@ -1341,6 +1515,18 @@ private:
                                 member.identifier.location(), /*write=*/false,
                                 scope))
               return;
+          }
+          else if (scoped.right->kind == SyntaxKind::IdentifierSelectName) {
+            auto& member = scoped.right->as<IdentifierSelectNameSyntax>();
+            if (interfaceMember(*scoped.left, member.identifier.valueText(),
+                                member.identifier.location(), /*write=*/false,
+                                scope)) {
+              for (auto* select : member.selectors) {
+                if (select)
+                  readSelector(*select, scope);
+              }
+              return;
+            }
           }
           readExpression(*scoped.left, scope);
         }
@@ -1571,6 +1757,7 @@ private:
   const AssignmentCallback* onAssignment_ = nullptr;
   const SelectChainCallback* onSelectChain_ = nullptr;
   const InterfaceAccessContext* interfaces_ = nullptr;
+  const InitializerCallback* onInitializer_ = nullptr;
   const std::vector<ResolvedInstance>* instances_ = nullptr;
   /// Diagnostics already reported for each interface member access location.
   std::set<std::string> reportedInterfaceAccess_;
@@ -1583,8 +1770,9 @@ private:
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
                      NetGraph& graph, const AssignmentCallback* onAssignment,
                      const SelectChainCallback* onSelectChain,
-                     const InterfaceAccessContext* interfaces) {
-  Walker walker(ir, graph, onAssignment, onSelectChain, interfaces);
+                     const InterfaceAccessContext* interfaces,
+                     const InitializerCallback* onInitializer) {
+  Walker walker(ir, graph, onAssignment, onSelectChain, interfaces, onInitializer);
   walker.setInstances(&instances);
   walker.run();
 }

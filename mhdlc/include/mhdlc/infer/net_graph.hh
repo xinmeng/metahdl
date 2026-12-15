@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,6 +66,13 @@ struct TypeState {
   std::string typePackage;
   std::string typeText;
   IbTypeKind typeKind = IbTypeKind::Unknown;
+  /// True when the type is an unpacked struct/union (or an alias).
+  bool unpacked = false;
+  /// Canonical identity (alias chains resolved, inline records identified).
+  std::string canonicalName;
+  std::string canonicalPackage;
+  /// Member layout of a named/inline struct/union port type.
+  std::vector<IbTypeMemberInfo> members;
 };
 
 /// Result of typing instance connections and typed declarations.
@@ -83,7 +91,9 @@ struct TypeResult {
 inline bool identicalTypeState(const TypeState& lhs, const TypeState& rhs) {
   return lhs.isTyped == rhs.isTyped && lhs.typeName == rhs.typeName &&
          lhs.typePackage == rhs.typePackage && lhs.typeText == rhs.typeText &&
-         lhs.typeKind == rhs.typeKind;
+         lhs.typeKind == rhs.typeKind && lhs.unpacked == rhs.unpacked &&
+         lhs.canonicalName == rhs.canonicalName &&
+         lhs.canonicalPackage == rhs.canonicalPackage;
 }
 
 /// Resolves every instance connection rule of @a ir into concrete net names.
@@ -179,6 +189,9 @@ struct InterfaceAccessContext {
   /// Receives the member-access diagnostics. Null suppresses them (used by
   /// walks that only measure widths).
   std::vector<Diagnostic>* diagnostics = nullptr;
+  /// Canonical keys of unpacked interface signal types already warned about,
+  /// shared across every walk (module body and generate iterations).
+  mutable std::set<std::string> warnedUnpackedSignals;
 
   bool empty() const { return references.empty(); }
   const InterfaceReference* find(std::string_view name) const;
@@ -193,27 +206,50 @@ struct InterfaceAccessContext {
   const IbInterfaceInfo* definition(std::string_view interfaceType) const;
 };
 
+/// Operator form of one assignment discovered by the body walker.
+enum class AssignmentKind {
+  Blocking,
+  Nonblocking,
+  /// Compound operator (`+=`, `&=`, `<<=`, ...): an update, never a whole copy.
+  Compound,
+  /// Increment/decrement: an update, never a whole copy.
+  Increment,
+};
+
 /// Callback invoked for every assignment discovered by the body walker.
 /// Used by width inference; the scope is the lexical scope of the assignment.
 using AssignmentCallback =
     std::function<void(const slang::syntax::ExpressionSyntax& lhs,
-                       const slang::syntax::ExpressionSyntax& rhs, const Scope& scope)>;
+                       const slang::syntax::ExpressionSyntax& rhs, const Scope& scope,
+                       AssignmentKind kind)>;
 
 /// Callback invoked for every element/part-select expression with its lexical
 /// scope. Used to infer the packed shape of undeclared select bases (MDA).
 using SelectChainCallback =
     std::function<void(const slang::syntax::ExpressionSyntax& expr, const Scope& scope)>;
 
+/// Callback invoked for a declaration initializer with its declared type and
+/// live lexical scope. Used to validate unpacked-type initializers (which a
+/// plain assignment walk never sees).
+using InitializerCallback = std::function<void(
+    const slang::syntax::DataTypeSyntax* type, size_t unpackedDims,
+    std::string_view name, const slang::syntax::ExpressionSyntax& initializer,
+    const Scope& scope, slang::SourceLocation location)>;
+
 /// Walks @a ir and populates @a graph with sources and sinks.
 /// When @a onAssignment is provided it is invoked for every blocking,
-/// nonblocking and compound assignment (including ff item targets).
+/// nonblocking and compound assignment (including ff item targets) with the
+/// operator form.
 /// When @a onSelectChain is provided it is invoked for every element/part
 /// select expression (including the inner links of a chain).
+/// When @a onInitializer is provided it is invoked for every declaration
+/// initializer expression.
 /// When @a interfaces is provided, member accesses on a recorded interface
 /// reference are validated and never enter @a graph.
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
                      NetGraph& graph, const AssignmentCallback* onAssignment = nullptr,
                      const SelectChainCallback* onSelectChain = nullptr,
-                     const InterfaceAccessContext* interfaces = nullptr);
+                     const InterfaceAccessContext* interfaces = nullptr,
+                     const InitializerCallback* onInitializer = nullptr);
 
 } // namespace mhdlc::infer

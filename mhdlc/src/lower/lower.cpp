@@ -346,6 +346,53 @@ std::string_view sourceFileName(const EmitContext& ctx, slang::SourceLocation lo
   return ctx.sourceManager->getFileName(location);
 }
 
+/// Rejects module-item declarations from a preserved include: the replayed
+/// directive would declare them at file scope while lowering also synthesizes
+/// them into the module header/body. Parameters, typedefs, functions, instances
+/// and statements keep their existing filtered behavior.
+void validatePreservedIncludes(const slang::syntax::MetaHDLModuleSyntax& unit,
+                               const infer::ModuleIR& ir,
+                               const EmitContext& ctx) {
+  if (ctx.suppressedBuffers.empty())
+    return;
+  for (const auto* member : unit.members) {
+    if (!member || !includedMember(*member, ctx))
+      continue;
+    using slang::syntax::SyntaxKind;
+    bool rejects = false;
+    switch (member->kind) {
+      case SyntaxKind::PortDeclaration:
+      case SyntaxKind::MetaHDLForcePortDeclaration:
+      case SyntaxKind::NetDeclaration:
+      case SyntaxKind::MetaHDLNonPortDeclaration:
+        rejects = true;
+        break;
+      case SyntaxKind::DataDeclaration:
+        rejects = !isInstanceDeclaration(
+            ir, member->as<slang::syntax::DataDeclarationSyntax>());
+        break;
+      default:
+        break;
+    }
+    if (!rejects)
+      continue;
+    const slang::SourceLocation location = member->getFirstToken().location();
+    std::string_view fileName = sourceFileName(ctx, location);
+    if (const size_t slash = fileName.find_last_of("/\\");
+        slash != std::string_view::npos)
+      fileName.remove_prefix(slash + 1);
+    std::string includeName(fileName);
+    if (includeName.empty())
+      includeName = "<include>";
+    throw LowerError(Diagnostic{
+        "mhdl::lower.preserved-include",
+        "preserved include '" + includeName +
+            "' declares module ports, nets, variables or nonport items; preserve "
+            "only parameters, typedefs, functions, instances or statements",
+        location});
+  }
+}
+
 } // namespace
 
 /// `` `line <line> "<file>" 0`` for a synthesized chunk. Output is opt-in via
@@ -794,6 +841,8 @@ std::string fsmResetName(const infer::ModuleIR& ir,
 std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                         const infer::InferredModule& inferred,
                         const EmitContext& ctx) {
+  validatePreservedIncludes(unit, inferred.ir, ctx);
+
   std::string out;
   // Preserve include mode: replay the preserved `include directives at the top
   // of the output; the content they pulled in was suppressed from the body, so
@@ -1070,10 +1119,22 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
       // An instance array keeps its source form: inference already resolved
       // its connections (enclosing ports are inferred), and lowering must not
       // expand it into a scalar instance.
-      if (!isInstanceArray(inferred.instances[*index])) {
+      const infer::InferredInstance& instance = inferred.instances[*index];
+      if (isInstanceArray(instance)) {
+        if (instanceArrayRequiresScalarExpansion(instance)) {
+          throw LowerError(Diagnostic{
+              "mhdl::lower.instance-array",
+              "instance array '" + instanceNames[*index] +
+                  "' uses MetaHDL connection rules or implicit defaults; "
+                  "expand it into scalar instances or use explicit "
+                  ".port(actual) connections",
+              member->getFirstToken().location()});
+        }
+      }
+      else {
         std::string body;
         appendLineDirective(body, ctx, member->getFirstToken().location());
-        appendInstanceBlock(body, inferred.instances[*index], instanceNames[*index], ctx);
+        appendInstanceBlock(body, instance, instanceNames[*index], ctx);
         appendSynthesizedChunk(out, synthesizedLeading(), std::move(body), firstChunk);
         firstChunk = false;
         needLineDirective = true;

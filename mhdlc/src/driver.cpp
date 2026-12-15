@@ -539,8 +539,27 @@ fs::path Compiler::outputDirectoryFor(const std::string& sourcePath) const {
   return outputBase;
 }
 
+namespace {
+
+bool isSafeOutfileName(const std::string& name) {
+  if (name.empty() || name == "." || name == "..")
+    return false;
+  if (name.find('/') != std::string::npos ||
+      name.find('\\') != std::string::npos)
+    return false;
+  return true;
+}
+
+} // namespace
+
 bool Compiler::writeOutput(const std::string& sourcePath, const MetaHDLVariables& variables,
                            std::string_view text) {
+  if (!isSafeOutfileName(variables.outfile)) {
+    reportError("mhdl::driver.outfile",
+                "metahdl outfile must be a file name without path components; got '" +
+                    variables.outfile + "'");
+    return false;
+  }
   const std::string extension = opt_.verilog ? ".v" : ".sv";
   fs::path path = outputDirectoryFor(sourcePath) / (variables.outfile + extension);
   path = path.lexically_normal();
@@ -822,7 +841,8 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   }
   if (!exitRequested_) {
     for (const auto& dependency : deferredDependencies) {
-      if (moduleDb_.findInterface(dependency.moduleName) != nullptr)
+      if (knownModules_.contains(dependency.moduleName) ||
+          moduleDb_.findInterface(dependency.moduleName) != nullptr)
         continue;
       if (hierarchyDepthExceeded(dependency))
         continue;

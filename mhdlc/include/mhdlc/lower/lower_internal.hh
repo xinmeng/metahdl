@@ -322,6 +322,12 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
 /// inferred, but lowering prints the original member to keep the array form.
 bool isInstanceArray(const infer::InferredInstance& instance);
 
+/// True when an instance array's connections cannot be preserved as a single
+/// source statement because MetaHDL connection rules, bare/dotless items or
+/// implicit defaults require per-instance scalar expansion. Explicit
+/// `.port(actual)` connections (including an empty `.port()`) stay false.
+bool instanceArrayRequiresScalarExpansion(const infer::InferredInstance& instance);
+
 /// Emits the active generate constructs of one module (M2 A3).
 ///
 /// Inference produced `InferredModule::generates` in pre-order: an outer loop

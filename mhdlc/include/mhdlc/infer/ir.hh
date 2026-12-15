@@ -8,6 +8,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "mhdlc/infer/diagnostics.hh"
@@ -77,6 +78,11 @@ public:
 
   Kind kind() const { return kind_; }
   bool isModuleScope() const { return kind_ == Kind::Module; }
+  /// Name of the module owning this scope, used to namespace the canonical
+  /// identity of module-local typedefs (`module:<name>::<typedef>`). Empty for
+  /// scopes not created for a named module.
+  const std::string& moduleName() const { return moduleName_; }
+  void setModuleName(std::string name) { moduleName_ = std::move(name); }
   /// True for a module-like scope created for a generate iteration. Its
   /// lifetime covers the module width fixed point (unlike a procedure block
   /// scope), so callbacks may retain a pointer to it.
@@ -84,12 +90,16 @@ public:
   const Scope* parent() const { return parent_; }
 
   /// Adds a procedure-local name (declaration or loop iteration variable).
+  /// @a unpackedDims is the number of unpacked declarator dimensions.
   void addLocal(std::string_view name,
-                const slang::syntax::DataTypeSyntax* type = nullptr);
+                const slang::syntax::DataTypeSyntax* type = nullptr,
+                size_t unpackedDims = 0);
 
-  /// Adds a module-level signal.
+  /// Adds a module-level signal. @a unpackedDims is the number of unpacked
+  /// declarator dimensions (storage shape).
   void addSignal(std::string_view name,
-                 const slang::syntax::DataTypeSyntax* type = nullptr);
+                 const slang::syntax::DataTypeSyntax* type = nullptr,
+                 size_t unpackedDims = 0);
 
   /// Adds a module-level parameter.
   void addParam(std::string_view name,
@@ -131,6 +141,10 @@ public:
 
   const slang::syntax::DataTypeSyntax* localType(std::string_view name) const;
   const slang::syntax::DataTypeSyntax* signalType(std::string_view name) const;
+  /// Unpacked declarator dimension count recorded for a name in this scope
+  /// (0 when absent or none); used to consume root storage selects.
+  size_t localUnpackedDims(std::string_view name) const;
+  size_t signalUnpackedDims(std::string_view name) const;
   const slang::syntax::ExpressionSyntax* paramDefault(std::string_view name) const;
   const slang::syntax::DataTypeSyntax* paramType(std::string_view name) const;
   const slang::syntax::DataTypeSyntax* subroutineReturnType(std::string_view name) const;
@@ -161,9 +175,12 @@ private:
   Kind kind_ = Kind::Module;
   bool generate_ = false;
   const Scope* parent_ = nullptr;
+  std::string moduleName_;
   std::unordered_set<std::string> locals_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> localTypes_;
+  std::unordered_map<std::string, size_t> localUnpackedDims_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> signals_;
+  std::unordered_map<std::string, size_t> signalUnpackedDims_;
   std::unordered_map<std::string, const slang::syntax::ExpressionSyntax*> params_;
   std::unordered_set<std::string> localParams_;
   std::unordered_map<std::string, const slang::syntax::DataTypeSyntax*> paramTypes_;
@@ -259,6 +276,14 @@ struct DeclIR {
   std::string typeName;    // typedef name; empty for inline types
   std::string typePackage; // package owning typeName
   IbTypeKind typeKind = IbTypeKind::Unknown;
+  /// True when the declaration type is an unpacked struct/union (or an alias).
+  bool typeUnpacked = false;
+  /// Canonical identity of the declaration type (alias chains resolved; inline
+  /// records carry a unique identity).
+  std::string typeCanonicalName;
+  std::string typeCanonicalPackage;
+  /// True when packed dimensions/selectors were applied to an unpacked type.
+  bool typePackedSelectorsOnUnpacked = false;
   /// True when ModuleDB resolved @c typeName. False for inline types and for
   /// named types the database does not know; callers report
   /// `mhdl::infer.unknown-type` for the latter.

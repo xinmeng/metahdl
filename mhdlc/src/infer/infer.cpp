@@ -226,6 +226,14 @@ void collectLValueNames(const ExpressionSyntax& expr, const Scope& scope,
     case SyntaxKind::MemberAccessExpression:
       collectLValueNames(*expr.as<MemberAccessExpressionSyntax>().left, scope, names);
       return;
+    case SyntaxKind::ScopedName: {
+      // MetaHDL parses `a.b` (and `a.b[i]`) as a ScopedName with the Dot
+      // separator; the lvalue root is the leftmost name.
+      auto& scoped = expr.as<ScopedNameSyntax>();
+      if (scoped.separator.kind == slang::parsing::TokenKind::Dot)
+        collectLValueNames(*scoped.left, scope, names);
+      return;
+    }
     case SyntaxKind::ParenthesizedExpression:
       collectLValueNames(*expr.as<ParenthesizedExpressionSyntax>().expression, scope,
                          names);
@@ -2719,6 +2727,755 @@ const InferredPort* InferredModule::findPort(std::string_view name) const {
   return nullptr;
 }
 
+namespace {
+
+/// Removes all whitespace so type spellings that differ only in layout compare
+/// equal.
+std::string normalizeUnpackedTypeText(std::string_view text) {
+  std::string result;
+  result.reserve(text.size());
+  for (char c : text) {
+    if (!std::isspace(static_cast<unsigned char>(c)))
+      result.push_back(c);
+  }
+  return result;
+}
+
+std::string unpackedTypeQualifiedName(std::string_view name,
+                                      std::string_view package) {
+  if (package.empty())
+    return std::string(name);
+  return std::string(package) + "::" + std::string(name);
+}
+
+/// Strips the internal `module:<owner>::` prefix used to make module-local type
+/// identities nominal, so warnings keep showing the source spelling.
+std::string unpackedTypeDisplayName(std::string_view name) {
+  constexpr std::string_view prefix = "module:";
+  if (name.starts_with(prefix)) {
+    const size_t separator = name.find("::");
+    if (separator != std::string_view::npos)
+      return std::string(name.substr(separator + 2));
+  }
+  return std::string(name);
+}
+
+/// Key used to deduplicate unpacked-type warnings across alias spelling, local
+/// and package typedefs, inline declarations and interface signals.
+std::string unpackedTypeWarningKey(std::string_view canonicalName,
+                                   std::string_view canonicalPackage,
+                                   std::string_view owner,
+                                   std::string_view typeName,
+                                   std::string_view typePackage,
+                                   std::string_view typeText) {
+  const auto keyFor = [&](std::string_view name, std::string_view package) {
+    if (!package.empty())
+      return unpackedTypeQualifiedName(name, package);
+    // A module-local typedef already carries its owning module.
+    if (name.starts_with("module:"))
+      return std::string(name);
+    if (!owner.empty())
+      return "module:" + std::string(owner) + "::" + std::string(name);
+    return std::string(name);
+  };
+  if (!canonicalName.empty())
+    return keyFor(canonicalName, canonicalPackage);
+  if (!typeName.empty())
+    return keyFor(typeName, typePackage);
+  return "inline:" + normalizeUnpackedTypeText(typeText);
+}
+
+/// One step of an lvalue/reference chain: a member field or a bit/part
+/// select applied to the current value.
+struct UnpackedChainStep {
+  enum class Kind { Field, Select };
+  Kind kind = Kind::Field;
+  std::string field;
+};
+
+struct UnpackedChain {
+  std::string root;
+  std::vector<UnpackedChainStep> steps;
+  bool valid = true;
+};
+
+bool appendUnpackedMemberPart(const NameSyntax& name, UnpackedChain& chain) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName: {
+      const std::string field(name.as<IdentifierNameSyntax>().identifier.valueText());
+      if (field.empty())
+        return false;
+      chain.steps.push_back({UnpackedChainStep::Kind::Field, field});
+      return true;
+    }
+    case SyntaxKind::IdentifierSelectName: {
+      auto& selectName = name.as<IdentifierSelectNameSyntax>();
+      const std::string field(selectName.identifier.valueText());
+      if (field.empty())
+        return false;
+      chain.steps.push_back({UnpackedChainStep::Kind::Field, field});
+      for (const auto* select : selectName.selectors) {
+        if (select)
+          chain.steps.push_back({UnpackedChainStep::Kind::Select, {}});
+      }
+      return true;
+    }
+    case SyntaxKind::ScopedName: {
+      auto& scoped = name.as<ScopedNameSyntax>();
+      if (scoped.separator.kind != slang::parsing::TokenKind::Dot)
+        return false;
+      if (!appendUnpackedMemberPart(*scoped.left, chain))
+        return false;
+      return appendUnpackedMemberPart(*scoped.right, chain);
+    }
+    default:
+      return false;
+  }
+}
+
+bool appendUnpackedNameBase(const NameSyntax& name, UnpackedChain& chain) {
+  switch (name.kind) {
+    case SyntaxKind::IdentifierName: {
+      if (!chain.root.empty()) {
+        chain.valid = false;
+        return false;
+      }
+      chain.root = std::string(name.as<IdentifierNameSyntax>().identifier.valueText());
+      return !chain.root.empty();
+    }
+    case SyntaxKind::IdentifierSelectName: {
+      auto& selectName = name.as<IdentifierSelectNameSyntax>();
+      if (!chain.root.empty()) {
+        chain.valid = false;
+        return false;
+      }
+      chain.root = std::string(selectName.identifier.valueText());
+      if (chain.root.empty())
+        return false;
+      for (const auto* select : selectName.selectors) {
+        if (select)
+          chain.steps.push_back({UnpackedChainStep::Kind::Select, {}});
+      }
+      return true;
+    }
+    case SyntaxKind::ScopedName: {
+      auto& scoped = name.as<ScopedNameSyntax>();
+      if (scoped.separator.kind != slang::parsing::TokenKind::Dot)
+        return false;
+      if (!appendUnpackedNameBase(*scoped.left, chain))
+        return false;
+      return appendUnpackedMemberPart(*scoped.right, chain);
+    }
+    default:
+      return false;
+  }
+}
+
+/// Extracts the root name and the ordered field/select steps of a reference.
+bool extractUnpackedChain(const ExpressionSyntax& expr, UnpackedChain& chain) {
+  if (!chain.valid)
+    return false;
+  switch (expr.kind) {
+    case SyntaxKind::IdentifierName:
+    case SyntaxKind::IdentifierSelectName:
+    case SyntaxKind::ScopedName:
+      return appendUnpackedNameBase(expr.as<NameSyntax>(), chain);
+    case SyntaxKind::MemberAccessExpression: {
+      auto& access = expr.as<MemberAccessExpressionSyntax>();
+      if (!extractUnpackedChain(*access.left, chain))
+        return false;
+      const std::string field(access.name.valueText());
+      if (field.empty())
+        return false;
+      chain.steps.push_back({UnpackedChainStep::Kind::Field, field});
+      return true;
+    }
+    case SyntaxKind::ElementSelectExpression: {
+      auto& select = expr.as<ElementSelectExpressionSyntax>();
+      if (!extractUnpackedChain(*select.left, chain))
+        return false;
+      chain.steps.push_back({UnpackedChainStep::Kind::Select, {}});
+      return true;
+    }
+    case SyntaxKind::ParenthesizedExpression:
+      return extractUnpackedChain(
+          *expr.as<ParenthesizedExpressionSyntax>().expression, chain);
+    default:
+      return false;
+  }
+}
+
+/// Type descriptor of one reference target during unpacked validation.
+struct ValueType {
+  bool typed = false;
+  bool unpacked = false;
+  IbTypeKind kind = IbTypeKind::Unknown;
+  std::string typeName;
+  std::string typePackage;
+  std::string canonicalName;
+  std::string canonicalPackage;
+  std::vector<IbTypeMemberInfo> members;
+  bool packedSelectorsOnUnpacked = false;
+};
+
+ValueType valueTypeFromDescriptor(const TypeDescriptor& descriptor) {
+  ValueType value;
+  value.typed = descriptor.isTyped;
+  value.unpacked = descriptor.unpacked;
+  value.kind = descriptor.kind;
+  value.typeName = descriptor.typeName;
+  value.typePackage = descriptor.typePackage;
+  value.canonicalName = descriptor.canonicalName;
+  value.canonicalPackage = descriptor.canonicalPackage;
+  value.members = descriptor.members;
+  value.packedSelectorsOnUnpacked = descriptor.packedSelectorsOnUnpacked;
+  return value;
+}
+
+ValueType valueTypeFromTypeState(const TypeState& state) {
+  ValueType value;
+  value.typed = true;
+  value.unpacked = state.unpacked;
+  value.kind = state.typeKind;
+  value.typeName = state.typeName;
+  value.typePackage = state.typePackage;
+  value.canonicalName = state.canonicalName;
+  value.canonicalPackage = state.canonicalPackage;
+  value.members = state.members;
+  return value;
+}
+
+ValueType valueTypeFromInterfaceSignal(const IbInterfaceSignal& signal) {
+  ValueType value;
+  value.typed = signal.isTyped;
+  value.unpacked = signal.unpacked;
+  value.kind = signal.typeKind;
+  value.typeName = signal.typeName;
+  value.typePackage = signal.typePackage;
+  value.canonicalName = signal.canonicalName;
+  value.canonicalPackage = signal.canonicalPackage;
+  value.members = signal.members;
+  value.packedSelectorsOnUnpacked = signal.packedSelectorsOnUnpacked;
+  return value;
+}
+
+bool sameUnpackedValueType(const ValueType& lhs, const ValueType& rhs) {
+  if (!lhs.unpacked || !rhs.unpacked)
+    return false;
+  if (!lhs.canonicalName.empty() && !rhs.canonicalName.empty()) {
+    if (lhs.canonicalName != rhs.canonicalName)
+      return false;
+    if (!lhs.canonicalPackage.empty() || !rhs.canonicalPackage.empty())
+      return lhs.canonicalPackage == rhs.canonicalPackage;
+    return true;
+  }
+  if (!lhs.typeName.empty() && !rhs.typeName.empty()) {
+    if (lhs.typeName != rhs.typeName)
+      return false;
+    if (!lhs.typePackage.empty() || !rhs.typePackage.empty())
+      return lhs.typePackage == rhs.typePackage;
+    return true;
+  }
+  return false;
+}
+
+struct UnpackedValidationContext {
+  const ModuleDB& db;
+  const Scope& moduleScope;
+  const TypeResult* types = nullptr;
+  const InterfaceAccessContext* interfaces = nullptr;
+  std::vector<Diagnostic>& diagnostics;
+  std::set<std::string> reported;
+
+  bool reportOnce(std::string key, Diagnostic diagnostic) {
+    if (!reported.insert(std::move(key)).second)
+      return false;
+    diagnostics.push_back(std::move(diagnostic));
+    return true;
+  }
+
+  void emitInvalidPackedDimensions(slang::SourceLocation location,
+                                   std::string_view target) {
+    const std::string key =
+        "dims:" + std::to_string(location.valid() ? location.offset() : 0) + ":" +
+        std::string(target);
+    reportOnce(key, Diagnostic::error(
+                        "mhdl::infer.unsupported-decl-width",
+                        "type of '" + std::string(target) +
+                            "' applies packed dimensions to an unpacked "
+                            "struct/union type; an unpacked type has no packed "
+                            "layout",
+                        location));
+  }
+
+  void emitAssignmentError(const ExpressionSyntax& expr, std::string_view target,
+                           bool selectMessage, slang::SourceLocation location) {
+    const std::string key =
+        "assign:" + std::to_string(location.valid() ? location.offset() : 0) +
+        ":" + (selectMessage ? "s:" : "a:") + printCompact(expr) + ":" +
+        std::string(target);
+    const std::string message =
+        selectMessage
+            ? "unpacked struct/union '" + std::string(target) +
+                  "' has no packed layout; packed select on an unpacked type is "
+                  "not allowed"
+            : "unpacked struct/union '" + std::string(target) +
+                  "' has no packed layout; assign a value of the same unpacked "
+                  "type or assign individual members instead";
+    reportOnce(key,
+               Diagnostic::error("mhdl::infer.unpacked-assignment", message,
+                                 location));
+  }
+};
+
+const DataTypeSyntax* findScopeDeclType(const Scope& scope, std::string_view name,
+                                        size_t& unpackedDims, bool& found) {
+  found = false;
+  unpackedDims = 0;
+  for (const Scope* current = &scope; current; current = current->parent()) {
+    if (current->hasLocal(name)) {
+      found = true;
+      unpackedDims = current->localUnpackedDims(name);
+      return current->localType(name);
+    }
+    if (current->hasSignal(name)) {
+      found = true;
+      unpackedDims = current->signalUnpackedDims(name);
+      return current->signalType(name);
+    }
+  }
+  return nullptr;
+}
+
+/// Fills a named member/reference layout from the local typedef table or the
+/// module database when the metadata did not already carry it.
+void fillNamedLayout(ValueType& value, UnpackedValidationContext& context) {
+  if (!value.members.empty() || value.typeName.empty())
+    return;
+  const IbTypeInfo* info = nullptr;
+  if (value.typePackage.empty())
+    info = context.moduleScope.findLocalTypeInfo(value.typeName);
+  if (!info) {
+    info = value.typePackage.empty() ? context.db.findType(value.typeName)
+                                     : context.db.findType(value.typeName,
+                                                           value.typePackage);
+  }
+  if (!info)
+    return;
+  if (value.canonicalName.empty()) {
+    value.canonicalName = info->canonicalName;
+    value.canonicalPackage = info->canonicalPackage;
+  }
+  value.members = info->members;
+  if (info->packedSelectorsOnUnpacked && value.unpacked)
+    value.packedSelectorsOnUnpacked = true;
+}
+
+struct ResolvedChainValue {
+  bool chainValid = false;
+  bool hasValue = false;
+  bool selectError = false;
+  bool invalidPackedDimensions = false;
+  ValueType value;
+  std::string displayPath;
+};
+
+/// Resolves one reference chain in the live lexical scope. Root unpacked
+/// declarator dimensions are consumed by leading selects; any remaining select
+/// on an unpacked value is a packed-style select error. Interface references
+/// resolve through the interface definition signal table.
+ResolvedChainValue resolveUnpackedChain(const UnpackedChain& chain, const Scope& scope,
+                                        UnpackedValidationContext& context) {
+  ResolvedChainValue result;
+  result.chainValid = true;
+  result.displayPath = chain.root;
+  size_t storageDims = 0;
+  size_t stepIndex = 0;
+  ValueType value;
+  bool current = false;
+  bool atRoot = true;
+
+  const InterfaceReference* interfaceRef =
+      context.interfaces ? context.interfaces->find(chain.root) : nullptr;
+  if (interfaceRef) {
+    size_t pos = 0;
+    // Leading selects index an interface array (`bus[0].sig`).
+    while (pos < chain.steps.size() &&
+           chain.steps[pos].kind == UnpackedChainStep::Kind::Select)
+      ++pos;
+    if (pos >= chain.steps.size() ||
+        chain.steps[pos].kind != UnpackedChainStep::Kind::Field)
+      return result;
+    const IbInterfaceInfo* definition =
+        context.interfaces->definition(interfaceRef->interfaceType);
+    if (!definition || definition->signals.empty())
+      return result;
+    const IbInterfaceSignal* signal = nullptr;
+    for (const auto& candidate : definition->signals) {
+      if (candidate.name == chain.steps[pos].field) {
+        signal = &candidate;
+        break;
+      }
+    }
+    if (!signal)
+      return result;
+    value = valueTypeFromInterfaceSignal(*signal);
+    if (value.packedSelectorsOnUnpacked)
+      result.invalidPackedDimensions = true;
+    result.displayPath += "." + chain.steps[pos].field;
+    current = true;
+    stepIndex = pos + 1;
+    atRoot = false;
+  }
+  else {
+    bool found = false;
+    const DataTypeSyntax* type =
+        findScopeDeclType(scope, chain.root, storageDims, found);
+    if (found) {
+      if (!type)
+        return result;
+      TypeDescriptor descriptor = describeDeclaredType(*type, scope);
+      value = valueTypeFromDescriptor(descriptor);
+      current = descriptor.resolved;
+      if (value.packedSelectorsOnUnpacked)
+        result.invalidPackedDimensions = true;
+    }
+    else if (context.types) {
+      auto typeIt = context.types->types.find(chain.root);
+      if (typeIt == context.types->types.end() || !typeIt->second.isTyped)
+        return result;
+      value = valueTypeFromTypeState(typeIt->second);
+      fillNamedLayout(value, context);
+      current = true;
+    }
+    else {
+      return result;
+    }
+    if (!current)
+      return result;
+    stepIndex = 0;
+    atRoot = true;
+  }
+
+  for (; stepIndex < chain.steps.size(); ++stepIndex) {
+    const UnpackedChainStep& step = chain.steps[stepIndex];
+    if (step.kind == UnpackedChainStep::Kind::Select) {
+      if (atRoot && storageDims > 0) {
+        --storageDims;
+        continue;
+      }
+      if (value.unpacked) {
+        result.selectError = true;
+        return result;
+      }
+      continue;
+    }
+    atRoot = false;
+    fillNamedLayout(value, context);
+    if (value.members.empty()) {
+      result.hasValue = false;
+      return result;
+    }
+    const IbTypeMemberInfo* member = nullptr;
+    for (const auto& candidate : value.members) {
+      if (candidate.name == step.field) {
+        member = &candidate;
+        break;
+      }
+    }
+    if (!member) {
+      result.hasValue = false;
+      return result;
+    }
+    result.displayPath += "." + step.field;
+    value.unpacked = member->unpacked;
+    value.kind = member->typeKind;
+    value.typeName = member->typeName;
+    value.typePackage = member->typePackage;
+    value.canonicalName = member->canonicalName;
+    value.canonicalPackage = member->canonicalPackage;
+    value.members = member->members;
+    value.packedSelectorsOnUnpacked = false;
+    fillNamedLayout(value, context);
+  }
+
+  if (value.packedSelectorsOnUnpacked)
+    result.invalidPackedDimensions = true;
+  result.value = std::move(value);
+  result.hasValue = true;
+  return result;
+}
+
+/// Validates one assignment of unpacked struct/union values: a whole-object
+/// copy is allowed only between references of the same unpacked type; packed
+/// selects, compound updates, inc/dec and packed-style right-hand sides are
+/// fatal.
+void validateUnpackedAssignment(const ExpressionSyntax& lhs, const ExpressionSyntax& rhs,
+                                const Scope& scope, AssignmentKind kind,
+                                UnpackedValidationContext& context) {
+  UnpackedChain lhsChain;
+  bool lhsParsed = extractUnpackedChain(lhs, lhsChain) && lhsChain.valid;
+  ResolvedChainValue lhsResolved;
+  if (lhsParsed)
+    lhsResolved = resolveUnpackedChain(lhsChain, scope, context);
+
+  UnpackedChain rhsChain;
+  bool rhsParsed = extractUnpackedChain(rhs, rhsChain) && rhsChain.valid;
+  ResolvedChainValue rhsResolved;
+  if (rhsParsed)
+    rhsResolved = resolveUnpackedChain(rhsChain, scope, context);
+
+  if (lhsParsed && lhsResolved.invalidPackedDimensions) {
+    context.emitInvalidPackedDimensions(lhs.getFirstToken().location(),
+                                        lhsResolved.displayPath);
+    return;
+  }
+  if (rhsParsed && rhsResolved.invalidPackedDimensions) {
+    context.emitInvalidPackedDimensions(rhs.getFirstToken().location(),
+                                        rhsResolved.displayPath);
+    return;
+  }
+
+  bool anySelect = false;
+  if (rhsParsed && rhsResolved.selectError) {
+    context.emitAssignmentError(rhs, rhsResolved.displayPath, /*selectMessage*/ true,
+                                rhs.getFirstToken().location());
+    anySelect = true;
+  }
+  if (lhsParsed && lhsResolved.selectError) {
+    context.emitAssignmentError(lhs, lhsResolved.displayPath, /*selectMessage*/ true,
+                                lhs.getFirstToken().location());
+    anySelect = true;
+  }
+  if (anySelect)
+    return;
+
+  const bool lhsUnpacked =
+      lhsParsed && lhsResolved.hasValue && lhsResolved.value.unpacked;
+  const bool rhsUnpacked =
+      rhsParsed && rhsResolved.hasValue && rhsResolved.value.unpacked;
+
+  if (lhsUnpacked) {
+    if (kind == AssignmentKind::Compound || kind == AssignmentKind::Increment) {
+      context.emitAssignmentError(lhs, lhsResolved.displayPath,
+                                  /*selectMessage*/ false,
+                                  lhs.getFirstToken().location());
+      return;
+    }
+    if (!rhsUnpacked || !rhsParsed ||
+        !sameUnpackedValueType(lhsResolved.value, rhsResolved.value)) {
+      context.emitAssignmentError(lhs, lhsResolved.displayPath,
+                                  /*selectMessage*/ false,
+                                  lhs.getFirstToken().location());
+    }
+    return;
+  }
+  // A whole unpacked value cannot be assigned to a plain/packed target: there
+  // is no packed layout to convert into.
+  if (rhsUnpacked) {
+    context.emitAssignmentError(rhs, rhsResolved.displayPath,
+                                /*selectMessage*/ false,
+                                rhs.getFirstToken().location());
+  }
+}
+
+/// Validates a declaration initializer against the declared type: a packed
+/// style initializer ('0, a pattern, a literal) on an unpacked type is fatal;
+/// a same-unpacked-type reference copy stays allowed.
+void validateUnpackedInitializer(const DataTypeSyntax* type, size_t unpackedDims,
+                                 std::string_view name,
+                                 const ExpressionSyntax& initializer, const Scope& scope,
+                                 slang::SourceLocation location,
+                                 UnpackedValidationContext& context) {
+  if (!type)
+    return;
+  TypeDescriptor descriptor = describeDeclaredType(*type, scope);
+  if (descriptor.packedSelectorsOnUnpacked) {
+    context.emitInvalidPackedDimensions(location, name);
+    return;
+  }
+  if (!descriptor.resolved || !descriptor.unpacked)
+    return;
+  ValueType target = valueTypeFromDescriptor(descriptor);
+
+  UnpackedChain chain;
+  ResolvedChainValue rhsResolved;
+  const bool parsed = extractUnpackedChain(initializer, chain) && chain.valid;
+  if (parsed)
+    rhsResolved = resolveUnpackedChain(chain, scope, context);
+  if (parsed && rhsResolved.invalidPackedDimensions) {
+    context.emitInvalidPackedDimensions(initializer.getFirstToken().location(),
+                                        rhsResolved.displayPath);
+    return;
+  }
+  if (parsed && rhsResolved.selectError) {
+    context.emitAssignmentError(initializer, rhsResolved.displayPath,
+                                /*selectMessage*/ true,
+                                initializer.getFirstToken().location());
+    return;
+  }
+  if (parsed && rhsResolved.hasValue && rhsResolved.value.unpacked &&
+      sameUnpackedValueType(target, rhsResolved.value))
+    return;
+  context.emitAssignmentError(initializer, name, /*selectMessage*/ false, location);
+}
+
+/// Validates a declaration's type syntax for packed dimensions/selectors
+/// applied to an unpacked struct/union (invalid SystemVerilog).
+void validateDeclaredType(const DataTypeSyntax& type, const Scope& scope,
+                          std::string_view name, slang::SourceLocation location,
+                          UnpackedValidationContext& context) {
+  const TypeDescriptor descriptor = describeDeclaredType(type, scope);
+  if (!descriptor.packedSelectorsOnUnpacked)
+    return;
+  context.emitInvalidPackedDimensions(location, name);
+}
+
+/// Validates declarations and assignments inside every branch of a generate
+/// construct, including constructs that are emitted verbatim without local
+/// inference. The generate tree is always built by the IR builder, so pure
+/// SystemVerilog loops/branches still get unpacked-type restriction checks in
+/// their lexical generate scope without changing width inference or lowering.
+void validateGenerateNode(const GenerateNodeIR& node, const Scope& parentScope,
+                          const ModuleDB& db,
+                          UnpackedValidationContext& context,
+                          const InterfaceAccessContext* interfaces,
+                          const AssignmentCallback* onAssignment,
+                          const InitializerCallback* onInitializer) {
+  (void)db;
+  for (const GenerateBranchIR& branch : node.branches) {
+    auto scope = Scope::createGenerateScope(parentScope);
+    if (!node.genvarName.empty())
+      scope->addParam(node.genvarName, nullptr, nullptr);
+    for (const ParamIR& param : branch.scope.params)
+      scope->addParam(param.name, param.defaultValue, param.type, param.local);
+
+    ModuleIR local;
+    local.moduleScope = std::move(scope);
+    Scope& branchScope = *local.moduleScope;
+
+    const auto validateDeclarators =
+        [&](const DataTypeSyntax* type, const auto& declarators) {
+          for (auto* declarator : declarators) {
+            if (!declarator)
+              continue;
+            const std::string name(declarator->name.valueText());
+            if (name.empty())
+              continue;
+            const size_t dims = declarator->dimensions.size();
+            if (type) {
+              branchScope.addSignal(name, type, dims);
+              validateDeclaredType(*type, branchScope, name,
+                                   declarator->name.location(), context);
+            }
+            if (declarator->initializer && declarator->initializer->expr &&
+                onInitializer) {
+              (*onInitializer)(type, dims, name,
+                               *declarator->initializer->expr, branchScope,
+                               declarator->name.location());
+            }
+          }
+        };
+
+    for (const GenerateMemberIR& member : branch.scope.members) {
+      if (member.node || !member.syntax)
+        continue;
+      const MemberSyntax& syntax = *member.syntax;
+      switch (syntax.kind) {
+        case SyntaxKind::DataDeclaration: {
+          auto& decl = syntax.as<DataDeclarationSyntax>();
+          validateDeclarators(decl.type, decl.declarators);
+          break;
+        }
+        case SyntaxKind::NetDeclaration: {
+          auto& decl = syntax.as<NetDeclarationSyntax>();
+          validateDeclarators(decl.type, decl.declarators);
+          break;
+        }
+        case SyntaxKind::ContinuousAssign: {
+          BlockIR block;
+          block.kind = BlockIR::Kind::ContinuousAssign;
+          block.syntax = &syntax;
+          block.order = member.index;
+          local.blocks.push_back(std::move(block));
+          break;
+        }
+        case SyntaxKind::AlwaysBlock:
+        case SyntaxKind::AlwaysCombBlock:
+        case SyntaxKind::AlwaysFFBlock:
+        case SyntaxKind::AlwaysLatchBlock:
+        case SyntaxKind::InitialBlock:
+        case SyntaxKind::FinalBlock: {
+          BlockIR block;
+          block.kind =
+              syntax.kind == SyntaxKind::InitialBlock
+                  ? BlockIR::Kind::Initial
+                  : (syntax.kind == SyntaxKind::FinalBlock ? BlockIR::Kind::Final
+                                                           : BlockIR::Kind::Always);
+          block.syntax = &syntax;
+          block.order = member.index;
+          auto& procedural = syntax.as<ProceduralBlockSyntax>();
+          block.scope = createStatementScope(*procedural.statement, branchScope);
+          if (!block.scope)
+            block.scope = std::make_unique<Scope>(&branchScope);
+          local.blocks.push_back(std::move(block));
+          break;
+        }
+        case SyntaxKind::MetaHDLFFStatement: {
+          BlockIR block;
+          block.kind = BlockIR::Kind::FF;
+          block.syntax = &syntax;
+          block.order = member.index;
+          local.blocks.push_back(std::move(block));
+          break;
+        }
+        case SyntaxKind::MetaHDLFSMStatement:
+        case SyntaxKind::MetaHDLFSMNCStatement: {
+          BlockIR block;
+          block.kind = BlockIR::Kind::FSM;
+          block.syntax = &syntax;
+          block.order = member.index;
+          local.blocks.push_back(std::move(block));
+          break;
+        }
+        case SyntaxKind::FunctionDeclaration:
+        case SyntaxKind::TaskDeclaration: {
+          auto& fn = syntax.as<FunctionDeclarationSyntax>();
+          SubroutineIR subroutine;
+          subroutine.kind = fn.kind == SyntaxKind::TaskDeclaration
+                                ? SubroutineIR::Kind::Task
+                                : SubroutineIR::Kind::Function;
+          subroutine.name =
+              std::string(fn.prototype->name->getFirstToken().valueText());
+          subroutine.returnType = fn.prototype->returnType;
+          subroutine.syntax = &fn;
+          subroutine.scope = createSubroutineScope(fn, branchScope);
+          if (subroutine.kind == SubroutineIR::Kind::Function &&
+              !subroutine.name.empty()) {
+            subroutine.scope->addLocal(subroutine.name, subroutine.returnType);
+          }
+          local.subroutines.push_back(std::move(subroutine));
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    NetGraph localGraph;
+    collectNetGraph(local, {}, localGraph, onAssignment, nullptr, interfaces,
+                    onInitializer);
+    for (const auto& nested : branch.scope.nodes) {
+      if (nested) {
+        validateGenerateNode(*nested, branchScope, db, context, interfaces,
+                             onAssignment, onInitializer);
+      }
+    }
+  }
+}
+
+} // namespace
+
 InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& moduleName,
                            const ModuleDB& db,
                            const PackageConstants* externalPackages,
@@ -2808,6 +3565,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                            scopedPackageConstants, &interfaceAccess);
   result.ir.moduleScope->setWidthLookup(&lookup);
 
+  UnpackedValidationContext unpackedValidation{
+      db, *result.ir.moduleScope, nullptr, &interfaceAccess,
+      result.diagnostics, {}};
+
   // Module-body typedefs: resolve the local type table and fold its metadata
   // into the declarations that name a local type. A local definition shadows an
   // IB typedef with the same name; a definition that cannot be represented is
@@ -2823,17 +3584,67 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       continue;
     decl.typeResolved = true;
     decl.typeKind = local->kind;
+    decl.typeUnpacked = local->unpacked;
+    decl.typeCanonicalName =
+        local->canonicalName.empty() ? local->name : local->canonicalName;
+    decl.typeCanonicalPackage = local->canonicalPackage;
+    decl.typePackedSelectorsOnUnpacked = local->packedSelectorsOnUnpacked;
     decl.typeWidthExpr = local->widthExpr;
     decl.typeWidthUnknown = local->widthUnknown;
+  }
+
+  // Fail closed on a declaration type that applies packed dimensions or
+  // selectors to an unpacked struct/union (`input alias_t [3:0] x;` or
+  // `struct { ... } [3:0]`): the width follows packed rules but there is no
+  // packed layout, so no valid declaration can be emitted.
+  for (const auto& decl : result.ir.decls) {
+    if (decl.type)
+      validateDeclaredType(*decl.type, *result.ir.moduleScope, decl.name,
+                           decl.location, unpackedValidation);
   }
 
   const std::vector<ResolvedInstance> instances =
       resolveInstances(result.ir, db, result.diagnostics);
 
+  // An IB port type that itself recorded packed selectors on an unpacked type
+  // (from `resolveNamedType` in the IP parser) fails closed when instantiated.
+  {
+    std::set<std::string> reportedInvalidPorts;
+    for (const auto& resolved : instances) {
+      if (!resolved.interface)
+        continue;
+      for (const auto& connection : resolved.connections) {
+        const mhdlc::PortInfo* port = nullptr;
+        for (const auto& candidate : resolved.interface->ports) {
+          if (candidate.name == connection.portName) {
+            port = &candidate;
+            break;
+          }
+        }
+        if (!port || !port->packedSelectorsOnUnpacked)
+          continue;
+        const std::string key =
+            resolved.interface->name + "::" + connection.portName;
+        if (!reportedInvalidPorts.insert(key).second)
+          continue;
+        slang::SourceLocation location = connection.location;
+        if (connection.expr) {
+          const slang::SourceLocation start =
+              connection.expr->sourceRange().start();
+          if (start.valid())
+            location = start;
+        }
+        unpackedValidation.emitInvalidPackedDimensions(location,
+                                                       connection.portName);
+      }
+    }
+  }
+
   // Type awareness: typed instance ports constrain the nets they connect to,
   // and typed declarations seed the net type table.
   TypeResult typeResult = inferNetTypes(result.ir.decls, instances);
   appendDiagnostics(result.diagnostics, typeResult.diagnostics);
+  unpackedValidation.types = &typeResult;
 
   // A named type ModuleDB cannot resolve has no width and cannot be emitted.
   // Inline struct/union/enum declarations are self-contained and never reach
@@ -3110,15 +3921,31 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       result.ir.moduleScope.get()};
 
   std::set<std::string> concatTargets;
+  std::vector<std::unique_ptr<Scope>> constraintScopes;
   const AssignmentCallback recordConstraint =
       [&constraints, &selectEvidence, &concatTargets, &moduleValues,
-       &widthDiagnostics,
-       &interfaceAccess](const ExpressionSyntax& lhs, const ExpressionSyntax& rhs,
-                         const Scope& scope) {
+       &widthDiagnostics, &interfaceAccess, &unpackedValidation,
+       &constraintScopes, &result](const ExpressionSyntax& lhs,
+                                   const ExpressionSyntax& rhs,
+                                   const Scope& scope, AssignmentKind kind) {
+        // Unpacked struct/union restrictions run while the lexical scope is
+        // alive, so procedure locals, function/task arguments and generate
+        // iteration scopes resolve exactly like module-level declarations.
+        validateUnpackedAssignment(lhs, rhs, scope, kind, unpackedValidation);
         WidthConstraint constraint;
         constraint.rhs = &rhs;
         constraint.lhs = &lhs;
         constraint.scope = stableScopeOf(scope);
+        for (const Scope* current = &scope; current && !current->isModuleScope();
+             current = current->parent()) {
+          for (const auto& name : current->localNames()) {
+            WidthConstraint::LocalTypeRef local;
+            local.type = current->localType(name);
+            local.unpackedDims = current->localUnpackedDims(name);
+            if (local.type)
+              constraint.localTypes.try_emplace(name, local);
+          }
+        }
         constraint.concatTarget =
             lhs.kind == SyntaxKind::ConcatenationExpression ||
             lhs.kind == SyntaxKind::StreamingConcatenationExpression;
@@ -3133,6 +3960,21 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
             constraint.targets.end());
         if (constraint.targets.empty())
           return;
+        // The walker's procedure scopes are temporaries. Give the constraint a
+        // persistent scope carrying the typed locals visible at the assignment
+        // so the fixed point resolves local operands exactly like the live
+        // lexical scope did. A generate iteration stays the parent: its signals
+        // and genvar still resolve, and generate-local width solving (which
+        // runs before the module fixed point) sees the copied locals too.
+        if (!constraint.localTypes.empty()) {
+          const Scope* parent =
+              constraint.scope ? constraint.scope : result.ir.moduleScope.get();
+          auto persistent = std::make_unique<Scope>(parent);
+          for (const auto& [name, local] : constraint.localTypes)
+            persistent->addLocal(name, local.type, local.unpackedDims);
+          constraint.scope = persistent.get();
+          constraintScopes.push_back(std::move(persistent));
+        }
         if (constraint.concatTarget)
           concatTargets.insert(constraint.targets.begin(),
                                constraint.targets.end());
@@ -3154,9 +3996,17 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                                    widthDiagnostics);
       };
 
+  const InitializerCallback recordInitializer =
+      [&unpackedValidation](const DataTypeSyntax* type, size_t unpackedDims,
+                            std::string_view name, const ExpressionSyntax& initializer,
+                            const Scope& scope, slang::SourceLocation location) {
+        validateUnpackedInitializer(type, unpackedDims, name, initializer, scope,
+                                    location, unpackedValidation);
+      };
+
   NetGraph graph;
   collectNetGraph(result.ir, instances, graph, &recordConstraint,
-                  &recordSelectChain, &interfaceAccess);
+                  &recordSelectChain, &interfaceAccess, &recordInitializer);
   appendDiagnostics(result.diagnostics, widthDiagnostics);
 
   // M2 A2: infer the active constant generate loops in their own scopes. Outer
@@ -3191,12 +4041,33 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       constraints,
       &recordConstraint,
       &recordSelectChain,
+      &recordInitializer,
       generateScopes,
       generateLocalNames,
       generateProceduralSites,
       result.diagnostics};
   result.generates = inferGenerateLoops(result.ir, generateContext);
   interfaceArrays.validate(result.diagnostics);
+
+  // Generate bodies that are emitted verbatim are not walked by inference, so
+  // their assignments would otherwise bypass unpacked-type validation. Walk
+  // every generate branch in its lexical scope with a validation-only callback
+  // (no width constraints are added for pass-through constructs).
+  {
+    const AssignmentCallback validateUnpackedOnly =
+        [&unpackedValidation](const ExpressionSyntax& lhs,
+                              const ExpressionSyntax& rhs, const Scope& scope,
+                              AssignmentKind kind) {
+          validateUnpackedAssignment(lhs, rhs, scope, kind, unpackedValidation);
+        };
+    for (const auto& member : result.ir.body) {
+      if (!member.node)
+        continue;
+      validateGenerateNode(*member.node, *result.ir.moduleScope, db,
+                           unpackedValidation, &interfaceAccess,
+                           &validateUnpackedOnly, &recordInitializer);
+    }
+  }
 
   // A promoted generate connection net is a module net: its type state must
   // follow it, otherwise the enclosure port would be flattened to a bit vector
@@ -3214,6 +4085,183 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
           "generate iterations promote net '" + name +
               "' with a type that conflicts with the module-level declaration",
           slang::SourceLocation()));
+    }
+  }
+
+  // Unpacked struct/union types are supported with packed-rule width inference
+  // but have no packed layout. Recommend converting to a packed type once per
+  // underlying type across declarations, inline records, instance ports and
+  // generated instances. Interface signal accesses already warned during the
+  // body walk; their canonical keys seed the shared deduplication set.
+  {
+    std::set<std::string> warnedUnpackedTypes =
+        interfaceAccess.warnedUnpackedSignals;
+    auto warnNamed = [&](const std::string& qualified,
+                         slang::SourceLocation location) {
+      result.diagnostics.push_back(Diagnostic::warning(
+          "mhdl::infer.unpacked-type",
+          "unpacked struct/union type '" + qualified +
+              "' is supported with packed-rule width inference; use a packed "
+              "struct/union type instead",
+          location));
+    };
+    auto warnInline = [&](slang::SourceLocation location) {
+      result.diagnostics.push_back(Diagnostic::warning(
+          "mhdl::infer.unpacked-type",
+          "unpacked struct/union type is supported with packed-rule width "
+          "inference; use a packed struct/union type instead",
+          location));
+    };
+    // Inline records nested inside a named/inline record are separate unpacked
+    // types. Warn once per canonical member path without repeating the warning
+    // for every use of the outer type.
+    const auto warnNestedInline =
+        [&](const std::vector<IbTypeMemberInfo>& members,
+            std::string_view owner, slang::SourceLocation location,
+            auto&& self) -> void {
+      for (const auto& member : members) {
+        if (member.typeName.empty() && member.unpacked &&
+            !member.canonicalName.empty()) {
+          const std::string key = unpackedTypeWarningKey(
+              member.canonicalName, member.canonicalPackage, owner,
+              member.typeName, member.typePackage, {});
+          if (warnedUnpackedTypes.insert(key).second)
+            warnInline(location);
+        }
+        if (!member.members.empty())
+          self(member.members, owner, location, self);
+      }
+    };
+    if (result.ir.moduleScope) {
+      for (const auto& declaration : result.ir.moduleScope->localTypedefs()) {
+        if (const IbTypeInfo* info =
+                result.ir.moduleScope->findLocalTypeInfo(declaration.name)) {
+          if (!info->unpacked || info->packedSelectorsOnUnpacked)
+            continue;
+          const bool nominal =
+              info->canonicalPackage == info->package &&
+              (info->canonicalName == info->name ||
+               (!moduleName.empty() &&
+                info->canonicalName ==
+                    "module:" + moduleName + "::" + info->name));
+          if (nominal) {
+            warnedUnpackedTypes.insert(unpackedTypeWarningKey(
+                info->canonicalName, info->canonicalPackage, moduleName,
+                info->name, info->package, {}));
+            warnNestedInline(info->members, moduleName, declaration.location,
+                             warnNestedInline);
+          }
+        }
+      }
+    }
+    const auto warnDeclNestedInline = [&](const DeclIR& decl,
+                                          slang::SourceLocation location) {
+      if (!decl.typeName.empty()) {
+        const IbTypeInfo* info = nullptr;
+        if (decl.typePackage.empty() && result.ir.moduleScope)
+          info = result.ir.moduleScope->findLocalTypeInfo(decl.typeName);
+        if (!info) {
+          info = decl.typePackage.empty()
+                     ? db.findType(decl.typeName)
+                     : db.findType(decl.typeName, decl.typePackage);
+        }
+        if (info) {
+          warnNestedInline(info->members, moduleName, location,
+                           warnNestedInline);
+          return;
+        }
+      }
+      if (decl.type && result.ir.moduleScope) {
+        const TypeDescriptor descriptor =
+            describeDeclaredType(*decl.type, *result.ir.moduleScope);
+        warnNestedInline(descriptor.members, moduleName, location,
+                         warnNestedInline);
+      }
+    };
+    for (const auto& decl : result.ir.decls) {
+      if (!decl.isTyped || !decl.typeUnpacked)
+        continue;
+      const slang::SourceLocation location =
+          decl.type ? decl.type->sourceRange().start() : decl.location;
+      warnDeclNestedInline(decl, location);
+      const std::string key = unpackedTypeWarningKey(
+          decl.typeCanonicalName, decl.typeCanonicalPackage, moduleName,
+          decl.typeName, decl.typePackage, decl.typeText);
+      if (!warnedUnpackedTypes.insert(key).second)
+        continue;
+      if (!decl.typeName.empty()) {
+        const std::string label =
+            decl.typeCanonicalName.empty()
+                ? unpackedTypeQualifiedName(decl.typeName, decl.typePackage)
+                : unpackedTypeQualifiedName(
+                      unpackedTypeDisplayName(decl.typeCanonicalName),
+                      decl.typeCanonicalPackage);
+        warnNamed(label, location);
+      }
+      else {
+        warnInline(location);
+      }
+    }
+    auto warnPort = [&](const mhdlc::PortInfo& port,
+                        const InstanceConnection& connection,
+                        std::string_view owner) {
+      if (!port.isTyped || !port.typeUnpacked)
+        return;
+      slang::SourceLocation location = connection.location;
+      if (connection.expr) {
+        const slang::SourceLocation start =
+            connection.expr->sourceRange().start();
+        if (start.valid())
+          location = start;
+      }
+      warnNestedInline(port.members, owner, location, warnNestedInline);
+      const std::string key = unpackedTypeWarningKey(
+          port.typeCanonicalName, port.typeCanonicalPackage, owner,
+          port.typeName, port.typePackage, port.typeText);
+      if (!warnedUnpackedTypes.insert(key).second)
+        return;
+      if (!port.typeName.empty()) {
+        const std::string label =
+            port.typeCanonicalName.empty()
+                ? unpackedTypeQualifiedName(port.typeName, port.typePackage)
+                : unpackedTypeQualifiedName(
+                      unpackedTypeDisplayName(port.typeCanonicalName),
+                      port.typeCanonicalPackage);
+        warnNamed(label, location);
+      }
+      else {
+        warnInline(location);
+      }
+    };
+    for (const auto& resolved : instances) {
+      if (!resolved.interface)
+        continue;
+      for (const auto& connection : resolved.connections) {
+        for (const auto& port : resolved.interface->ports) {
+          if (port.name == connection.portName) {
+            warnPort(port, connection, resolved.interface->name);
+            break;
+          }
+        }
+      }
+    }
+    for (const auto& entry : result.generates) {
+      for (const auto& instance : entry.instances) {
+        if (!instance.moduleFound)
+          continue;
+        const mhdlc::ModuleInterface* iface =
+            const_cast<ModuleDB&>(db).find(instance.moduleName);
+        if (!iface)
+          continue;
+        for (const auto& connection : instance.connections) {
+          for (const auto& port : iface->ports) {
+            if (port.name == connection.portName) {
+              warnPort(port, connection, instance.moduleName);
+              break;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -3849,6 +4897,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       signal.typePackage = typeIt->second.typePackage;
       signal.typeText = typeIt->second.typeText;
       signal.typeKind = typeIt->second.typeKind;
+      signal.typeUnpacked = typeIt->second.unpacked;
+      signal.typeCanonicalName = typeIt->second.canonicalName;
+      signal.typeCanonicalPackage = typeIt->second.canonicalPackage;
     }
     signal.widthExplicit = explicitWidths.contains(name);
     if (decl && decl->type && !decl->isInterface) {
@@ -3918,6 +4969,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       port.info.typePackage = signal.typePackage;
       port.info.typeKind = signal.typeKind;
       port.info.typeText = signal.typeText;
+      port.info.typeUnpacked = signal.typeUnpacked;
+      port.info.typeCanonicalName = signal.typeCanonicalName;
+      port.info.typeCanonicalPackage = signal.typeCanonicalPackage;
       port.info.widthUnknown = signal.width.isUnknown();
     }
     else if (decl) {

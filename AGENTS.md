@@ -23,3 +23,26 @@
 提示：本机 Emacs 导出需要 TTY，无 TTY 会话用
 `python3 -c 'import pty,sys; sys.exit(pty.spawn(["make","metahdl_doc.pdf"]))'`
 在 `docs/user_manual/org` 下执行。
+
+## 强制规则：定向测试、问题跟踪与执行分工
+
+1. **功能开发必须补齐定向测试并纳入回归。** 每项新功能/行为变更必须增加
+   对应的定向测试用例，并按语法尽可能生成 3–5 个变体用例覆盖不同语法
+   形态与边界组合，全部纳入现有回归 runner 与 `ctest`（`tests/` 下对应
+   测试目录及其 `CMakeLists.txt` 的 `add_test`），不得跳过。生成的
+   SystemVerilog 必须通过 Verilator gate（复用
+   `tests/slang-mhdlc/verilator_lint.sh` 的 `verilator --lint-only --sv`
+   检查），未通过者不得提交。代码必须交由独立的 Agent 完成 Review，
+   Review 意见未处理完不得提交，不得跳过或由实现者自行替代。
+2. **问题必须先记录待办，再排计划实施，完成后更新状态。** 开发过程中
+   遇到的问题必须先记录到 `docs/workbook.org` 的待办，然后排定计划再
+   实施；实施完成后必须回写并更新该待办的状态（完成、搁置及原因等），
+   不得只做不记或只记不更新。
+3. **开发执行与过程管理分工。** 开发实施必须派 `@dev-executor` 执行；
+   主对话负责任务拆解、上下文传递、进度跟踪、状态收集与验收汇总。
+4. **每个功能开发必须先创建 superpowers 计划再实施。** 每项功能开发先
+   使用 superpowers 的计划类 SKILL（如 `superpowers:writing-plans`；
+   需求或设计不明确时先用 `superpowers:brainstorming`）产出开发与测试
+   计划，明确改动范围、定向测试变体、验证步骤与验收标准；随后按计划
+   执行开发、测试与验收，并在实施过程中跟踪、更新计划状态，不得跳过
+   计划直接开发。

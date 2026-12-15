@@ -663,6 +663,15 @@ struct ResolvedWidth {
   std::string typePackage;
   /// Packed struct/union member layout in source order.
   std::vector<IbTypeMemberInfo> members;
+  /// True when the resolved type is an unpacked struct/union (or an alias).
+  bool unpacked = false;
+  /// Canonical type identity: a non-alias typedef is itself; an alias resolves
+  /// to its ultimate base; an inline record uses an identity relative to its
+  /// owning type (`outer.field` or a declaration identity).
+  std::string canonicalName;
+  std::string canonicalPackage;
+  /// True when packed dimensions/selectors are applied to an unpacked type.
+  bool packedSelectorsOnUnpacked = false;
 };
 
 ResolvedWidth makeResolved(int64_t width, IbTypeKind kind) {
@@ -745,7 +754,10 @@ private:
 };
 
 ResolvedWidth resolveDataType(const DataTypeSyntax& type, const TypeTable& table,
-                              const ResolveScope& scope, int depth);
+                              const ResolveScope& scope, int depth,
+                              std::string_view ownerCanonical = {},
+                              std::string_view ownerPackage = {});
+size_t finalSelectorCount(const NameSyntax& name);
 
 std::optional<size_t> uniqueIndex(const std::vector<size_t>* indices) {
   if (!indices || indices->size() != 1)
@@ -818,8 +830,40 @@ ResolvedWidth resolveEntry(const TypeTable& table, size_t index, int depth) {
     return {}; // typedef cycle
 
   entry.state = 1;
+  // A bare alias (`typedef base_t alias_t;`) keeps the base's canonical
+  // identity; any nominal definition (record, enum, vector, an alias with
+  // packed selectors) owns its own identity and gives nested inline members
+  // identities relative to it.
+  const auto& bodyType = *entry.syntax->type;
+  const bool bareAlias =
+      bodyType.kind == SyntaxKind::NamedType &&
+      finalSelectorCount(*bodyType.as<NamedTypeSyntax>().name) == 0 &&
+      entry.syntax->dimensions.empty();
+  // A module-local unpacked type is nominal per declaring module: the bare
+  // spelling is not an identity, because another module may define the same
+  // name with a different layout. Namespace it exactly like the local typedef
+  // table does in the MetaHDL module. Package typedefs keep their package
+  // identity; packed local typedefs keep the historical bare spelling.
+  const bool unpackedRecord =
+      !bareAlias &&
+      (bodyType.kind == SyntaxKind::StructType ||
+       bodyType.kind == SyntaxKind::UnionType) &&
+      bodyType.as<StructUnionTypeSyntax>().packed.kind ==
+          parsing::TokenKind::Unknown;
+  const std::string ownerCanonical =
+      bareAlias ? std::string()
+                : (!entry.package.empty() || entry.module.empty() ||
+                           !unpackedRecord
+                       ? std::string(entry.name)
+                       : "module:" + entry.module + "::" + entry.name);
+  const std::string ownerPackage = bareAlias ? std::string() : entry.package;
   ResolvedWidth result =
-      resolveDataType(*entry.syntax->type, table, entry.scope, depth + 1);
+      resolveDataType(bodyType, table, entry.scope, depth + 1, ownerCanonical,
+                      ownerPackage);
+  if (!bareAlias) {
+    result.canonicalName = ownerCanonical;
+    result.canonicalPackage = entry.package;
+  }
   // Trailing typedef dimensions declare an unpacked type; M2 keeps those
   // symbolic instead of flattening them into a packed width.
   if (!entry.syntax->dimensions.empty()) {
@@ -908,22 +952,52 @@ NamedTypeParts splitNamedType(const NamedTypeSyntax& named) {
 
 ResolvedWidth resolveStructUnion(const StructUnionTypeSyntax& type, IbTypeKind kind,
                                  const TypeTable& table, const ResolveScope& scope,
-                                 int depth) {
+                                 int depth, std::string_view ownerCanonical,
+                                 std::string_view ownerPackage) {
   ResolvedWidth result = unknownOfKind(kind);
-  // An unpacked struct has no packed bit width and no packed member layout.
-  if (type.packed.kind == parsing::TokenKind::Unknown)
-    return result;
+  result.canonicalName = std::string(ownerCanonical);
+  result.canonicalPackage = std::string(ownerPackage);
+  // An unpacked struct/union has no packed layout, but the compiler still uses
+  // the packed width rules (struct sum, union max) for inference; the unpacked
+  // flag keeps packed-style selects and whole assignments rejected.
+  result.unpacked = type.packed.kind == parsing::TokenKind::Unknown;
+  bool anyUnpacked = result.unpacked;
 
   const bool hasPackedDimensions = !type.dimensions.empty();
+  if (result.unpacked && hasPackedDimensions) {
+    // Packed dimensions on an unpacked record are invalid SystemVerilog.
+    result.packedSelectorsOnUnpacked = true;
+    result.unpacked = anyUnpacked;
+    return result;
+  }
   int64_t total = 0;
   bool allKnown = true;
+  bool invalidPacked = false;
+  size_t groupIndex = 0;
   for (auto member : type.members) {
     if (!member || !member->type) {
       allKnown = false;
+      ++groupIndex;
       continue;
     }
+    std::string segment = "#" + std::to_string(groupIndex);
+    for (auto declarator : member->declarators) {
+      if (declarator && !declarator->name.isMissing() &&
+          !declarator->name.valueText().empty()) {
+        segment = std::string(declarator->name.valueText());
+        break;
+      }
+    }
+    std::string memberCanonical;
+    if (!ownerCanonical.empty())
+      memberCanonical = std::string(ownerCanonical) + "." + segment;
     const ResolvedWidth memberWidth =
-        resolveDataType(*member->type, table, scope, depth + 1);
+        resolveDataType(*member->type, table, scope, depth + 1, memberCanonical,
+                        ownerPackage);
+    if (memberWidth.unpacked)
+      anyUnpacked = true;
+    if (memberWidth.packedSelectorsOnUnpacked)
+      invalidPacked = true;
     bool unpackedMember = false;
     for (auto declarator : member->declarators) {
       if (declarator && !declarator->dimensions.empty()) {
@@ -946,6 +1020,9 @@ ResolvedWidth resolveStructUnion(const StructUnionTypeSyntax& type, IbTypeKind k
       info.typePackage = memberWidth.typePackage;
       info.typeKind = memberWidth.kind;
       info.members = memberWidth.members;
+      info.unpacked = memberWidth.unpacked;
+      info.canonicalName = memberWidth.canonicalName;
+      info.canonicalPackage = memberWidth.canonicalPackage;
       result.members.push_back(std::move(info));
     };
     const size_t declaratorCount = member->declarators.size();
@@ -956,8 +1033,10 @@ ResolvedWidth resolveStructUnion(const StructUnionTypeSyntax& type, IbTypeKind k
       // unnamed slot so the recorded layout never silently loses bits.
       appendMember(nullptr);
     }
+    ++groupIndex;
 
-    if (memberWidth.unknown || unpackedMember) {
+    if (memberWidth.unknown || unpackedMember ||
+        memberWidth.packedSelectorsOnUnpacked) {
       allKnown = false;
       continue;
     }
@@ -978,10 +1057,18 @@ ResolvedWidth resolveStructUnion(const StructUnionTypeSyntax& type, IbTypeKind k
       continue;
     }
   }
-  if (hasPackedDimensions || !allKnown || total <= 0)
+  result.unpacked = anyUnpacked;
+  result.packedSelectorsOnUnpacked = invalidPacked;
+  if (hasPackedDimensions || !allKnown || total <= 0 || invalidPacked) {
+    if (invalidPacked)
+      result.members.clear();
     return result;
+  }
   ResolvedWidth resolved = makeResolved(total, kind);
   resolved.members = std::move(result.members);
+  resolved.unpacked = anyUnpacked;
+  resolved.canonicalName = std::move(result.canonicalName);
+  resolved.canonicalPackage = std::move(result.canonicalPackage);
   return resolved;
 }
 
@@ -997,42 +1084,70 @@ ResolvedWidth resolveNamedType(const NamedTypeSyntax& named, const TypeTable& ta
   ResolvedWidth result = resolveEntry(table, *index, depth + 1);
   result.typeName = entry.name;
   result.typePackage = entry.package;
+  auto unknownResult = [&]() {
+    ResolvedWidth unknown = unknownOfKind(result.kind);
+    unknown.unpacked = result.unpacked;
+    unknown.typeName = result.typeName;
+    unknown.typePackage = result.typePackage;
+    unknown.packedSelectorsOnUnpacked = result.packedSelectorsOnUnpacked;
+    return unknown;
+  };
   if (result.unknown) {
     result.expr.clear();
     result.width = 0;
     return result;
   }
   if (parts.selectorCount > 0) {
+    if (result.unpacked) {
+      // Packed dimensions/selectors on an unpacked struct/union are invalid
+      // SystemVerilog; fail closed and record the reason for the consumer.
+      ResolvedWidth invalid = unknownResult();
+      invalid.expr.clear();
+      invalid.width = 0;
+      invalid.unknown = true;
+      invalid.members.clear();
+      invalid.canonicalName.clear();
+      invalid.canonicalPackage.clear();
+      invalid.packedSelectorsOnUnpacked = true;
+      return invalid;
+    }
     // Packed selectors on a named type declare a packed array of the typedef:
     // every selector multiplies the base width. Only constant range selectors
     // are resolvable here, and the element layout no longer describes the whole
     // reference, so the member table is dropped.
     const SyntaxList<ElementSelectSyntax>* selectors = namedTypeSelectors(*named.name);
     if (!selectors)
-      return unknownOfKind(result.kind);
+      return unknownResult();
     int64_t total = result.width;
     for (const ElementSelectSyntax* select : *selectors) {
       if (!select || !select->selector)
-        return unknownOfKind(result.kind);
+        return unknownResult();
       const std::optional<int64_t> width = rangeWidth(*select->selector);
       if (!width)
-        return unknownOfKind(result.kind);
+        return unknownResult();
       int64_t product = 0;
       if (__builtin_mul_overflow(total, *width, &product))
-        return unknownOfKind(result.kind);
+        return unknownResult();
       total = product;
     }
     ResolvedWidth scaled = makeResolved(total, result.kind);
     scaled.typeName = std::move(result.typeName);
     scaled.typePackage = std::move(result.typePackage);
     scaled.baseWidth = result.baseWidth;
+    scaled.unpacked = result.unpacked;
+    // Keep the element layout for member access on a selected element.
+    scaled.members = std::move(result.members);
+    // A packed array of a typedef has its own anonymous shape; it is not the
+    // canonical identity of the base typedef.
     return scaled;
   }
   return result;
 }
 
 ResolvedWidth resolveDataType(const DataTypeSyntax& type, const TypeTable& table,
-                              const ResolveScope& scope, int depth) {
+                              const ResolveScope& scope, int depth,
+                              std::string_view ownerCanonical,
+                              std::string_view ownerPackage) {
   if (depth > MaxResolveDepth)
     return {};
 
@@ -1062,25 +1177,29 @@ ResolvedWidth resolveDataType(const DataTypeSyntax& type, const TypeTable& table
     }
     case SyntaxKind::StructType:
       return resolveStructUnion(type.as<StructUnionTypeSyntax>(), IbTypeKind::Struct,
-                                table, scope, depth);
+                                table, scope, depth, ownerCanonical, ownerPackage);
     case SyntaxKind::UnionType:
       return resolveStructUnion(type.as<StructUnionTypeSyntax>(), IbTypeKind::Union,
-                                table, scope, depth);
+                                table, scope, depth, ownerCanonical, ownerPackage);
     case SyntaxKind::EnumType: {
       auto& enumType = type.as<EnumTypeSyntax>();
       if (!enumType.dimensions.empty())
         return unknownOfKind(IbTypeKind::Enum);
+      ResolvedWidth result;
       if (!enumType.baseType) {
-        ResolvedWidth result = makeResolved(32, IbTypeKind::Enum);
+        result = makeResolved(32, IbTypeKind::Enum);
         result.baseWidth = 32;
-        return result;
       }
-      ResolvedWidth base =
-          resolveDataType(*enumType.baseType, table, scope, depth + 1);
-      if (base.unknown)
-        return unknownOfKind(IbTypeKind::Enum);
-      ResolvedWidth result = makeResolved(base.width, IbTypeKind::Enum);
-      result.baseWidth = base.width;
+      else {
+        ResolvedWidth base =
+            resolveDataType(*enumType.baseType, table, scope, depth + 1);
+        if (base.unknown)
+          return unknownOfKind(IbTypeKind::Enum);
+        result = makeResolved(base.width, IbTypeKind::Enum);
+        result.baseWidth = base.width;
+      }
+      result.canonicalName = std::string(ownerCanonical);
+      result.canonicalPackage = std::string(ownerPackage);
       return result;
     }
     case SyntaxKind::NamedType:
@@ -1171,9 +1290,14 @@ IbTypeInfo typeInfoOf(const TypeTable& table, size_t index) {
   info.widthUnknown = resolved.unknown;
   info.kind = resolved.kind;
   info.width = resolved.width;
+  info.unpacked = resolved.unpacked;
   if (resolved.kind == IbTypeKind::Enum)
     info.baseWidth = resolved.baseWidth != 0 ? resolved.baseWidth : resolved.width;
   info.members = resolved.members;
+  info.canonicalName =
+      resolved.canonicalName.empty() ? info.name : resolved.canonicalName;
+  info.canonicalPackage = resolved.canonicalPackage;
+  info.packedSelectorsOnUnpacked = resolved.packedSelectorsOnUnpacked;
   return info;
 }
 
@@ -1193,6 +1317,18 @@ const DataTypeSyntax* portHeaderDataType(const PortHeaderSyntax& header) {
   }
 }
 
+/// Deterministic identity of an inline record/enum declared in a module or
+/// interface port/signal list: tied to the owning declaration and the type
+/// syntax offset, so one declaration shares it and separate ones differ.
+std::string inlineIbTypeIdentity(const ResolveScope& scope,
+                                 const DataTypeSyntax& type) {
+  const slang::SourceLocation location = type.getFirstToken().location();
+  const std::string owner =
+      !scope.module.empty() ? scope.module : scope.package;
+  return "#ib:" + owner + ":" +
+         std::to_string(location.valid() ? location.offset() : 0);
+}
+
 /// Records the interface signals of one data/net/port declaration. The packed
 /// width is resolved through the same type table as module ports; a type this
 /// parser cannot reduce keeps @c widthUnknown so inference never invents a
@@ -1201,7 +1337,15 @@ void appendInterfaceSignals(const TypeTable& table, const ResolveScope& scope,
                             const DataTypeSyntax& type,
                             const SeparatedSyntaxList<DeclaratorSyntax>& declarators,
                             std::vector<IbInterfaceSignal>& signals) {
-  const ResolvedWidth resolved = resolveDataType(type, table, scope, 0);
+  const bool inlineRecord =
+      type.kind == SyntaxKind::StructType || type.kind == SyntaxKind::UnionType ||
+      type.kind == SyntaxKind::EnumType;
+  const std::string inlineIdentity =
+      inlineRecord ? inlineIbTypeIdentity(scope, type) : std::string();
+  const bool namedRecord = type.kind == SyntaxKind::NamedType;
+  const ResolvedWidth resolved =
+      inlineRecord ? resolveDataType(type, table, scope, 0, inlineIdentity, {})
+                   : resolveDataType(type, table, scope, 0);
   for (const auto* declarator : declarators) {
     if (!declarator)
       continue;
@@ -1214,6 +1358,20 @@ void appendInterfaceSignals(const TypeTable& table, const ResolveScope& scope,
     signal.widthUnknown = resolved.unknown || signal.width <= 0;
     if (!signal.widthUnknown)
       signal.widthExpr = resolved.expr;
+    signal.isTyped = namedRecord || inlineRecord;
+    if (namedRecord) {
+      const NamedTypeParts parts = splitNamedType(type.as<NamedTypeSyntax>());
+      signal.typeName = resolved.typeName.empty() ? parts.name : resolved.typeName;
+      signal.typePackage = resolved.typePackage;
+    }
+    signal.typeKind = resolved.kind;
+    signal.unpacked = resolved.unpacked;
+    signal.canonicalName = resolved.canonicalName;
+    signal.canonicalPackage = resolved.canonicalPackage;
+    if (inlineRecord && signal.canonicalName.empty())
+      signal.canonicalName = inlineIdentity;
+    signal.members = resolved.members;
+    signal.packedSelectorsOnUnpacked = resolved.packedSelectorsOnUnpacked;
     signals.push_back(std::move(signal));
   }
 }
@@ -1315,6 +1473,11 @@ struct PortTypeMetadata {
   std::string typeName;
   std::string typePackage;
   IbTypeKind typeKind = IbTypeKind::Unknown;
+  bool unpacked = false;
+  std::string canonicalName;
+  std::string canonicalPackage;
+  std::vector<IbTypeMemberInfo> members;
+  bool packedSelectorsOnUnpacked = false;
 };
 
 PortTypeMetadata resolvePortType(const SourceManager& sourceManager,
@@ -1343,19 +1506,33 @@ PortTypeMetadata resolvePortType(const SourceManager& sourceManager,
       // name: `byte_t [3:0]` is four copies of the typedef's packed width.
       const ResolvedWidth resolved = resolveDataType(type, table, scope, 0);
       meta.typePackage = table.entry(*index).package;
+      meta.typeName = resolved.typeName.empty() ? parts.name : resolved.typeName;
       meta.typeKind = resolved.kind;
       meta.widthExpr = resolved.expr;
       meta.widthUnknown = resolved.unknown;
+      meta.unpacked = resolved.unpacked;
+      meta.canonicalName = resolved.canonicalName;
+      meta.canonicalPackage = resolved.canonicalPackage;
+      meta.members = resolved.members;
+      meta.packedSelectorsOnUnpacked = resolved.packedSelectorsOnUnpacked;
       return meta;
     }
     case SyntaxKind::StructType:
     case SyntaxKind::UnionType:
     case SyntaxKind::EnumType: {
-      const ResolvedWidth resolved = resolveDataType(type, table, scope, 0);
+      const std::string inlineIdentity = inlineIbTypeIdentity(scope, type);
+      const ResolvedWidth resolved =
+          resolveDataType(type, table, scope, 0, inlineIdentity, {});
       meta.isTyped = true;
       meta.typeKind = resolved.kind;
       meta.widthExpr = resolved.expr;
       meta.widthUnknown = resolved.unknown;
+      meta.unpacked = resolved.unpacked;
+      meta.canonicalName =
+          resolved.canonicalName.empty() ? inlineIdentity : resolved.canonicalName;
+      meta.canonicalPackage = resolved.canonicalPackage;
+      meta.members = resolved.members;
+      meta.packedSelectorsOnUnpacked = resolved.packedSelectorsOnUnpacked;
       return meta;
     }
     default:
@@ -1521,6 +1698,11 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
         port.typeName = lastType.typeName;
         port.typePackage = lastType.typePackage;
         port.typeKind = lastType.typeKind;
+        port.typeUnpacked = lastType.unpacked;
+        port.typeCanonicalName = lastType.canonicalName;
+        port.typeCanonicalPackage = lastType.canonicalPackage;
+        port.members = lastType.members;
+        port.packedSelectorsOnUnpacked = lastType.packedSelectorsOnUnpacked;
       }
       else {
         PortTypeMetadata meta = resolvePortType(sourceManager, type, table, scope);
@@ -1531,6 +1713,11 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
         port.typeName = meta.typeName;
         port.typePackage = meta.typePackage;
         port.typeKind = meta.typeKind;
+        port.typeUnpacked = meta.unpacked;
+        port.typeCanonicalName = meta.canonicalName;
+        port.typeCanonicalPackage = meta.canonicalPackage;
+        port.members = meta.members;
+        port.packedSelectorsOnUnpacked = meta.packedSelectorsOnUnpacked;
         lastType = std::move(meta);
       }
       unpackedDimensions(sourceManager, ansiPort.declarator->dimensions,
@@ -1606,6 +1793,12 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
     port.typeName = it->second.type.typeName;
     port.typePackage = it->second.type.typePackage;
     port.typeKind = it->second.type.typeKind;
+    port.typeUnpacked = it->second.type.unpacked;
+    port.typeCanonicalName = it->second.type.canonicalName;
+    port.typeCanonicalPackage = it->second.type.canonicalPackage;
+    port.members = it->second.type.members;
+    port.packedSelectorsOnUnpacked =
+        it->second.type.packedSelectorsOnUnpacked;
     port.modport = it->second.modport;
     port.arrayDimExpr = it->second.arrayDimExpr;
     port.arrayDimUnknown = it->second.arrayDimUnknown;
