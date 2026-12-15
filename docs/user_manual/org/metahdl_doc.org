@@ -805,26 +805,92 @@ file named after an instantiated module (the lookup finds a module by
 its source file stem), or pass the interface source explicitly.
 
 An interface instance is declared with the interface type, with or
-without parentheses: ~bus_if bus;~ or ~bus_if bus();~.  The instance
-is emitted before the module instances, and a connection is a simple
-instance name, either explicit (~.bus(bus)~) or through the default
-same-name rule.  A name that is not declared is not an error: the
+without parentheses: ~bus_if bus;~ or ~bus_if bus();~.  Interface and
+module instances use the same syntax: the compiler resolves the type
+name against the module database first and then against interface
+declarations, and it defers an unresolved instance type until module
+sources reachable from generate constructs have been loaded.  An
+interface definition may therefore live in the compilation unit of a
+module instantiated inside a generate loop (for example in a header
+included by that module), not only in the parent's own source file.
+The instance is emitted before the module instances.  A connection is
+an instance name, either explicit (~.bus(bus)~) or through the default
+same-name rule; a name that is not declared is not an error: the
 connection propagates upward as an enclosure interface port carrying
 the child port's type and modport, so the enclosing module exposes
 ~bus_if.slave_mp bus;~ and an upper level connects or propagates it
-further.  Interface arrays are sized by their constant-folded
-dimensions.
+further.
+
+An interface instance may carry an unpacked array dimension on the
+declaration: ~bus_if bus[3:0]();~, or with module parameters,
+~bus_if bus[CNT-1:0]();~; the brace-less form ~bus_if bus[3:0];~ is
+equivalent.  Declaration dimensions are constant-folded with module
+parameters for shape validation, while the source expression is
+preserved in the generated SystemVerilog so a parameterized array stays
+parameterized (~bus_if bus[CNT-1:0]();~); an unfoldable dimension is
+rejected with ~mhdl::infer.interface-array-unresolved~.  Without an
+explicit dimension, an instance connected to an arrayed child interface
+port is sized from that port's folded dimension.  A whole-array
+connection (~.bus(bus)~) connects every element; connecting an arrayed
+instance to a scalar interface port, or conflicting array shapes, is
+rejected with ~mhdl::infer.interface-array-unresolved~.
+
+A connection may also select one array element with bit indices, such
+as ~.bus(bus[i])~ inside a generate loop.  The index expression is
+preserved in the generated connection.  Element selection requires an
+arrayed interface instance declaration or an arrayed explicit interface
+port; indexing a scalar explicit interface port reports
+~mhdl::infer.interface-port-conflict~, and connecting an array element
+to a child arrayed interface port is rejected with the same code.  An
+undeclared indexed actual reports ~mhdl::infer.unresolved-interface~
+with a hint to declare the array instance.  A scalar instance or port
+connection requires a scalar child port.  An indexed actual selects an
+element (a chain of bit selects such as ~bus[i][j]~); compound actuals
+such as ~bus[i].req~ or ~bus[i][3:0]~ are rejected with
+~mhdl::infer.unresolved-interface~.
+
+Element indices are bounds-checked against the folded declared array
+range.  A constant index (including a parameter expression folded with
+module defaults), and every iteration value of a constant or
+parameter-default-folded generate loop, must stay within the matching
+dimension's declared range; an out-of-range use is rejected with
+~mhdl::infer.interface-array-out-of-bounds~.  For example, a loop
+~for (i = 0; i < 9; i++)~ indexing ~bus[CNT-1:0]~ with ~CNT = 5~
+reports the first offending index 5 against range ~4:0~.  An index or
+loop bound that cannot be folded statically is left to downstream
+elaboration rather than guessed.
+
+A module may also declare its own interface port directly with a
+non-ANSI interface port declaration: ~bus_if.slave_mp bus;~, with an
+optional unpacked array dimension after the name (for example
+~bus[7:0]~).  The port is emitted in the module header and declaration
+section.  It can be connected to a child interface port by explicit
+name or through the default same-name rule; the child port's interface
+type, modport and folded array dimension are validated against the
+declaration (mismatches report ~mhdl::infer.interface-type-mismatch~,
+~mhdl::infer.modport-mismatch~ or
+~mhdl::infer.interface-port-conflict~).  When such a port is used only
+for instance port connections and is not assigned or driven through
+~assign~ or ~always~, it is a pass-through port of the enclosing
+module: the generated module exposes the port and passes it straight
+to the child without inventing a local interface instance or logic
+net.  An arrayed explicit port keeps its source unpacked dimension
+expression in the generated declaration; the folded shape is only used to
+validate connections.  An arrayed explicit port accepts a whole-array
+connection or an indexed element connection; a scalar explicit port
+rejects an indexed connection with
+~mhdl::infer.interface-port-conflict~.
 
 A member of a declared instance is referenced hierarchically,
 ~bus.req~.  IEEE Std 1800-2017 25.10 makes that access legal
 regardless of the modport, so only the member name is checked.
-Through an inferred interface port the modport is enforced instead:
-reading a member the modport declares ~input~ and writing one it
-declares ~output~ are allowed; the opposite directions are rejected
-with ~mhdl::infer.interface-member-direction~.  One member level is
-resolved, and the interface declaration supplies the member's width
-(see [[#sec:known-limitations][Known Limitations]] for the remaining
-boundaries).
+Through an inferred or explicitly declared interface port the modport
+is enforced instead: reading a member the modport declares ~input~ and
+writing one it declares ~output~ are allowed; the opposite directions
+are rejected with ~mhdl::infer.interface-member-direction~.  One member
+level is resolved, and the interface declaration supplies the member's
+width (see [[#sec:known-limitations][Known Limitations]] for the
+remaining boundaries).
 
 #+caption: Interface definition and consumer (~bus_user.sv~)
 #+begin_src verilog -n
@@ -858,11 +924,43 @@ assign req_seen = bus.req;        // slave_mp input: readable
 assign bus.ack  = ack_drv;        // slave_mp output: writable
 #+end_src
 
+#+caption: Explicit pass-through interface port (~iface_port.mhdl~)
+#+begin_src verilog -n
+bus_if.slave_mp bus;
+
+bus_user u ();
+
+assign ack = bus.ack;
+#+end_src
+
 The first top declares its own instance and drives the modport input
 hierarchically; the second declares nothing, so the generated module
 exposes ~bus_if.slave_mp bus;~ and the modport directions apply.  The
-Verilog-2001 output mode cannot represent interface ports (see
-[[#sec:known-limitations][Known Limitations]]).
+third declares its own interface port and passes it to the child; the
+generated module lists ~bus~ in its header and emits
+~bus_if.slave_mp bus;~ as a port declaration, with no local interface
+instance.  The Verilog-2001 output mode cannot represent interface
+ports (see [[#sec:known-limitations][Known Limitations]]).
+
+#+caption: Arrayed interface instance indexed by a generate loop (~iface_array_loop.mhdl~)
+#+begin_src verilog -n
+parameter CNT = 3;
+genvar i;
+
+loop_bus_if bus[CNT-1:0] ();
+
+for (i = 0; i < CNT; i++) begin : g
+  if_loop_ip #(.N(CNT)) u (.bus(bus[i]));
+end
+#+end_src
+
+The declaration keeps its parameterized dimension
+~loop_bus_if bus[CNT-1:0]();~ (the folded value ~2:0~ is used only for
+shape validation), and the generated loop keeps the element connection
+~.bus(bus[i])~ verbatim.  The
+interface type and the scalar-port module may be defined in the
+compilation unit of the instantiated module; the generate dependency
+walk loads that unit before the module-level declaration is validated.
 
 ** Generate Constructs
 :properties:
@@ -1857,21 +1955,42 @@ item states whether the compiler rejects it with a diagnostic or lets
 it pass through without the usual inference and validation guarantees.
 
 ** Port and Interface Inference
-- An interface connection must be a simple instance name.  An indexed
-  or compound connection, such as ~.bus(bus[k])~ inside a generate
-  loop, is rejected with ~mhdl::infer.unresolved-interface~
-  ("requires a simple interface instance name").
-- Interface array dimensions must fold to constants.  A dimension that
-  stays symbolic or only folds through a package localparam is
-  rejected with ~mhdl::infer.interface-array-unresolved~ instead of
-  being propagated symbolically.
+- An interface connection accepts a declared interface instance or
+  explicit interface port name, or an array element selected by bit
+  indices such as ~.bus(bus[k])~ or ~.bus(bus[k][j])~.  Any other
+  compound actual (for example ~.bus(bus[k].req)~ or a part-select
+  ~.bus(bus[k][3:0])~) is rejected with
+  ~mhdl::infer.unresolved-interface~ ("requires an interface instance
+  name or array element").  An indexed actual must select an element
+  of an instance declared with an array dimension or of an arrayed
+  explicit interface port; indexing a scalar instance or port reports
+  ~mhdl::infer.interface-array-unresolved~ or
+  ~mhdl::infer.interface-port-conflict~, and an element connection to
+  a child arrayed interface port is rejected with
+  ~mhdl::infer.interface-port-conflict~.  Element indices are
+  bounds-checked when they fold to constants or to constant iteration
+  values of enclosing generate loops whose bounds fold; an index that
+  stays symbolic is not bounds-checked at compile time.
+- Interface array dimensions must fold to constants for shape
+  validation, on a child module's interface port, on an explicit
+  ~.mhdl~ interface port declaration, and on an explicit arrayed
+  interface instance declaration.  The generated SystemVerilog keeps
+  the source dimension expression for an explicit declaration so
+  parameterized arrays stay parameterized.  A dimension that stays
+  symbolic after substituting module parameter defaults or only folds
+  through a package localparam is rejected with
+  ~mhdl::infer.interface-array-unresolved~ instead of being propagated
+  symbolically.
 - An interface type is resolved only when its definition is reachable
   through the normal module lookup (for example from an ~-ib~ root).
   When the definition cannot be located, the port is reported and its
   modport is not validated.
 - An interface port must name its interface type explicitly in the
   source module; the type is never inferred from how the port is
-  connected.
+  connected.  The supported form in ~.mhdl~ is the non-ANSI interface
+  port declaration ~iface[.modport] name;~; wrapping the interface
+  type in a variable port such as ~input bus_if bus;~ is not
+  recognized and reports ~mhdl::infer.unknown-type~.
 - An interface instance declared inside a generate block with the
   parenthesized form (~iface inst();~) is passed through verbatim
   without inference or validation: it does not create an enclosure
@@ -1894,8 +2013,8 @@ it pass through without the usual inference and validation guarantees.
   member and direction checks.
 - An explicit modport actual in an instance connection (for example
   ~.try_port(t.sendmode)~) is rejected with
-  ~mhdl::infer.unresolved-interface~; the actual must be a simple
-  interface instance name.
+  ~mhdl::infer.unresolved-interface~; the actual must be an interface
+  instance or port name, or an array element.
 - An interface that declares its own ports (~interface name (input
   ...);~) is instantiated with an empty connection list: the actual
   connections are dropped from the generated source without a

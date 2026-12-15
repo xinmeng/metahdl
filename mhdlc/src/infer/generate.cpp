@@ -21,6 +21,10 @@
 #include "slang/syntax/AllSyntax.h"
 
 namespace mhdlc::infer {
+GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
+                              std::vector<Diagnostic>& diagnostics,
+                              const ParamEnv* foldedParams);
+
 namespace {
 
 using namespace slang::syntax;
@@ -145,7 +149,8 @@ std::string substituteName(std::string_view name, std::string_view genvar,
 /// iteration lookups (genvars, package constants).
 class PlanLookup final : public Scope::WidthLookup {
 public:
-  explicit PlanLookup(const Scope& scope) : scope_(scope) {}
+  explicit PlanLookup(const Scope& scope, const ParamEnv* foldedParams = nullptr) :
+      scope_(scope), foldedParams_(foldedParams) {}
 
   const WidthExpr* findSignalWidth(std::string_view) const override { return nullptr; }
 
@@ -167,8 +172,16 @@ public:
     if (owner) {
       // A module `parameter` is overridable and therefore symbolic even when
       // its default is a literal; `localparam` and iteration-bound genvars
-      // fold normally.
+      // fold normally. A static bounds check may ask for the folded module
+      // defaults instead so parameterized loops can still be checked.
       if (!owner->isGenerateScope() && !owner->isLocalParam(name)) {
+        if (foldedParams_) {
+          if (const WidthExpr* folded = foldedParams_->find(name);
+              folded && !folded->isUnknown()) {
+            auto it = cache_.emplace(key, *folded).first;
+            return &it->second;
+          }
+        }
         auto it = cache_.emplace(key, WidthExpr::symbol(key)).first;
         return &it->second;
       }
@@ -206,6 +219,7 @@ public:
 
 private:
   const Scope& scope_;
+  const ParamEnv* foldedParams_ = nullptr;
   mutable std::map<std::string, WidthExpr> cache_;
   mutable std::set<std::string> resolving_;
 };
@@ -743,6 +757,65 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     }
     return false;
   };
+  // Index evaluator for interface array element bounds. A loop is inferred
+  // once with a symbolic genvar but its constant iterations are known, so each
+  // selector is folded once per iteration. A parameterized loop is re-planned
+  // with folded module defaults for this check only; a selector that still
+  // cannot be folded is skipped rather than guessed.
+  std::vector<ParamEnv> loopIndexEnvs;
+  if (node.kind == GenerateKind::Loop && bindGenvar &&
+      !node.genvarName.empty()) {
+    std::vector<int64_t> iterations;
+    if (plan.mode == GeneratePlan::Mode::ConstLoop && !plan.values.empty()) {
+      iterations = plan.values;
+    }
+    else {
+      std::vector<Diagnostic> scratch;
+      GeneratePlan folded = planGenerateImpl(node, parentScope, scratch,
+                                             &context.constantParams);
+      if (folded.mode == GeneratePlan::Mode::ConstLoop && !folded.symbolic)
+        iterations = std::move(folded.values);
+    }
+    loopIndexEnvs.reserve(iterations.size());
+    for (const int64_t iterationValue : iterations) {
+      ParamEnv env = context.constantParams;
+      env.bind(node.genvarName, WidthExpr::constant(iterationValue));
+      for (const ParamIR& param : branch.params) {
+        if (!param.defaultValue)
+          continue;
+        const std::optional<int64_t> value =
+            evaluateInterfaceIndexConstant(*param.defaultValue, *state->scope, env);
+        if (value)
+          env.bind(param.name, WidthExpr::constant(*value));
+      }
+      loopIndexEnvs.push_back(std::move(env));
+    }
+  }
+  const InterfaceIndexEvaluator indexEvaluator =
+      [&](const SelectorSyntax& selector) -> std::optional<std::vector<int64_t>> {
+    if (selector.kind != SyntaxKind::BitSelect)
+      return std::nullopt;
+    const auto& bit = selector.as<BitSelectSyntax>();
+    if (!bit.expr)
+      return std::nullopt;
+    if (!loopIndexEnvs.empty()) {
+      std::vector<int64_t> results;
+      results.reserve(loopIndexEnvs.size());
+      for (const ParamEnv& env : loopIndexEnvs) {
+        const std::optional<int64_t> value =
+            evaluateInterfaceIndexConstant(*bit.expr, *state->scope, env);
+        if (!value)
+          return std::nullopt;
+        results.push_back(*value);
+      }
+      return results;
+    }
+    const std::optional<int64_t> value = evaluateInterfaceIndexConstant(
+        *bit.expr, *state->scope, context.constantParams);
+    if (!value)
+      return std::nullopt;
+    return std::vector<int64_t>{*value};
+  };
   for (size_t instanceIndex = 0; instanceIndex < resolved.size(); ++instanceIndex) {
     ResolvedInstance& instance = resolved[instanceIndex];
     if (!instance.interface || !instance.instance ||
@@ -750,10 +823,12 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
       continue;
     resolveInterfaceConnections(*instance.interface, instance.connections,
                                 context.interfaceInstanceTypes,
+                                context.explicitInterfacePorts,
                                 instanceEnvs[instanceIndex],
                                 context.interfaceArrays, context.moduleScope,
                                 context.inferredInterfacePorts,
-                                context.db, context.diagnostics);
+                                context.db, context.diagnostics,
+                                &indexEvaluator);
   }
 
   // A loop iteration owns a separate scope, so an undeclared connection net
@@ -1372,8 +1447,9 @@ std::optional<int64_t> GenerateSubst::value() const {
   return link_ ? link_->value : std::nullopt;
 }
 
-GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
-                          std::vector<Diagnostic>& diagnostics) {
+GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
+                              std::vector<Diagnostic>& diagnostics,
+                              const ParamEnv* foldedParams) {
   GeneratePlan plan;
   if (node.kind == GenerateKind::If || node.kind == GenerateKind::Case) {
     // Constant conditions select exactly one branch; a parameter-dependent
@@ -1387,7 +1463,7 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
                             diagnostics);
       return plan;
     }
-    PlanLookup lookup(scope);
+    PlanLookup lookup(scope, foldedParams);
     Scope evaluator(&scope);
     evaluator.setWidthLookup(&lookup);
     const WidthExpr condition = evalConstant(*node.condition, evaluator);
@@ -1479,7 +1555,7 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
     return plan;
   }
 
-  PlanLookup lookup(scope);
+  PlanLookup lookup(scope, foldedParams);
   Scope evaluator(&scope);
   evaluator.setWidthLookup(&lookup);
   auto evaluate = [&](const ExpressionSyntax& expr) {
@@ -1712,6 +1788,11 @@ GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
     value += stepValue;
   }
   return plan;
+}
+
+GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
+                          std::vector<Diagnostic>& diagnostics) {
+  return planGenerateImpl(node, scope, diagnostics, nullptr);
 }
 
 namespace {

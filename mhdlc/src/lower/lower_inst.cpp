@@ -443,12 +443,17 @@ void appendInterfaceInstance(std::string& out,
   }
   text += ' ';
   text += instance.instanceName;
-  if (!instance.arrayRange.empty()) {
-    // Derived from the module interface port during inference (Task 5, R4b).
-    // The run holds every folded dimension joined by `][`, so one bracket pair
-    // wraps it into the real SystemVerilog shape (`bus[0:0][3:0]()`).
+  // Preserve an explicitly declared parameterized dimension (`CNT-1:0`) so the
+  // emitted declaration stays parameterized; an inferred shape has only the
+  // folded range derived from the connecting interface port.
+  const std::string& arrayRange = instance.declaredArrayRange.empty()
+                                      ? instance.arrayRange
+                                      : instance.declaredArrayRange;
+  if (!arrayRange.empty()) {
+    // The run holds every dimension joined by `][`, so one bracket pair wraps
+    // it into the real SystemVerilog shape (`bus[0:0][3:0]()`).
     text += '[';
-    text += instance.arrayRange;
+    text += arrayRange;
     text += ']';
   }
   text += "();";

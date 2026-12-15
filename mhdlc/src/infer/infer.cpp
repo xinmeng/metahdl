@@ -94,6 +94,31 @@ std::string portArrayDimExpr(std::string_view unpackedDimsText) {
   return inner;
 }
 
+/// Bracket-inclusive source text of an unpacked dimension list
+/// (`[N-1:0]`, `[3:0][7:0]`), matching DeclIR.unpackedDimsText. Trivia before
+/// the first `[` is trimmed, while comments inside the dimension are preserved.
+std::string dimensionListText(const SyntaxList<VariableDimensionSyntax>& dimensions) {
+  std::string result;
+  for (const VariableDimensionSyntax* dimension : dimensions) {
+    if (!dimension)
+      continue;
+    slang::syntax::SyntaxPrinter printer;
+    printer.setSquashNewlines(false);
+    printer.print(*dimension);
+    std::string text = printer.str();
+    size_t begin = 0;
+    while (begin < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[begin])))
+      ++begin;
+    size_t end = text.size();
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(text[end - 1])))
+      --end;
+    result.append(text, begin, end - begin);
+  }
+  return result;
+}
+
 void appendDiagnostics(std::vector<Diagnostic>& destination,
                        const std::vector<Diagnostic>& source) {
   for (const auto& diagnostic : source) {
@@ -224,6 +249,62 @@ void collectLValueNames(const ExpressionSyntax& expr, const Scope& scope,
 }
 
 } // namespace
+
+namespace {
+
+/// Width lookup that resolves parameter names from an explicit constant
+/// environment first, then delegates every other query to the enclosing scope
+/// lookup.
+class ConstantParamLookup final : public Scope::WidthLookup {
+public:
+  ConstantParamLookup(const ParamEnv& params, const Scope::WidthLookup* fallback) :
+      params_(params), fallback_(fallback) {}
+
+  const WidthExpr* findSignalWidth(std::string_view name) const override {
+    return fallback_ ? fallback_->findSignalWidth(name) : nullptr;
+  }
+  const WidthExpr* findParamValue(std::string_view name) const override {
+    if (const WidthExpr* value = params_.find(name); value && !value->isUnknown())
+      return value;
+    return fallback_ ? fallback_->findParamValue(name) : nullptr;
+  }
+  const std::vector<WidthExpr>* findSignalShape(std::string_view name) const override {
+    return fallback_ ? fallback_->findSignalShape(name) : nullptr;
+  }
+  const IbTypeInfo* findType(std::string_view name,
+                             std::string_view package) const override {
+    return fallback_ ? fallback_->findType(name, package) : nullptr;
+  }
+  const WidthExpr* findScopedParamValue(std::string_view package,
+                                        std::string_view name) const override {
+    return fallback_ ? fallback_->findScopedParamValue(package, name) : nullptr;
+  }
+  const InterfaceReference* findInterfaceReference(
+      std::string_view name) const override {
+    return fallback_ ? fallback_->findInterfaceReference(name) : nullptr;
+  }
+  const IbInterfaceInfo* findInterfaceDefinition(
+      std::string_view type) const override {
+    return fallback_ ? fallback_->findInterfaceDefinition(type) : nullptr;
+  }
+
+private:
+  const ParamEnv& params_;
+  const Scope::WidthLookup* fallback_ = nullptr;
+};
+
+} // namespace
+
+std::optional<int64_t> evaluateInterfaceIndexConstant(
+    const ExpressionSyntax& expr, const Scope& scope, const ParamEnv& params) {
+  ConstantParamLookup lookup(params, scope.widthLookup());
+  Scope evaluator(&scope);
+  evaluator.setWidthLookup(&lookup);
+  const WidthExpr value = evalConstant(expr, evaluator);
+  if (!value.isConstant())
+    return std::nullopt;
+  return value.value;
+}
 
 WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
                     const ParamEnv* values) {
@@ -1804,13 +1885,149 @@ static bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
   return false;
 }
 
-/// Returns the identifier text of a simple `name` connection expression.
-/// MetaHDL interface ports accept no concatenation, select or literal.
-static std::optional<std::string> simpleIdentifier(const ExpressionSyntax& expr) {
-  if (expr.kind != SyntaxKind::IdentifierName)
+/// Target of an interface connection actual: a plain identifier naming a
+/// scalar interface reference or an array element selection (`bus[i]`).
+/// Concatenations, member accesses and literals are not interface actuals.
+struct InterfaceActual {
+  std::string name;
+  bool element = false;
+  std::vector<const SelectorSyntax*> selectors;
+};
+
+std::optional<InterfaceActual> interfaceActual(const ExpressionSyntax& expr) {
+  const std::optional<std::string> base = selectChainBase(expr);
+  if (!base)
     return std::nullopt;
-  return std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
+  const std::vector<const ElementSelectSyntax*> selects = selectChainOf(expr);
+  if (selects.empty())
+    return InterfaceActual{*base, false, {}};
+  // An interface array connection selects one array element; a part-select or
+  // concatenation is not a valid interface actual.
+  std::vector<const SelectorSyntax*> selectors;
+  for (const ElementSelectSyntax* select : selects) {
+    if (!select || !select->selector ||
+        select->selector->kind != SyntaxKind::BitSelect)
+      return std::nullopt;
+    selectors.push_back(select->selector);
+  }
+  return InterfaceActual{*base, true, std::move(selectors)};
 }
+
+namespace {
+
+struct InterfaceArrayBounds {
+  int64_t low = 0;
+  int64_t high = 0;
+};
+
+/// Parses a folded interface array range run (`4:0`, `0:0][3:0`) into one
+/// inclusive [low, high] span per dimension.
+std::optional<std::vector<InterfaceArrayBounds>>
+parseInterfaceArrayBounds(std::string_view range) {
+  if (range.empty())
+    return std::nullopt;
+  auto parseBound = [](std::string_view bound) -> std::optional<int64_t> {
+    while (!bound.empty() &&
+           std::isspace(static_cast<unsigned char>(bound.front())))
+      bound.remove_prefix(1);
+    while (!bound.empty() &&
+           std::isspace(static_cast<unsigned char>(bound.back())))
+      bound.remove_suffix(1);
+    if (bound.empty())
+      return std::nullopt;
+    try {
+      size_t consumed = 0;
+      const long long value = std::stoll(std::string(bound), &consumed);
+      if (consumed != bound.size())
+        return std::nullopt;
+      return static_cast<int64_t>(value);
+    }
+    catch (...) {
+      return std::nullopt;
+    }
+  };
+  std::vector<InterfaceArrayBounds> result;
+  size_t begin = 0;
+  while (true) {
+    const size_t separator = range.find("][", begin);
+    const std::string_view dimension =
+        range.substr(begin, separator == std::string_view::npos
+                                ? std::string_view::npos
+                                : separator - begin);
+    const size_t colon = dimension.find(':');
+    if (colon == std::string_view::npos ||
+        dimension.find(':', colon + 1) != std::string_view::npos)
+      return std::nullopt;
+    const std::optional<int64_t> left = parseBound(dimension.substr(0, colon));
+    const std::optional<int64_t> right = parseBound(dimension.substr(colon + 1));
+    if (!left || !right)
+      return std::nullopt;
+    result.push_back(InterfaceArrayBounds{std::min(*left, *right),
+                                          std::max(*left, *right)});
+    if (separator == std::string_view::npos)
+      break;
+    begin = separator + 2;
+  }
+  return result;
+}
+
+/// Reports explicit interface-port element connections whose folded index
+/// falls outside the port's declared array range. Declared interface instances
+/// are checked by @c InterfaceArrayRegistry::validate once their final range is
+/// known. @a evaluator supplies the values a selector can take across the
+/// enclosing generate iterations; an unfoldable selector is skipped.
+void checkInterfacePortElementBounds(
+    const std::vector<InstanceConnection>& connections,
+    const std::map<std::string, InferredInterfacePortState>& explicitInterfacePorts,
+    const InterfaceIndexEvaluator& evaluator,
+    std::vector<Diagnostic>& diagnostics) {
+  for (const InstanceConnection& connection : connections) {
+    if (!connection.isInterface || !connection.expr ||
+        connection.direction != mhdlc::PortDir::Interface)
+      continue;
+    const std::optional<InterfaceActual> actual = interfaceActual(*connection.expr);
+    if (!actual || !actual->element)
+      continue;
+    const auto port = explicitInterfacePorts.find(actual->name);
+    if (port == explicitInterfacePorts.end())
+      continue;
+    if (port->second.arrayUnknown || port->second.arrayRange.empty())
+      continue;
+    const std::string& foldedRange = port->second.arrayRange;
+    const std::optional<std::vector<InterfaceArrayBounds>> bounds =
+        parseInterfaceArrayBounds(foldedRange);
+    if (!bounds)
+      continue;
+
+    bool reported = false;
+    const size_t dimensions = std::min(actual->selectors.size(), bounds->size());
+    for (size_t dim = 0; dim < dimensions && !reported; ++dim) {
+      const std::optional<std::vector<int64_t>> values =
+          evaluator(*actual->selectors[dim]);
+      if (!values)
+        continue;
+      for (const int64_t value : *values) {
+        const InterfaceArrayBounds& bound = (*bounds)[dim];
+        if (value >= bound.low && value <= bound.high)
+          continue;
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-array-out-of-bounds",
+            "interface array '" + actual->name + "' connection '" +
+                printCompact(*connection.expr) + "' uses index " +
+                std::to_string(value) +
+                ", which is out of bounds for declared range [" + foldedRange +
+                "] (dimension " + std::to_string(dim + 1) + " allows " +
+                std::to_string(bound.low) + " to " +
+                std::to_string(bound.high) + ")",
+            connection.location));
+        reported = true;
+        break;
+      }
+    }
+  }
+}
+
+} // namespace
 
 void InterfaceArrayRegistry::record(
     std::string_view instanceName, const std::optional<std::string>& range,
@@ -1827,12 +2044,16 @@ void InterfaceArrayRegistry::record(
       return;
     }
     state.conflicted = true;
+    const std::string message =
+        state.explicitArray
+            ? "interface instance '" + instance.instanceName +
+                  "' is declared with array dimension '" + state.range +
+                  "' but is connected to a scalar interface port"
+            : "interface instance '" + instance.instanceName +
+                  "' is connected to both an arrayed interface port ('" +
+                  state.range + "') and a scalar interface port";
     diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.interface-array-unresolved",
-        "interface instance '" + instance.instanceName +
-            "' is connected to both an arrayed interface port ('" + state.range +
-            "') and a scalar interface port",
-        instance.location));
+        "mhdl::infer.interface-array-unresolved", message, instance.location));
     return;
   }
 
@@ -1848,18 +2069,87 @@ void InterfaceArrayRegistry::record(
   }
   if (state.array && state.range != *range) {
     state.conflicted = true;
+    const std::string message =
+        state.explicitArray
+            ? "interface instance '" + instance.instanceName +
+                  "' declares array dimension '" + state.range +
+                  "' but is connected to an interface port with array dimension '" +
+                  *range + "'"
+            : "interface instance '" + instance.instanceName +
+                  "' is connected to interface ports with conflicting array dimensions '" +
+                  state.range + "' and '" + *range + "'";
     diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.interface-array-unresolved",
-        "interface instance '" + instance.instanceName +
-            "' is connected to interface ports with conflicting array dimensions '" +
-            state.range + "' and '" + *range + "'",
-        instance.location));
+        "mhdl::infer.interface-array-unresolved", message, instance.location));
     return;
   }
+  if (state.array)
+    return;
 
   state.array = true;
   state.range = *range;
   instance.arrayRange = *range;
+}
+
+void InterfaceArrayRegistry::recordElement(
+    std::string_view instanceName, slang::SourceLocation location,
+    std::string expressionText,
+    std::vector<std::optional<std::vector<int64_t>>> indexValues) {
+  auto it = states_.find(std::string(instanceName));
+  if (it == states_.end() || it->second.conflicted)
+    return;
+  it->second.elementUses.push_back(InterfaceElementUse{
+      location, std::move(expressionText), std::move(indexValues)});
+}
+
+void InterfaceArrayRegistry::validate(std::vector<Diagnostic>& diagnostics) const {
+  for (const auto& [name, state] : states_) {
+    if (state.conflicted || state.elementUses.empty())
+      continue;
+    if (!state.array) {
+      const std::string message =
+          state.scalar
+              ? "interface instance '" + name +
+                    "' is used as both a scalar interface and an array element; "
+                    "declare an arrayed interface instance"
+              : "interface instance '" + name +
+                    "' is used as an array element but is not declared with an "
+                    "array dimension or connected to an arrayed interface port; "
+                    "declare `iface " + name + "[...]();`";
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.interface-array-unresolved", message,
+          state.elementUses.front().location));
+      continue;
+    }
+    const std::optional<std::vector<InterfaceArrayBounds>> bounds =
+        parseInterfaceArrayBounds(state.range);
+    if (!bounds)
+      continue;
+    for (const InterfaceElementUse& use : state.elementUses) {
+      bool reported = false;
+      const size_t dimensions =
+          std::min(use.indexValues.size(), bounds->size());
+      for (size_t dim = 0; dim < dimensions && !reported; ++dim) {
+        if (!use.indexValues[dim])
+          continue;
+        for (const int64_t value : *use.indexValues[dim]) {
+          const InterfaceArrayBounds& bound = (*bounds)[dim];
+          if (value >= bound.low && value <= bound.high)
+            continue;
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.interface-array-out-of-bounds",
+              "interface array '" + name + "' connection '" +
+                  use.expressionText + "' uses index " + std::to_string(value) +
+                  ", which is out of bounds for declared range [" +
+                  state.range + "] (dimension " + std::to_string(dim + 1) +
+                  " allows " + std::to_string(bound.low) + " to " +
+                  std::to_string(bound.high) + ")",
+              use.location));
+          reported = true;
+          break;
+        }
+      }
+    }
+  }
 }
 
 /// Resolves the interface connections of one module instance and tags the
@@ -1881,9 +2171,11 @@ void resolveInterfaceConnections(
     const mhdlc::ModuleInterface& moduleInterface,
     std::vector<InstanceConnection>& connections,
     const std::map<std::string, std::string>& interfaceInstanceTypes,
+    const std::map<std::string, InferredInterfacePortState>& explicitInterfacePorts,
     const ParamEnv& params, InterfaceArrayRegistry& arrays, const Scope& scope,
     std::map<std::string, InferredInterfacePortState>& inferredPorts,
-    const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics) {
+    const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics,
+    const InterfaceIndexEvaluator* indexEvaluator) {
   for (auto& connection : connections) {
     if (connection.direction != mhdlc::PortDir::Interface)
       continue;
@@ -1894,19 +2186,24 @@ void resolveInterfaceConnections(
 
     const std::string portType = interfacePortType(*port);
     std::string instanceName;
+    bool elementSelection = false;
+    std::vector<const SelectorSyntax*> selectors;
     if (connection.expr) {
-      const std::optional<std::string> identifier = simpleIdentifier(*connection.expr);
-      if (!identifier) {
+      const std::optional<InterfaceActual> actual =
+          interfaceActual(*connection.expr);
+      if (!actual) {
         diagnostics.push_back(Diagnostic::error(
             "mhdl::infer.unresolved-interface",
             "interface port '" + connection.portName + "' of module '" +
                 moduleInterface.name +
-                "' requires a simple interface instance name, got '" +
+                "' requires an interface instance name or array element, got '" +
                 printCompact(*connection.expr) + "'",
             connection.location));
         continue;
       }
-      instanceName = *identifier;
+      instanceName = actual->name;
+      elementSelection = actual->element;
+      selectors = actual->selectors;
     }
     else {
       // Default connection: the port name names the interface instance.
@@ -1915,6 +2212,17 @@ void resolveInterfaceConnections(
 
     const auto instance = interfaceInstanceTypes.find(instanceName);
     const bool declaredInstance = instance != interfaceInstanceTypes.end();
+    const auto explicitPort = explicitInterfacePorts.find(instanceName);
+    const bool declaredPort = explicitPort != explicitInterfacePorts.end();
+    if (declaredInstance && declaredPort) {
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.unresolved-interface",
+          "interface port '" + connection.portName + "' of module '" +
+              moduleInterface.name + "' is connected to '" + instanceName +
+              "', which is declared as both an interface instance and an interface port",
+          connection.location));
+      continue;
+    }
     if (declaredInstance && instance->second != portType) {
       diagnostics.push_back(Diagnostic::error(
           "mhdl::infer.interface-type-mismatch",
@@ -1924,11 +2232,35 @@ void resolveInterfaceConnections(
           connection.location));
       continue;
     }
+    if (declaredPort) {
+      const InferredInterfacePortState& state = explicitPort->second;
+      if (!state.type.empty() && state.type != portType) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-type-mismatch",
+            "interface port '" + instanceName + "' has type '" + state.type +
+                "' but port '" + connection.portName + "' of module '" +
+                moduleInterface.name + "' requires type '" + portType + "'",
+            connection.location));
+        continue;
+      }
+      if (!state.modportInvalid && !state.modport.empty() &&
+          !port->modport.empty() && state.modport != port->modport) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.modport-mismatch",
+            "interface port '" + instanceName + "' declares modport '" +
+                state.modport + "' but port '" + connection.portName +
+                "' of module '" + moduleInterface.name + "' requires modport '" +
+                port->modport + "'",
+            connection.location));
+        continue;
+      }
+    }
 
     // An undeclared name becomes an interface port of the enclosing module,
     // but only when it is genuinely new: a module signal or parameter of the
     // same name must not be reused as an interface.
-    if (!declaredInstance && scope.resolve(instanceName) != NameClass::Unknown) {
+    if (!declaredInstance && !declaredPort &&
+        scope.resolve(instanceName) != NameClass::Unknown) {
       const std::string declaredType = portType.empty() ? "interface" : portType;
       diagnostics.push_back(Diagnostic::error(
           "mhdl::infer.unresolved-interface",
@@ -1960,9 +2292,8 @@ void resolveInterfaceConnections(
       }
     }
 
-    // The module port is the only source of an interface instance's array
-    // dimension: there is no explicit dimension syntax in the MetaHDL
-    // instance grammar. A missing/unsupported dimension stays unresolved.
+    // Required array shape of the child port, after folding with the instance
+    // parameters. A missing/unsupported dimension stays unresolved.
     std::optional<std::string> arrayRange;
     if (port->arrayDimUnknown) {
       diagnostics.push_back(Diagnostic::error(
@@ -1990,37 +2321,118 @@ void resolveInterfaceConnections(
       }
     }
 
-    // An undeclared connection name infers (or agrees with) an interface port
-    // of the enclosing module. Every use must ask for the same type, modport
-    // and array dimension, because one SV port declaration backs them all.
-    if (!declaredInstance) {
-      const std::string range = arrayRange.value_or(std::string());
-      auto [it, inserted] = inferredPorts.emplace(
-          instanceName,
-          InferredInterfacePortState{portType, port->modport, range,
-                                     connection.location});
-      if (!inserted && (it->second.type != portType ||
-                        it->second.modport != port->modport ||
-                        it->second.arrayRange != range)) {
+    if (elementSelection) {
+      // `bus[i]` supplies one interface element. The child port must accept a
+      // scalar interface, and the base must be a declared array.
+      if (arrayRange) {
         diagnostics.push_back(Diagnostic::error(
             "mhdl::infer.interface-port-conflict",
-            "interface port '" + instanceName +
-                "' is inferred with conflicting types, modports or array "
-                "dimensions by multiple instance connections",
+            "port '" + connection.portName + "' of module '" +
+                moduleInterface.name +
+                "' requires an arrayed interface, but connection '" +
+                printCompact(*connection.expr) + "' selects one element",
+            connection.location));
+        continue;
+      }
+      if (declaredPort) {
+        if (!explicitPort->second.arrayUnknown &&
+            explicitPort->second.arrayRange.empty()) {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.interface-port-conflict",
+              "interface port '" + instanceName + "' has no array dimension, "
+              "so connection '" + printCompact(*connection.expr) +
+                  "' cannot select an element; declare it with an array "
+                  "dimension",
+              connection.location));
+          continue;
+        }
+      }
+      else if (declaredInstance) {
+        std::vector<std::optional<std::vector<int64_t>>> indexValues;
+        indexValues.reserve(selectors.size());
+        for (const SelectorSyntax* selector : selectors) {
+          if (!selector || !indexEvaluator)
+            indexValues.push_back(std::nullopt);
+          else
+            indexValues.push_back((*indexEvaluator)(*selector));
+        }
+        arrays.recordElement(instanceName, connection.location,
+                             printCompact(*connection.expr),
+                             std::move(indexValues));
+      }
+      else {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.unresolved-interface",
+            "interface connection '" + printCompact(*connection.expr) +
+                "' selects an array element, but '" + instanceName +
+                "' is not declared as an interface instance or interface port; "
+                "declare `" +
+                (portType.empty() ? std::string("iface") : portType) + " " +
+                instanceName + "[...]();`",
             connection.location));
         continue;
       }
     }
+    else {
+      if (declaredPort && !explicitPort->second.arrayUnknown) {
+        const std::string requiredRange = arrayRange.value_or(std::string());
+        if (explicitPort->second.arrayRange != requiredRange) {
+          const std::string declaredShape = explicitPort->second.arrayRange.empty()
+                                                ? "scalar"
+                                                : "'" + explicitPort->second.arrayRange + "'";
+          const std::string requiredShape = requiredRange.empty()
+                                                ? "scalar"
+                                                : "'" + requiredRange + "'";
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.interface-port-conflict",
+              "interface port '" + instanceName + "' declares array dimension " +
+                  declaredShape + " but port '" + connection.portName +
+                  "' of module '" + moduleInterface.name + "' requires " +
+                  requiredShape,
+              connection.location));
+          continue;
+        }
+      }
+
+      // An undeclared connection name infers (or agrees with) an interface
+      // port of the enclosing module. Every use must ask for the same type,
+      // modport and array dimension, because one SV port declaration backs them
+      // all.
+      if (!declaredInstance && !declaredPort) {
+        const std::string range = arrayRange.value_or(std::string());
+        auto [it, inserted] = inferredPorts.emplace(
+            instanceName,
+            InferredInterfacePortState{portType, port->modport, range,
+                                       connection.location});
+        if (!inserted && (it->second.type != portType ||
+                          it->second.modport != port->modport ||
+                          it->second.arrayRange != range)) {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.interface-port-conflict",
+              "interface port '" + instanceName +
+                  "' is inferred with conflicting types, modports or array "
+                  "dimensions by multiple instance connections",
+              connection.location));
+          continue;
+        }
+      }
+      if (declaredInstance)
+        arrays.record(instanceName, arrayRange, diagnostics);
+    }
 
     connection.isInterface = true;
     connection.netName = instanceName;
-    connection.expr = nullptr;
+    if (!elementSelection)
+      connection.expr = nullptr;
     connection.constantText.clear();
     connection.plainNet = false;
     connection.explicitSlice = false;
     connection.unconnected = false;
-    if (declaredInstance)
-      arrays.record(instanceName, arrayRange, diagnostics);
+  }
+
+  if (indexEvaluator) {
+    checkInterfacePortElementBounds(connections, explicitInterfacePorts,
+                                    *indexEvaluator, diagnostics);
   }
 }
 
@@ -2507,12 +2919,123 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     interfaceInstance.location = instance->location;
     interfaceInstance.syntax = instance->syntax;
     interfaceInstance.declaration = instance->declaration;
+
+    // Explicit unpacked dimensions on the interface instance declaration size
+    // the instance array (e.g. `bus_if bus[CNT-1:0]();`). Fold them with the
+    // enclosing module's parameter values, matching inferred enclosure ports.
+    std::string instanceDimsText;
+    if (instance->syntax && !instance->syntax->arrayDims.empty()) {
+      instanceDimsText = dimensionListText(instance->syntax->arrayDims);
+    }
+    else if (instance->declaration &&
+             instance->declaration->declarators.size() == 1 &&
+             instance->declaration->declarators[0]) {
+      instanceDimsText = dimensionListText(
+          instance->declaration->declarators[0]->dimensions);
+    }
+    if (!instanceDimsText.empty()) {
+      const std::string dimsText = portArrayDimExpr(instanceDimsText);
+      if (dimsText.empty()) {
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-array-unresolved",
+            "interface instance '" + interfaceInstance.instanceName +
+                "' has an unpacked array dimension that cannot be reduced to a "
+                "range",
+            interfaceInstance.location));
+      }
+      else if (std::optional<std::string> folded =
+                   interfaceArrayRange(dimsText, moduleValues)) {
+        interfaceInstance.arrayRange = *folded;
+        interfaceInstance.declaredArrayRange = dimsText;
+      }
+      else {
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-array-unresolved",
+            "interface instance '" + interfaceInstance.instanceName +
+                "' has the unpacked array dimension '" + dimsText +
+                "', which does not fold to constants in the module parameter "
+                "context",
+            interfaceInstance.location));
+      }
+    }
     result.interfaceInstances.push_back(std::move(interfaceInstance));
   }
 
   // Array dimensions claimed by interface ports on the declared interface
   // instances. A single instance must agree with every use (Task 5).
   InterfaceArrayRegistry interfaceArrays(result.interfaceInstances);
+
+  // Explicit interface ports declared in the .mhdl module body. They are real
+  // module ports (not local instances), so connection actuals naming one pass
+  // the port through to the child without inferring a duplicate enclosure port.
+  // Fold their dimensions and validate their modport once here.
+  std::map<std::string, InferredInterfacePortState> explicitInterfacePorts;
+  for (const auto& decl : result.ir.decls) {
+    if (!decl.isInterface || decl.inGenerate || decl.name.empty())
+      continue;
+    InferredInterfacePortState state;
+    state.type = decl.typeText;
+    state.modport = decl.modport;
+    state.location = decl.location;
+    const std::string dimsText = portArrayDimExpr(decl.unpackedDimsText);
+    if (!decl.unpackedDimsText.empty()) {
+      if (dimsText.empty()) {
+        state.arrayUnknown = true;
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-array-unresolved",
+            "interface port '" + decl.name +
+                "' has an unpacked array dimension that cannot be reduced to a "
+                "range",
+            decl.location));
+      }
+      else if (std::optional<std::string> folded =
+                   interfaceArrayRange(dimsText, moduleValues)) {
+        state.arrayRange = *folded;
+      }
+      else {
+        state.arrayUnknown = true;
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-array-unresolved",
+            "interface port '" + decl.name + "' has the unpacked array dimension '" +
+                dimsText + "', which does not fold to constants in the module "
+                "parameter context",
+            decl.location));
+      }
+    }
+    if (!state.type.empty() && !state.modport.empty()) {
+      const mhdlc::IbInterfaceInfo* definition = db.findInterface(state.type);
+      if (!definition) {
+        const_cast<mhdlc::ModuleDB&>(db).find(state.type);
+        definition = db.findInterface(state.type);
+      }
+      if (definition && !interfaceHasModport(*definition, state.modport)) {
+        state.modportInvalid = true;
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.modport-mismatch",
+            "interface port '" + decl.name + "' declares modport '" +
+                state.modport + "' which interface '" + state.type +
+                "' does not define",
+            decl.location));
+      }
+    }
+    explicitInterfacePorts.emplace(decl.name, std::move(state));
+  }
+
+  // Constant index evaluator for module-level interface array element
+  // connections; parameter values come from the folded module environment.
+  const InterfaceIndexEvaluator moduleIndexEvaluator =
+      [&](const SelectorSyntax& selector) -> std::optional<std::vector<int64_t>> {
+    if (selector.kind != SyntaxKind::BitSelect)
+      return std::nullopt;
+    const auto& bit = selector.as<BitSelectSyntax>();
+    if (!bit.expr)
+      return std::nullopt;
+    const std::optional<int64_t> value = evaluateInterfaceIndexConstant(
+        *bit.expr, *result.ir.moduleScope, moduleValues);
+    if (!value)
+      return std::nullopt;
+    return std::vector<int64_t>{*value};
+  };
 
   // Retain the resolved connections for W4 lowering: instance rules and
   // parameter substitution must not be re-derived there (Task 30). Interface
@@ -2534,9 +3057,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     instance.location = resolved.instance->location;
     if (resolved.interface) {
       resolveInterfaceConnections(*resolved.interface, instance.connections,
-                                  interfaceInstanceTypes, instanceEnvs[instanceIndex],
-                                  interfaceArrays, *result.ir.moduleScope,
-                                  inferredInterfacePorts, db, result.diagnostics);
+                                  interfaceInstanceTypes, explicitInterfacePorts,
+                                  instanceEnvs[instanceIndex], interfaceArrays,
+                                  *result.ir.moduleScope, inferredInterfacePorts,
+                                  db, result.diagnostics, &moduleIndexEvaluator);
     }
     result.instances.push_back(std::move(instance));
   }
@@ -2546,6 +3070,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // (installed before it) and with the net-graph walk below.
   for (const auto& [name, type] : interfaceInstanceTypes)
     interfaceAccess.addInstance(name, type);
+  for (const auto& [name, state] : explicitInterfacePorts)
+    interfaceAccess.addPort(name, state.type, state.modport);
   for (const auto& [name, state] : inferredInterfacePorts)
     interfaceAccess.addPort(name, state.type, state.modport);
 
@@ -2664,8 +3190,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   GenerateInferenceContext generateContext{
       result.ir,
       moduleParams,
+      moduleValues,
       db,
       interfaceInstanceTypes,
+      explicitInterfacePorts,
       interfaceArrays,
       *result.ir.moduleScope,
       inferredInterfacePorts,
@@ -2680,6 +3208,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       generateProceduralSites,
       result.diagnostics};
   result.generates = inferGenerateLoops(result.ir, generateContext);
+  interfaceArrays.validate(result.diagnostics);
 
   // A promoted generate connection net is a module net: its type state must
   // follow it, otherwise the enclosure port would be flattened to a bit vector
@@ -2972,6 +3501,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   std::set<std::string> oracleInterfaceNames;
   for (const auto& [name, type] : interfaceInstanceTypes) {
     (void)type;
+    oracleInterfaceNames.insert(name);
+  }
+  for (const auto& [name, state] : explicitInterfacePorts) {
+    (void)state;
     oracleInterfaceNames.insert(name);
   }
   for (const auto& [name, state] : inferredInterfacePorts) {
@@ -3387,6 +3920,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       if (decl->isInterface) {
         port.info.modport = decl->modport;
         port.info.typeText = decl->typeText;
+        port.info.typeName = decl->typeText;
       }
       else if (decl->type) {
         port.info.typeText = portTypeText(*decl->type);

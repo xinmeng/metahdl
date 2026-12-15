@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -149,14 +151,21 @@ struct InferredInstance {
 struct InferredInterfaceInstance {
   std::string interfaceName;
   std::string instanceName;
-  /// Array range inner text derived from the module interface port that
-  /// connects to this instance, after substituting the module instance's
-  /// parameters. A multi-dimensional port keeps every folded dimension in
-  /// source order joined by `][` (`0:0][3:0`), matching the
-  /// PortInfo.arrayDimExpr convention; lowering wraps the run in one bracket
-  /// pair (`bus_if bus[0:0][3:0]();`). Empty for a scalar interface instance,
-  /// including one no port uses.
+  /// Folded array range inner text used for shape validation. It comes from
+  /// the unpacked dimensions written on the interface instance declaration, or
+  /// from the module interface port that connects to this instance, after
+  /// substituting the enclosing module's or instance's parameters. A
+  /// multi-dimensional declaration keeps every folded dimension in source order
+  /// joined by `][` (`0:0][3:0`), matching the PortInfo.arrayDimExpr
+  /// convention. Empty for a scalar interface instance, including one no port
+  /// uses.
   std::string arrayRange;
+  /// Source array dimension text from an explicit interface instance
+  /// declaration, with parameters preserved (`CNT-1:0`, `A:B][C:D`), matching
+  /// the arrayRange joining convention. Lowering emits this when present so a
+  /// parameterized declaration stays parameterized; otherwise it emits the
+  /// folded arrayRange inferred from a connecting interface port.
+  std::string declaredArrayRange;
   const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
   slang::SourceLocation location;
   /// Declaration CST. Lowering uses it for leading comment trivia; null for a
@@ -195,39 +204,80 @@ struct InferredGenerate {
   std::vector<FsmInfo> fsms;
 };
 
+/// One indexed connection (`bus[i]`) recorded while interface instances are
+/// resolved. Validation is deferred until every connection (including generate
+/// loops) has been seen so the final array range is known.
+struct InterfaceElementUse {
+  slang::SourceLocation location;
+  /// Connection expression spelling, used in out-of-bounds diagnostics.
+  std::string expressionText;
+  /// One entry per index selector; each entry holds every folded value the
+  /// enclosing generate loop can produce, or nullopt when it could not be
+  /// folded statically.
+  std::vector<std::optional<std::vector<int64_t>>> indexValues;
+};
+
 /// Array dimension state of one declared interface instance while module
-/// instances are resolved. An interface instance starts scalar and stays that
-/// way unless an arrayed interface port claims a dimension.
+/// instances are resolved. An instance starts scalar unless its declaration
+/// carries an explicit array dimension; an arrayed interface port can then
+/// claim or validate a dimension.
 struct InterfaceArrayState {
   size_t instanceIndex = 0;
   bool scalar = false;
   bool array = false;
+  /// True when @c range came from the interface instance declaration itself.
+  bool explicitArray = false;
   bool conflicted = false;
   std::string range;
+  /// Indexed connections (`bus[i]`) that require this instance to be an array
+  /// and to stay within its declared range. Checked after every connection
+  /// (including generate loops) has been resolved, so source order cannot turn
+  /// a valid array into a false scalar-use error and inferred shapes are known.
+  std::vector<InterfaceElementUse> elementUses;
 };
 
-/// Records the array dimensions that interface ports impose on the interface
-/// instances declared in one module body (M2 Task 5).
+/// Records the array dimensions and element uses of interface instances
+/// declared in one module body (M2 Task 5).
 ///
-/// The module port is the only source of an interface instance's dimension, so
-/// a later port can only agree or conflict: a different range, or a scalar use
-/// of an instance already used as an array (and vice versa), is fatal. Repeating
-/// the same claim is allowed: a generate iteration infers its instance connection
-/// once per construct, so the same module-level interface instance can be
-/// claimed again with an identical dimension.
+/// Explicit declaration dimensions seed the state. An arrayed interface port
+/// then has to agree with them; a different range, a whole scalar connection
+/// of an arrayed instance, or an arrayed port for an instance used as a scalar
+/// is fatal. Repeating the same claim is allowed: a generate iteration infers
+/// its instance connection once per construct, so the same module-level
+/// interface instance can be claimed again with an identical dimension.
 class InterfaceArrayRegistry {
 public:
   explicit InterfaceArrayRegistry(std::vector<InferredInterfaceInstance>& instances) :
       instances_(&instances) {
-    for (size_t i = 0; i < instances.size(); ++i)
-      states_.try_emplace(instances[i].instanceName, InterfaceArrayState{i});
+    for (size_t i = 0; i < instances.size(); ++i) {
+      InterfaceArrayState state;
+      state.instanceIndex = i;
+      if (!instances[i].arrayRange.empty()) {
+        state.array = true;
+        state.explicitArray = true;
+        state.range = instances[i].arrayRange;
+      }
+      states_.try_emplace(instances[i].instanceName, std::move(state));
+    }
   }
 
   InterfaceArrayRegistry(const InterfaceArrayRegistry&) = delete;
   InterfaceArrayRegistry& operator=(const InterfaceArrayRegistry&) = delete;
 
+  /// Records a whole-instance connection: @a range empty means a scalar use;
+  /// a value claims that array dimension.
   void record(std::string_view instanceName, const std::optional<std::string>& range,
               std::vector<Diagnostic>& diagnostics);
+  /// Records an indexed connection (`bus[i]`), which requires @a instanceName
+  /// to resolve to an array and keeps each selector within the declared range;
+  /// validated after all connections are resolved.
+  void recordElement(
+      std::string_view instanceName, slang::SourceLocation location,
+      std::string expressionText,
+      std::vector<std::optional<std::vector<int64_t>>> indexValues);
+  /// Reports element uses whose instance never became an array and indexes
+  /// outside the final declared array range.
+  void validate(std::vector<Diagnostic>& diagnostics) const;
 
 private:
   std::vector<InferredInterfaceInstance>* instances_;
@@ -243,6 +293,12 @@ struct InferredInterfacePortState {
   std::string modport;
   std::string arrayRange;
   slang::SourceLocation location;
+  /// True when an explicit port's unpacked dimension could not fold to a
+  /// constant range; the declaration-level diagnostic was already reported.
+  bool arrayUnknown = false;
+  /// True when an explicit port's modport is not defined by its interface;
+  /// the declaration-level diagnostic was already reported.
+  bool modportInvalid = false;
 };
 
 /// Resolves the interface connections of one module instance and tags the
@@ -251,7 +307,10 @@ struct InferredInterfacePortState {
 /// A connection name that is not a declared interface instance infers an
 /// interface port of the enclosing module (recorded in @a inferredPorts), so
 /// the interface is propagated upward instead of failing. A name the module
-/// already declares as a signal or parameter cannot become an interface port.
+/// already declares as an interface port (@a explicitInterfacePorts) keeps
+/// that port and is validated against the child type, modport and dimension. A
+/// name the module declares as a data signal or parameter cannot become an
+/// interface port.
 ///
 /// Arrayed interface ports are validated exactly like scalar ones and then
 /// claim an array range on the interface instance or the inferred port,
@@ -260,13 +319,28 @@ struct InferredInterfacePortState {
 /// in source order. A dimension that does not fold to constants, or that the
 /// IB parser could not reduce to simple ranges, is fatal
 /// (`mhdl::infer.interface-array-unresolved`).
+/// Possible constant values of one interface-array index selector across the
+/// enclosing generate-loop iterations. Returns nullopt when the selector
+/// cannot be folded statically.
+using InterfaceIndexEvaluator = std::function<std::optional<std::vector<int64_t>>(
+    const slang::syntax::SelectorSyntax& selector)>;
+
+/// Evaluates @a expr as a constant integer, preferring bindings from @a params
+/// and falling back to @a scope's width lookup. Returns nullopt when the
+/// expression is symbolic or unsupported.
+std::optional<int64_t> evaluateInterfaceIndexConstant(
+    const slang::syntax::ExpressionSyntax& expr, const Scope& scope,
+    const ParamEnv& params);
+
 void resolveInterfaceConnections(
     const mhdlc::ModuleInterface& moduleInterface,
     std::vector<InstanceConnection>& connections,
     const std::map<std::string, std::string>& interfaceInstanceTypes,
+    const std::map<std::string, InferredInterfacePortState>& explicitInterfacePorts,
     const ParamEnv& params, InterfaceArrayRegistry& arrays, const Scope& scope,
     std::map<std::string, InferredInterfacePortState>& inferredPorts,
-    const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics);
+    const mhdlc::ModuleDB& db, std::vector<Diagnostic>& diagnostics,
+    const InterfaceIndexEvaluator* indexEvaluator = nullptr);
 
 /// Ownership of one generate iteration's inference environment.
 ///
@@ -293,11 +367,18 @@ struct GenerateInferenceContext {
   /// (`GenerateNodeIR::planned`) in place.
   ModuleIR& module;
   const ParamEnv& params;
+  /// Folded values of module parameters/localparams, used only for static
+  /// interface-array index bounds checks. Emitted widths keep @c params
+  /// symbolic.
+  const ParamEnv& constantParams;
   const ModuleDB& db;
   /// Module-level interface instance names and their interface types. A
   /// generated interface connection may target one of these; declaring an
   /// interface instance inside an active construct stays unsupported.
   const std::map<std::string, std::string>& interfaceInstanceTypes;
+  /// Module-level explicit interface ports declared in the source. A generated
+  /// connection may pass one through to a child instance.
+  const std::map<std::string, InferredInterfacePortState>& explicitInterfacePorts;
   /// Claims on declared interface instances, shared with the module-level
   /// resolution so repeated identical claims are tolerated.
   InterfaceArrayRegistry& interfaceArrays;

@@ -650,6 +650,7 @@ void appendPortDeclarations(std::vector<DeclIR>& out, const PortDeclarationSynta
       info.declarator = declarator;
       info.member = &decl;
       info.inGenerate = inGenerate;
+      info.unpackedDimsText = unpackedDimensionText(*declarator);
       info.location = declarator->name.location();
       out.push_back(std::move(info));
     }
@@ -1595,6 +1596,11 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db,
       }
       case SyntaxKind::MetaHDLInstance: {
         auto& inst = member.syntax->as<MetaHDLInstanceSyntax>();
+        // Load a source-backed module before inference classifies module-level
+        // interface instances: an interface definition may live only in the
+        // compilation unit of the module instantiated inside this generate
+        // construct.
+        lookupModule(db, inst.moduleName.valueText());
         InstanceIR info;
         info.moduleName = std::string(inst.moduleName.valueText());
         if (inst.instanceName)

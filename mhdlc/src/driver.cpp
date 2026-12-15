@@ -150,6 +150,8 @@ private:
                            std::vector<DependencyRef>& dependencies) const;
   void collectDependencies(const slang::syntax::SyntaxList<slang::syntax::MemberSyntax>& members,
                            std::vector<DependencyRef>& dependencies) const;
+  void collectMemberDependencies(const slang::syntax::MemberSyntax& member,
+                                 std::vector<DependencyRef>& dependencies) const;
 
   void registerInterface(const ModuleInterface& iface, std::string_view lookupName);
   bool writeOutput(const std::string& sourcePath, const MetaHDLVariables& variables,
@@ -320,42 +322,88 @@ void Compiler::collectDependencies(
     std::vector<DependencyRef>& dependencies) const {
   using namespace slang::syntax;
   for (const auto* member : members) {
-    if (!member)
-      continue;
-    if (member->kind == SyntaxKind::MetaHDLInstance) {
-      auto& instance = member->as<MetaHDLInstanceSyntax>();
+    if (member)
+      collectMemberDependencies(*member, dependencies);
+  }
+}
+
+void Compiler::collectMemberDependencies(
+    const slang::syntax::MemberSyntax& member,
+    std::vector<DependencyRef>& dependencies) const {
+  using namespace slang::syntax;
+  switch (member.kind) {
+    case SyntaxKind::MetaHDLInstance: {
+      auto& instance = member.as<MetaHDLInstanceSyntax>();
       if (!instance.moduleName.isMissing())
         dependencies.push_back(
             DependencyRef{std::string(instance.moduleName.valueText()),
                           instance.moduleName.location()});
-      continue;
+      return;
     }
-    if (member->kind == SyntaxKind::GenerateRegion) {
-      collectDependencies(member->as<GenerateRegionSyntax>().members, dependencies);
-      continue;
+    case SyntaxKind::GenerateRegion:
+      collectDependencies(member.as<GenerateRegionSyntax>().members, dependencies);
+      return;
+    case SyntaxKind::GenerateBlock:
+      collectDependencies(member.as<GenerateBlockSyntax>().members, dependencies);
+      return;
+    case SyntaxKind::LoopGenerate:
+      collectMemberDependencies(*member.as<LoopGenerateSyntax>().block, dependencies);
+      return;
+    case SyntaxKind::IfGenerate: {
+      auto& generate = member.as<IfGenerateSyntax>();
+      collectMemberDependencies(*generate.block, dependencies);
+      if (generate.elseClause) {
+        if (const auto* elseMember = generate.elseClause->clause->as_if<MemberSyntax>())
+          collectMemberDependencies(*elseMember, dependencies);
+      }
+      return;
     }
-    if (member->kind != SyntaxKind::DataDeclaration)
-      continue;
-
-    // W3 resolves a single-declarator data declaration whose named type is a
-    // known module as an instance. It only becomes an instance when a module
-    // source exists, so that is the dependency test here too.
-    auto& declaration = member->as<DataDeclarationSyntax>();
-    if (!declaration.modifiers.empty() || declaration.declarators.size() != 1)
-      continue;
-    if (declaration.type->kind != SyntaxKind::NamedType)
-      continue;
-    auto& named = declaration.type->as<NamedTypeSyntax>();
-    if (named.name->kind != SyntaxKind::IdentifierName)
-      continue;
-    if (declaration.declarators[0]->initializer)
-      continue;
-    const std::string name(
-        named.name->as<IdentifierNameSyntax>().identifier.valueText());
-    if (hasModuleSource(name))
-      dependencies.push_back(
-          DependencyRef{name, declaration.declarators[0]->name.location()});
+    case SyntaxKind::CaseGenerate: {
+      auto& generate = member.as<CaseGenerateSyntax>();
+      for (const auto* item : generate.items) {
+        if (!item)
+          continue;
+        const SyntaxNode* clause = nullptr;
+        switch (item->kind) {
+          case SyntaxKind::StandardCaseItem:
+            clause = item->as<StandardCaseItemSyntax>().clause;
+            break;
+          case SyntaxKind::DefaultCaseItem:
+            clause = item->as<DefaultCaseItemSyntax>().clause;
+            break;
+          default:
+            break;
+        }
+        if (const auto* clauseMember = clause ? clause->as_if<MemberSyntax>() : nullptr)
+          collectMemberDependencies(*clauseMember, dependencies);
+      }
+      return;
+    }
+    default:
+      break;
   }
+
+  if (member.kind != SyntaxKind::DataDeclaration)
+    return;
+
+  // W3 resolves a single-declarator data declaration whose named type is a
+  // known module as an instance. It only becomes an instance when a module
+  // source exists, so that is the dependency test here too.
+  auto& declaration = member.as<DataDeclarationSyntax>();
+  if (!declaration.modifiers.empty() || declaration.declarators.size() != 1)
+    return;
+  if (declaration.type->kind != SyntaxKind::NamedType)
+    return;
+  auto& named = declaration.type->as<NamedTypeSyntax>();
+  if (named.name->kind != SyntaxKind::IdentifierName)
+    return;
+  if (declaration.declarators[0]->initializer)
+    return;
+  const std::string name(
+      named.name->as<IdentifierNameSyntax>().identifier.valueText());
+  if (hasModuleSource(name))
+    dependencies.push_back(
+        DependencyRef{name, declaration.declarators[0]->name.location()});
 }
 
 void Compiler::collectDependencies(const slang::syntax::MetaHDLModuleSyntax& unit,

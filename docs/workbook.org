@@ -3830,3 +3830,211 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   `docs/user_manual/metahdl_doc.pdf`，PDF 98 页。
 - 验证：`mhdlc_tests '[infer][regex]'` 通过（1341 assertions / 9 cases）；
   全量串行 ctest 44/44（161.81 s，/tmp/ctest_regex_syntax.log）。
+* 开发记录（2026-12-15）：golden 生成 SV 增加 Verilator 编译检查
+- 任务：更新测试，使 golden 套件生成的 SystemVerilog 必须通过 Verilator
+  编译检查，而不只依赖 slang 的 `golden_elaborate`。
+- 测试（`tests/slang-mhdlc/syntax/golden/run_test.sh`）：
+  * 解析 `VERILATOR` 环境变量（默认 `verilator`），缺失时报错退出 2；
+  * 每个 golden 正例在 byte 比对和 `golden_elaborate` 之后执行
+    `verilator --lint-only --sv -Wno-fatal --top-module <top> --Mdir ...`，
+    `--top-module` 从生成输出中的首个 `module` 声明提取；
+  * 依赖文件排在生成文件之前传给 Verilator，避免包/typedef 尚未解析时
+    生成模块的 wildcard import 触发 “Reference before declaration”；
+  * `-Wno-fatal` 保留警告但不把警告当作编译失败（modc_wrap / int_ip_top
+    的 WIDTHEXPAND、array_1 的 WIDTHTRUNC、generate_syntax /
+    generate_passthrough 的 MULTIDRIVEN 均为用例有意固定或依赖 fixture
+    自身产生的告警）；
+  * Verilator 日志写到 `sv/<case>/verilator.log`，失败时打印；
+  * 跳过 `interface_propagate_array` 的 Verilator 检查并在输出中注明原因：
+    Verilator 不支持模块上带 modport 的非打包 interface 数组端口（该
+    生成 SV 是合法 IEEE 1800，slang 已验证）；其余 38 例全部通过
+    Verilator `--lint-only`。
+- 验证：`bash syntax/golden/run_test.sh --build` → 39 case(s) passed，
+  6.33 s（38 例 Verilator 编译，1 例 documented skip）；`ctest -R '^golden$'`
+  通过（5.56 s）。全量串行 ctest 43/44：仅 `dwc` 失败，原因是测试树中
+  已存在的未提交改动 `realproj/dwc/mhdl/infer_if_explicit.mhdl`（接口实例
+  写成 `.slave_mp` + 数组维度，当前编译器报 ExpectedToken），与本次
+  Verilator 测试更新无关，未改动该文件。
+* 开发记录（2026-12-15）：`.mhdl` 模块声明自己的 interface port 并透传
+- 任务：支持在 `.mhdl` 模块中声明自己的 interface port，并在该端口对象仅
+  用于 instance 端口连接（没有 `assign`/`always` 赋值）时，作为 enclosure
+  模块的端口透传给子实例；同时支持通过显式端口的成员访问。
+- 语法与 IR（`mhdlc/src/infer/ir.cpp`）：
+  * 非 ANSI interface 端口声明 `iface.modport name;`（可带 unpacked 维度，
+    如 `bus[7:0]`）保留 `unpackedDimsText`，由既有 `PortDeclaration` 路径
+    进入 IR；继续以 `PortDir::Interface` 识别，不再是未支持的信号。
+- 推断（`mhdlc/include/mhdlc/infer/infer.hh`、
+  `mhdlc/src/infer/infer.cpp`、`generate.cpp`）：
+  * `inferModule` 建立 `explicitInterfacePorts`（type/modport/location），
+    用 `moduleConstantEnv` 折叠端口数组维度，并对可达的 interface 定义
+    校验 modport；展开失败报 `mhdl::infer.interface-array-unresolved`，
+    缺失 modport 报 `mhdl::infer.modport-mismatch`。
+  * `resolveInterfaceConnections` 新增显式端口表：连接 actual 命中显式
+    端口时直接通过，不再按“已声明信号”拒绝；校验子端口类型
+    (`interface-type-mismatch`)、modport (`modport-mismatch`) 和折叠数组
+    形状 (`interface-port-conflict`)，不生成重复的 inferred enclosure port。
+    同名同时声明为 interface 实例与 interface 端口时报
+    `mhdl::infer.unresolved-interface`。
+  * 显式端口加入 `InterfaceAccessContext::addPort` 与 oracle 屏蔽表，成员
+    访问按 modport 校验成员存在性和写方向；generate 推断共享同一显式端口
+    映射（`GenerateInferenceContext::explicitInterfacePorts`）。
+  * 端口构造补充 `typeName`，生成的 module header/端口声明保持显式
+    interface 端口（`iface.modport name [dims];`），不产生本地 interface
+    实例或 logic 网。
+- 测试：
+  * `tests/slang-mhdlc/infer/infer_direction_test.cpp` 新增显式端口透传、
+    数组形状、类型/modport/形状/未折叠维度/缺失 modport 负例、generate
+    使用显式端口、显式端口成员 modport 校验（共 25 个 interface 用例）；
+    `lower_inst_test.cpp` 更新原“interface 端口是网”的负例为显式端口正例，
+    并新增 lowering + elaboration 透传用例。
+  * `tests/slang-mhdlc/realproj/dwc/mhdl/infer_if_explicit.mhdl` 改为显式
+    interface 端口声明（`b_tlpo` 使用 `master_mp`，`b_tlpi[7:0]`），
+    `run_test.sh` 断言 header 三端口、声明区接口端口声明、无本地实例及连接；
+    DWC README 同步。
+  * golden 新增 `interface_port_decl`（header/声明/透传 + slang
+    `golden_elaborate` + Verilator `--lint-only`）；golden 40 例通过。
+  * autogen 移除 X4 skip：`skip_iface_port.mhdl` 改为正例
+    `f_iface_port_decl.mhdl`，autogen 97 passed / 0 failed / 0 skipped；
+    README 同步说明 X4 已修复。
+  * 单测全量通过（6902 assertions / 615 test cases）；全量串行 ctest 44/44
+    （175.88 s，/tmp/ctest_iface_port.log）。
+- 手册：`docs/user_manual/org/metahdl_doc.org` Interfaces 节新增显式
+  interface port 声明/透传/校验说明与示例，Known Limitations 更新连接标识符
+  与数组折叠说明及 `input iface bus;` 不支持说明；重建并同步
+  `docs/user_manual/metahdl_doc.pdf`（98 页）。
+* 开发记录（2026-12-15）：interface 实例与模块实例同名语法解析及数组索引连接
+- 任务：用户 `infer_if_implicit_2.mhdl` 中同时使用模块实例与 interface 实例
+  （语法相同），报 `mhdl::driver.missing-module`：
+  `cannot find MetaHDL or SystemVerilog source for module
+  'pex16_DWC_pcie_ordrb_tlp_headerh_if'`；需要识别 interface 实例并支持
+  `for` 循环中 `.b_tlpo(b_tlpo[i])` 形式的数组元素连接。
+- 根因：
+  * driver 的 `collectDependencies` 只递归 `GenerateRegion`，漏掉了裸
+    `LoopGenerate`/`IfGenerate`/`CaseGenerate`/`GenerateBlock`；循环中的
+    子模块 `u_arb` 未作为依赖加载，其编译单元 include 的 interface 定义
+    （`tlp_headerh_if`）未合并进 ModuleDB，导致模块级 deferred interface
+    校验把类型名误判为缺失模块。
+  * 推断阶段没有把 interface 实例声明上的显式 unpacked 维度折叠进
+    `arrayRange`，且 `resolveInterfaceConnections` 只接受简单标识符，
+    将 `bus[i]` 当成 compound actual 拒绝。
+  * generate scope 推断对 `MetaHDLInstance` 未先 `lookupModule`，当子模块
+    /interface 定义只在其编译单元时，模块级 interface 实例分类可能过早。
+- 实现：
+  * `mhdlc/src/driver.cpp`：新增 `collectMemberDependencies`，递归
+    `GenerateRegion`/`GenerateBlock`/`LoopGenerate`/`IfGenerate`（含 else
+    链）/`CaseGenerate`（standard/default clause），保持 module 实例与
+    `DataDeclaration` 模块实例依赖逻辑。
+  * `mhdlc/src/infer/ir.cpp`：`populateGenerateScope` 的 `MetaHDLInstance`
+    分支先 `lookupModule(db, moduleName)`，使 generate 内子模块编译单元的
+    interface 定义在分类前可用。
+  * `mhdlc/include/mhdlc/infer/infer.hh`、`mhdlc/src/infer/infer.cpp`：
+    - 解析 interface 实例声明上的显式数组维度（含 brace-less
+      `iface bus[3:0];` 声明符维度），按模块参数折叠为规范 range 存入
+      `InferredInterfaceInstance::arrayRange`；无法折叠报
+      `mhdl::infer.interface-array-unresolved`。
+    - `InterfaceArrayRegistry` 以显式声明维度初始化状态；新增
+      `recordElement`/`validate`，元素使用延迟到全部连接（含 generate）
+      解析后统一校验，避免源顺序误判。
+    - `interfaceActual` 接受简单标识符或 bit-select 元素链
+      （`bus[i]`、`bus[i][j]`）；连接记录保留 `expr`，`netName` 取基名，
+      lowering 原样输出 `.bus(bus[i])`；仅整实例连接清除 `expr`。
+    - 诊断：compound/member/part-select actual 或未声明索引对象报
+      `mhdl::infer.unresolved-interface`（提示声明 `portType name[...]()`）；
+      标量实例/显式端口被索引、元素连接连到数组子端口、显式维度冲突、
+      标量/数组混用及未数组化元素使用报
+      `mhdl::infer.interface-array-unresolved` 或
+      `mhdl::infer.interface-port-conflict`。
+- 测试：
+  * `tests/slang-mhdlc/infer/infer_direction_test.cpp` 新增显式/brace-less
+    数组 interface 实例、generate 循环索引连接、显式数组 interface 端口
+    元素连接，以及标量索引/形状冲突/未折叠维度/标量端口索引负例；
+    `[infer][direction][interface]` 通过（303 assertions / 31 cases）。
+  * `tests/slang-mhdlc/infer/lower_inst_test.cpp` 新增 generate 循环索引
+    interface 数组元素 lowering + slang elaboration 用例；
+    `[lower][inst]` 通过（222 assertions / 31 cases）；`[infer][generate]`
+    648 assertions / 66 cases。
+  * golden 新增 `interface_array_loop`（`ip/if_loop_ip.sv`，interface 定义
+    只在循环内子模块的编译单元中，覆盖 driver generate 依赖遍历与数组索引
+    连接；slang `golden_elaborate` 与 Verilator `--lint-only` 均通过）；
+    golden 41 case(s) passed。
+  * 用户复现命令（DWC 测试目录下 `build/mhdlc -mb mhdl -ib ... -I ... -o
+    /tmp/... -CL mhdl/infer_if_implicit_2.mhdl`）成功，生成
+    `pex16_DWC_pcie_ordrb_tlp_headerh_if b_tlpo[2:0]();` 与
+    `.b_tlpo(b_tlpo[i])`。
+  * 全量串行 ctest 44/44 通过（181.57 s，
+    /tmp/ctest_interface_array_loop.log）。
+- 手册：`docs/user_manual/org/metahdl_doc.org` Interfaces 节补充 interface
+  与模块实例同名语法解析/延迟依赖加载、显式数组实例和索引元素连接说明与
+  `iface_array_loop` 示例；Known Limitations 更新 interface 连接接受范围
+  与数组维度折叠（含显式实例声明）。重建并同步
+  `docs/user_manual/metahdl_doc.pdf`（99 页）。
+* 开发记录（2026-12-15）：interface 数组参数化声明保留与越界索引检查
+- 任务一：`infer_if_implicit_2.mhdl` 中显式声明参数化 interface 对象数组
+  `b_tlpo[CNT-1:0]()`，原先生成 SV 被折叠为 `b_tlpo[2:0]()`；要求 SV 中
+  也保留参数化声明。
+- 任务二：手动把 generate 循环改成 `for (i=0; i<9; i++)`（数组 `[CNT-1:0]`
+  且 `CNT=5`）时未报错；需要保证代码中的数组元素使用不超过声明范围。
+- 任务三：确认 rawcode 块内的宏不被预处理器处理，块内容原样生成到 SV。
+- 实现（参数化声明）：
+  * `InferredInterfaceInstance` 新增 `declaredArrayRange`，保存显式
+    interface 实例声明上的源维度文本（保留参数表达式与 `][` 多维串联
+    约定）；`arrayRange` 仍保存按模块默认参数折叠后的范围用于形状校验。
+  * `mhdlc/src/infer/infer.cpp` 的 `dimensionListText` 改用
+    `SyntaxPrinter` 取源文本（去掉首尾空白），显式维度声明同时设置
+    `declaredArrayRange`；`mhdlc/src/lower/lower_inst.cpp` 优先输出
+    `declaredArrayRange`，仅在推断数组形状时回退到折叠 `arrayRange`。
+  * 语法糖 `iface bus[CNT-1:0];` 与括号形式均保留维度参数；显式 interface
+    端口本来即输出 `unpackedDimsText` 源表达式。
+  * 用户附件生成 `pex16_DWC_pcie_ordrb_tlp_headerh_if b_tlpo[CNT-1:0]();`
+    与 `.b_tlpo(b_tlpo[i])`；golden `interface_array_loop` 期望同步为
+    `loop_bus_if bus[CNT-1:0]();`（Verilator/slang 均通过）。
+- 实现（数组元素越界检查）：
+  * 新增诊断 `mhdl::infer.interface-array-out-of-bounds`，报告越界索引与
+    声明范围及该维合法区间，例如
+    `interface array 'b_tlpo' connection 'b_tlpo [ i ]' uses index 5, ...
+    out of bounds for declared range [4:0] (dimension 1 allows 0 to 4)`。
+  * `resolveInterfaceConnections` 新增可选 `InterfaceIndexEvaluator`；
+    module 级连接用 `moduleValues` 常量环境求值，generate 循环连接按
+    `GeneratePlan::values` 逐迭代绑定 genvar 求值；对含模块参数的符号
+    循环，仅在校验时用 `planGenerateImpl` + 折叠默认参数重新规划循环
+    迭代（不改变正常输出保留符号循环的语义），并对 generate 分支
+    localparam 做常量绑定。
+  * 显式 interface 端口数组在解析连接时直接按端口折叠范围检查；声明
+    interface 实例的显式/推断数组范围与元素连接延迟到
+    `InterfaceArrayRegistry::validate()`（generate 推断之后）统一检查，
+    避免源码顺序导致先用的 inferred 数组漏检；支持 `[0:4]`/负索引/
+    多维选择按对应维范围检查。
+  * 对无法静态折叠的索引/循环边界保持静默，交给下游 elaboration。
+- 测试：
+  * `tests/slang-mhdlc/infer/infer_direction_test.cpp`：
+    - 新增参数化声明字段断言（`declaredArrayRange == "CNT-1:0"` 等）；
+    - 新增 `[infer][direction][interface][array][bounds]` 用例覆盖
+      generate 循环越界（`i<9` 与 `i<=CNT`）、模块级常量越界、负索引、
+      显式端口数组越界，以及显式元素连接在前、数组形状由后续 child
+      连接推断的顺序场景（28 assertions / 1 case）。
+    - `[infer][direction][interface]` 通过（333 assertions / 32 cases）。
+  * `tests/slang-mhdlc/infer/lower_inst_test.cpp`：新增 brace-less
+    参数化数组实例 lowering/elaboration 用例，并更新生成循环用例期望；
+    `[lower][inst]` 通过（227 assertions / 32 cases）。
+  * golden 新增 `interface_array_loop_oob`（`@error:mhdl::infer.interface-array-out-of-bounds@`，
+    断言失败且无输出），`interface_array_loop` 期望改为参数化声明；golden
+    42 case(s) passed（含 Verilator 检查，仅 documented skip）。
+  * `preprocessor/legacy_directives` 的 `rawcode_directives.mhdl` 增加
+    rawcode 内 `` `define RAWCODE_WIDTH 4``、`` `ifdef RAWCODE_WIDTH``、
+    `` `RAWCODE_WIDTH`` 宏引用与 wire 声明，runner 断言生成 SV 与 postpp
+    中原样保留这些行；`preprocessor-legacy` 通过（5 fixtures）。
+  * 用户复现命令（DWC 测试目录、`build/mhdlc`）现在失败于
+    `mhdl/infer_if_implicit_2.mhdl:16:12`，报 `index 5 ... [4:0]`，
+    且无输出文件；原始合法循环（`i<CNT`、CNT=3）仍通过。
+  * 全量串行 ctest 44/44 通过（154.04 s，
+    /tmp/ctest_param_bounds.log）。
+- rawcode 确认：rawcode 内容由 MetaHDL 方言 lexer 捕获为单个
+  `MetaHDLRawText` token（`slang/src/slang/source/parsing/Lexer.cpp`），
+  预处理器不展开其中的宏/`ifdef`/`include`；lowering 的 `rawCodeText`
+  直接拼接 token 原文输出（`mhdlc/src/lower/lower.cpp`）。手动验证
+  `-D OUTER` 下 rawcode 内 `` `ifdef OUTER``、`` `define``、宏引用、
+  `` `include`` 均原样出现在生成 SV 中（字节比对 raw 块一致，未误加载
+  include 文件）。
+- 手册：`docs/user_manual/org/metahdl_doc.org` 更新显式数组实例/端口保留
+  源参数表达式、索引越界检查说明（Interfaces 与 Known Limitations）；
+  重建并同步 `docs/user_manual/metahdl_doc.pdf`（99 页）。
