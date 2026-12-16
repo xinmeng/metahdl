@@ -519,6 +519,8 @@ struct InferOptions {
 InferredModule inferModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const std::string& moduleName, const mhdlc::ModuleDB& db,
                            const PackageConstants* externalPackages = nullptr,
-                           const InferOptions& options = {});
+                           const InferOptions& options = {},
+                           const PackageDeclarations* externalPackageDeclarations = nullptr,
+                           const mhdlc::PackageTypes* externalPackageTypes = nullptr);
 
 } // namespace mhdlc::infer
