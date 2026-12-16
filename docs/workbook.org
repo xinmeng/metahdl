@@ -1629,6 +1629,29 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
 6. [ ] module 自身端口上的 parameter type 报
     `[mhdl::infer.unknown-type]`。用例 `c08_parameter_type_ports`
     （Ch.8 p.184）。期望：数据类型参数用于本模块端口类型。
+    根因（2026-12-17 分析完成，修复待排期；分析报告
+    `docs/plans/2026-12-17-x16-strip-unknown-type-analysis.md`）：x16_strip
+    回归中首个错误为 `infer.unknown-type` 的 26 个模块归结为 8 个错误点，
+    全是这一缺陷。`ir.cpp` 的 `appendParameters` 对
+    `parameter type P = <默认>;` 只记录名字（`ParamIR` 的默认类型
+    `assignment->assignment->type` 被丢弃），名字只进入 `Scope::params_`，
+    不是类型；端口、信号和 `typedef P alias;` 按普通命名类型在 `ModuleDB`、
+    模块内 typedef 与 import 表中查找，都找不到 `P_*`，于是在
+    `infer.cpp:4476`（声明）与 `width.cpp:3194`（local typedef）报
+    `unknown-type`。8 个模块共 31 条此类错误（27 条声明、4 条 local
+    typedef）；package import、struct 默认类型（`P_BUS_T`）和类型参数的
+    packed 数组（`P_DATATYPE [P_INPUTS-1:0]`）都不是独立原因。裁剪语料中
+    15 个模块在端口上使用自己的类型参数，8 个是可见错误点、4 个被依赖错误
+    挡住、3 个更早因其它错误失败。生成侧已经能原样重打 `parameter type`、
+    端口类型文本与父模块的类型参数 override，缺的只是类型解析。
+    修复方向：`ParamIR` 保存默认 `DataTypeSyntax`，在
+    `resolveLocalTypedefs` 之后解析成类型信息并纳入模块类型查找（`ib_parser`
+    中 SV 模块与 interface 的类型参数是同一缺口的另一处，一并覆盖待办 32
+    的 `P_HEADERTYPE`）；输出保持类型参数写法，不得用默认类型替换（父模块
+    override 为 32/64 位 struct）；默认类型缺失或不可解析时给专门诊断；
+    宽度语义（unknown 或符号宽度）须先确定。注意：复核表中“导入 SV 模块
+    支持参数化端口类型”只在 fixture 内成立，`.mhdl` 顶层把普通 net 连到
+    这类端口实测报 `unknown-port-width` 与 `type-mismatch`。
 7. [ ] 变量索引的 unpacked MDA 端口报
     `[mhdl::infer.mda-shape-unresolved]`。用例 `c08_mda_variable_index`
     （Ch.8 p.192）。期望：循环变量索引下形状可证明或给出更精确提示。
