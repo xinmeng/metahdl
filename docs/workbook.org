@@ -1469,7 +1469,7 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     合并后的手册源文件重新生成 tex/pdf（PDF 112 页）；合并后的
     `[options]`（13 用例/46 断言）、`[output]`（8/67）、`[e2e]`（35/346）、
     e2e-basic 与 legacy_directives 脚本全部通过。
-28. [ ] 同一次调用中跨文件的 package import 可见性：package 只在其所属
+28. [X] 同一次调用中跨文件的 package import 可见性：package 只在其所属
     unit 编译成功后才登记（`driver.cpp`），而共享预处理会话中的 include
     guard 跨文件保留；一次编译多个文件时，后续文件里的 package 定义体被
     guard 跳过，`import pkg::X` 报 `mhdl::infer.unknown-package`，依赖
@@ -1482,6 +1482,29 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     需求（用户，2026-12-16）：package 只要在其所在文件被解析（parse）完
     成后就全局可见、可以被 import，与该文件后续是否编译成功无关。
     （实施计划：`docs/plans/2026-12-16-package-visibility.md`。）
+    已完成（2026-12-16）：`driver.cpp` 在文件解析完成后立即登记该文件的
+    package 常量（文件有解析错误或其后在推断、lowering、输出阶段失败也
+    一样），后续文件即可 import；不做前瞻（命令行中更早的文件看不到后面的
+    package），同名 package 后解析的定义覆盖先解析的定义；driver 同时
+    保存每个 package 的紧凑声明文本（`collectPackageDeclarations`，
+    `params.hh`/`params.cpp`，缺少 token 的声明跳过）与 typedef 表，
+    经两个可选参数传给 `inferModule`；推断把该 unit 引用的 package
+    （import、限定名 `pkg::`、自身 package 内的引用，以及这些 package
+    引用的 package）的声明文本放到 oracle preamble 之前并合并 typedef 表，
+    使其它文件的 package 常量、`$bits`、函数与 typedef 与同文件声明时
+    一样解析。验证：`mhdlc_tests "[e2e]"` 全部通过（47 用例/410 断言）、
+    `mhdlc_tests "[infer]"` 全部通过（395 用例/6511 断言）、
+    `bash tests/slang-mhdlc/syntax/e2e-basic/run_test.sh` 通过（exit 0，
+    含生成输出的 Verilator lint）；定向用例 `[e2e][compile][package]`
+    含失败文件之后 import、解析错误之后 import、include guard 跳过、
+    跨文件 typedef、后解析定义覆盖与不做前瞻用例；真实顶层文件：308 个
+    输出文件，`mhdl::infer.unknown-package` 0（改前 123），
+    `mhdl::infer.oracle-failed` 63（改前 116），其中 `UnknownPackage` 0
+    （改前 97），`mhdl::infer.unresolved-width` 13（改前 14），耗时
+    8.7–9.2 秒（改前 7.7–8.4 秒；首版未过滤时为 12.6–12.9 秒）；用户手册
+    org/tex/pdf 已同步（PDF 112 页）。保留的限制：SystemVerilog 输入中的
+    package 只按名字可见，其函数或 typedef 决定的宽度仍不解析；
+    `$bits(类型名)` 不支持。
 29. [ ] 参数表达式求值与折叠的深度上限：`ParamEnv::substitute` 的
     `MaxSubstituteDepth = 16`（`params.cpp`）使 15 个操作数的加法链返回
     unknown；宽度求值的 `MaxEvalDepth = 32`（`width.cpp`）使 17 层嵌套

@@ -404,10 +404,40 @@ void applyPackageImports(const MetaHDLModuleSyntax& unit, const Scope& moduleSco
   }
 }
 
+bool hasMissingToken(const SyntaxNode& node) {
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const auto* child = node.childNode(i)) {
+      if (hasMissingToken(*child))
+        return true;
+    }
+    else if (node.childToken(i).isMissing()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 PackageConstants collectPackageConstants(const MetaHDLModuleSyntax& unit) {
   return collectPackageConstantsImpl(unit);
+}
+
+PackageDeclarations collectPackageDeclarations(
+    const MetaHDLModuleSyntax& unit) {
+  PackageDeclarations declarations;
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::PackageDeclaration)
+      continue;
+    const auto& declaration = member->as<ModuleDeclarationSyntax>();
+    const std::string name(declaration.header->name.valueText());
+    // A declaration with a missing token comes from a file with parse errors;
+    // its text would break every oracle body it is put into.
+    if (name.empty() || hasMissingToken(*member))
+      continue;
+    declarations.emplace_back(name, printCompact(*member));
+  }
+  return declarations;
 }
 
 void ParamEnv::bind(std::string name, WidthExpr value) {

@@ -218,12 +218,15 @@ private:
   std::unordered_set<std::string> knownInterfaces_;
   std::unordered_set<std::string> loadedSystemVerilog_;
   std::unordered_set<std::string> copiedSources_;
-  /// Package constants of successfully compiled files, in compilation order.
-  /// A later package definition shadows an earlier one; importing a package
-  /// that has not been compiled/parsed yet is reported by inference as
-  /// `mhdl::infer.unknown-package` (matching IEEE 1800 compilation-order
-  /// rules), while widths may still stay unresolved.
+  /// Package constants of parsed files, in compilation order. A package is
+  /// registered as soon as its file has been parsed, even if that file does
+  /// not compile successfully. A later package definition shadows an earlier
+  /// one; importing a package whose file has not been parsed yet is reported
+  /// by inference as `mhdl::infer.unknown-package` (matching IEEE 1800
+  /// compilation-order rules), while widths may still stay unresolved.
   infer::PackageConstants packageConstants_;
+  infer::PackageDeclarations packageDeclarations_;
+  PackageTypes packageTypes_;
   bool hadError_ = false;
   bool fatalWarning_ = false;
   bool exitRequested_ = false;
@@ -836,6 +839,18 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     return false;
   }
 
+  // A package is visible for import as soon as its file has been parsed,
+  // whether or not the file compiles successfully.
+  for (auto& [name, constants] : infer::collectPackageConstants(*unit))
+    packageConstants_.insert_or_assign(std::move(name), std::move(constants));
+  for (auto& [name, declarationText] : infer::collectPackageDeclarations(*unit)) {
+    std::erase_if(packageDeclarations_,
+                  [&](const auto& entry) { return entry.first == name; });
+    packageDeclarations_.emplace_back(std::move(name), std::move(declarationText));
+  }
+  for (auto& [name, types] : collectPackageTypes(*unit))
+    packageTypes_.insert_or_assign(std::move(name), std::move(types));
+
   const std::string defaultName = stemOf(path);
   MetaHDLVariables variables = parseMetaHDLVariables(*unit, defaultName);
   reportControlDiagnostics(variables, parsed->sourceManager());
@@ -930,7 +945,8 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   try {
     inferred = infer::inferModule(
         *unit, variables.modname, moduleDb_, &packageConstants_,
-        infer::InferOptions{.warnWidthMismatch = opt_.warnWidthMismatch});
+        infer::InferOptions{.warnWidthMismatch = opt_.warnWidthMismatch},
+        &packageDeclarations_, &packageTypes_);
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.infer", "inference failed for module '" + variables.modname +
@@ -976,11 +992,6 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     cache_[canonical] = ModuleCacheEntry{};
     return false;
   }
-
-  // The file compiled successfully, so its package definitions become visible
-  // to later files in this compilation.
-  for (auto& [name, constants] : infer::collectPackageConstants(*unit))
-    packageConstants_.insert_or_assign(std::move(name), std::move(constants));
 
   ModuleInterface iface = inferred.iface;
   iface.sourcePath = path;

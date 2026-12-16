@@ -2958,10 +2958,13 @@ struct OracleBody {
 /// module has no interface instance or port declaration to resolve them.
 /// Returns an empty body when there is nothing slang can elaborate.
 OracleBody buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
-                           const std::set<std::string>& interfaceNames) {
+                           const std::set<std::string>& interfaceNames,
+                           const PackageDeclarations& externalDeclarations) {
   OracleBody result;
   std::string& preamble = result.preamble;
   std::string& body = result.body;
+  for (const auto& [name, declarationText] : externalDeclarations)
+    preamble += declarationText + "\n";
   for (auto* member : unit.members) {
     switch (member->kind) {
       case SyntaxKind::PackageDeclaration:
@@ -3042,13 +3045,16 @@ OracleBody buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
 /// default parameter value.
 OracleBody buildConstantOracleBody(const MetaHDLModuleSyntax& unit,
                                    const ModuleIR& ir,
-                                   const ParamEnv& values) {
+                                   const ParamEnv& values,
+                                   const PackageDeclarations& externalDeclarations) {
   std::map<std::string, const ParamIR*> paramByName;
   for (const auto& param : ir.params)
     paramByName.emplace(param.name, &param);
   OracleBody result;
   std::string& preamble = result.preamble;
   std::string& body = result.body;
+  for (const auto& [name, declarationText] : externalDeclarations)
+    preamble += declarationText + "\n";
   for (auto* member : unit.members) {
     switch (member->kind) {
       case SyntaxKind::PackageDeclaration:
@@ -4090,18 +4096,65 @@ void validatePackageImports(const MetaHDLModuleSyntax& unit,
   inspect(inspect, unit);
 }
 
+/// True when @a text mentions @a package as a qualified name, as printed by
+/// printCompact (`pkg :: ...`). The name has to start an identifier, so a
+/// package whose name is a suffix of another identifier is not matched.
+bool referencesPackage(const std::string& text, const std::string& package) {
+  const std::string qualified = package + " ::";
+  for (size_t pos = text.find(qualified); pos != std::string::npos;
+       pos = text.find(qualified, pos + 1)) {
+    if (pos == 0)
+      return true;
+    const unsigned char before = static_cast<unsigned char>(text[pos - 1]);
+    if (!(std::isalnum(before) || before == '_' || before == '$'))
+      return true;
+  }
+  return false;
+}
+
 } // namespace
 
 InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& moduleName,
                            const ModuleDB& db,
                            const PackageConstants* externalPackages,
-                           const InferOptions& options) {
+                           const InferOptions& options,
+                           const PackageDeclarations* externalPackageDeclarations,
+                           const mhdlc::PackageTypes* externalPackageTypes) {
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
 
   // buildModuleIR loads every referenced SV module first, so packages parsed
   // from lazily loaded dependencies satisfy the import check.
   validatePackageImports(unit, externalPackages, db, result.diagnostics);
+
+  // Packages declared by earlier files are put into the oracle preambles so
+  // that the unit's imports and `pkg::` names elaborate. A package that this
+  // unit declares itself is emitted by the oracle body builders. Only the
+  // packages the unit can reach are kept: a kept package's declarations may
+  // themselves use other earlier packages, so the search repeats until no
+  // package is added.
+  PackageDeclarations externalDeclarations;
+  if (externalPackageDeclarations) {
+    std::set<std::string> needed;
+    std::string pending = printCompact(unit);
+    while (!pending.empty()) {
+      std::string next;
+      for (const auto& entry : *externalPackageDeclarations) {
+        if (needed.contains(entry.first))
+          continue;
+        if (!referencesPackage(pending, entry.first))
+          continue;
+        needed.insert(entry.first);
+        next += entry.second;
+        next.push_back('\n');
+      }
+      pending = std::move(next);
+    }
+    const PackageConstants unitPackages = collectPackageConstants(unit);
+    for (const auto& entry : *externalPackageDeclarations)
+      if (needed.contains(entry.first) && !unitPackages.contains(entry.first))
+        externalDeclarations.push_back(entry);
+  }
 
   // MetaHDL constructs inside a generate region that lowering cannot
   // synthesize must fail closed before any output is produced (I2). The walk
@@ -4157,7 +4210,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     if (bodyIt == constantOracleBodies.end()) {
       bodyIt = constantOracleBodies
                    .emplace(envKey,
-                            buildConstantOracleBody(unit, result.ir, values))
+                            buildConstantOracleBody(unit, result.ir, values,
+                                                    externalDeclarations))
                    .first;
     }
     const std::string expressionText = printCompact(expr);
@@ -4273,7 +4327,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     scopedPackageConstants.insert_or_assign(std::move(name), std::move(constants));
   // Package typedefs stay package-keyed; SignalWidthLookup applies the unit's
   // import declarations when resolving unqualified names.
-  const PackageTypes packageTypes = collectPackageTypes(unit);
+  PackageTypes packageTypes =
+      externalPackageTypes ? *externalPackageTypes : PackageTypes{};
+  for (auto& [name, types] : collectPackageTypes(unit))
+    packageTypes.insert_or_assign(std::move(name), std::move(types));
   // Interface references are shared by the width engine and the net-graph
   // walk: `bus.req` is never a data net, and its member width comes from the
   // interface definition. The table is filled once the instance/port tables
@@ -5327,7 +5384,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     oracleInterfaceNames.insert(name);
   }
   const OracleBody oracleBody =
-      buildOracleBody(unit, result.ir, oracleInterfaceNames);
+      buildOracleBody(unit, result.ir, oracleInterfaceNames, externalDeclarations);
   for (int round = 0; round < 8 && hasUnknownWidth() && !illegalMdaSelect; ++round) {
     const std::vector<TentativeDecl> tentative = tentativeDeclarations(
         widths, explicitWidths, graph, inferredShapeTexts);

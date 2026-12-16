@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "mhdlc/infer/diagnostics.hh"
@@ -79,6 +80,14 @@ private:
 /// order; a non-constant initializer leaves the name unbound.
 using PackageConstants = std::map<std::string, ParamEnv>;
 PackageConstants collectPackageConstants(
+    const slang::syntax::MetaHDLModuleSyntax& unit);
+
+/// Declaration text of the packages parsed earlier in the same compilation,
+/// in parse order: {package name, compact declaration}. The driver captures
+/// the text right after parsing a file, so later files can show the package
+/// to the constant and type oracle even when its file does not compile.
+using PackageDeclarations = std::vector<std::pair<std::string, std::string>>;
+PackageDeclarations collectPackageDeclarations(
     const slang::syntax::MetaHDLModuleSyntax& unit);
 
 /// Symbolic environment of the module being inferred: every parameter maps to

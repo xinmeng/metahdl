@@ -445,12 +445,23 @@ ranges.  Package-scoped struct and enum types follow the same rule;
 the struct example above shows the synthesized
 ~import msg_pkg::*;~.
 
+A package that is declared in another ~.mhdl~ file of the same
+compilation is available in full: its constants, ~$bits~ of its
+constants, its functions and its typedefs resolve in importing files
+exactly as when the package is declared in the same file.  A package
+is known because its file is included or listed on the command line;
+the compiler does not search for packages.  A package declared in a
+SystemVerilog input file is known by name only; widths that need its
+functions or typedefs stay unresolved.
+
 Every ~import pkg::item;~ and ~import pkg::*;~ statement in an
 ~.mhdl~ source is checked during compilation.  The imported package
 must already be parsed: it is declared in the same ~.mhdl~ file
-(including an explicit ~`include~ expansion), compiled from an earlier
-~.mhdl~ input, or loaded from a ~.v~ or ~.sv~ input or instantiated
-module dependency.  Otherwise compilation fails with
+(including an explicit ~`include~ expansion), declared in an earlier
+~.mhdl~ input file (that file does not have to compile successfully;
+its packages are visible for import as soon as the file has been
+parsed), or loaded from a ~.v~ or ~.sv~ input or instantiated module
+dependency.  Otherwise compilation fails with
 ~mhdl::infer.unknown-package~ and writes no output; the message tells
 the user to explicitly ~`include~ the file that declares the package
 or add that file to the command line.  For separate ~.mhdl~ package
