@@ -320,6 +320,17 @@ bool isUnsupportedDeclType(const slang::syntax::DataTypeSyntax& type);
 /// containing an unknown node -> empty.
 std::string widthRangeText(const WidthExpr& widthBits);
 
+/// Largest range text spelled for one width.
+constexpr size_t kMaxWidthTextBytes = size_t{1} << 20;
+
+/// Upper bound for the bytes `widthRangeText` spells for @a width, saturating
+/// at `kMaxWidthTextBytes + 1`.
+size_t widthTextBound(const WidthExpr& width);
+
+/// Replaces every width whose range text would exceed `kMaxWidthTextBytes` by
+/// Unknown and returns the names that were replaced.
+std::vector<std::string> capUnspellableWidths(std::map<std::string, WidthExpr>& widths);
+
 /// Bit width of a declaration's packed dimension list, e.g. `[2:0]` -> 3 and
 /// `[1:0][7:0]` -> 16. Returns Unknown when any dimension is unresolved.
 WidthExpr packedDimensionsWidth(

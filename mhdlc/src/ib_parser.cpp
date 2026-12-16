@@ -73,8 +73,30 @@ std::string tokenText(const SyntaxNode& node) {
   return text;
 }
 
+/// True when a token below @a node was produced in a buffer other than
+/// @a buffer, i.e. the node contains a macro expansion.
+bool tokenLeavesBuffer(const SyntaxNode& node, slang::BufferID buffer) {
+  for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+    if (const SyntaxNode* child = node.childNode(i)) {
+      if (tokenLeavesBuffer(*child, buffer))
+        return true;
+      continue;
+    }
+    const parsing::Token token = node.childToken(i);
+    if (!token.isMissing() && token.location().buffer() != buffer)
+      return true;
+  }
+  return false;
+}
+
 std::string rawText(const SourceManager& sourceManager, const SyntaxNode& node) {
-  std::string text = rawText(sourceManager, node.sourceRange());
+  const SourceRange range = node.sourceRange();
+  std::string text;
+  // A range can start and end in the source file and still hold the tokens of
+  // a macro expansion in between. Its raw substring would keep the unexpanded
+  // macro usage, so such a node is rebuilt from the expanded tokens.
+  if (range.start().valid() && !tokenLeavesBuffer(node, range.start().buffer()))
+    text = rawText(sourceManager, range);
   if (text.empty())
     text = tokenText(node);
   return text;

@@ -166,6 +166,11 @@ void ModuleDB::add(ModuleInterface iface) {
   notFound_.erase(name);
 }
 
+const ModuleInterface* ModuleDB::findLoaded(std::string_view name) const {
+  auto it = cache_.find(std::string(name));
+  return it == cache_.end() ? nullptr : &it->second;
+}
+
 void ModuleDB::addInterfaces(const std::vector<IbInterfaceInfo>& interfaces) {
   for (const auto& ifaceDef : interfaces)
     mergeInterface(ifaceDef);

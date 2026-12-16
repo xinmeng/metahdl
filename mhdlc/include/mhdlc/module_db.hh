@@ -231,6 +231,10 @@ public:
 
   void add(ModuleInterface iface);
 
+  /// Returns the module interface already registered under @a name by add()
+  /// or a previous find(), or nullptr. Never parses a source file.
+  const ModuleInterface* findLoaded(std::string_view name) const;
+
   /// Merges standalone interface definitions (from a source with no module)
   /// into the global interface table. Identical duplicates dedupe; conflicting
   /// definitions make findInterface return nullptr, matching the metadata

@@ -5396,6 +5396,20 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   }
   const OracleBody oracleBody =
       buildOracleBody(unit, result.ir, oracleInterfaceNames);
+  // A width whose range text cannot be spelled in a sane size is reported
+  // once and fails closed; spelling it is what exhausted memory before.
+  std::set<std::string> cappedWidths;
+  auto capWidthText = [&]() {
+    for (const auto& name : capUnspellableWidths(widths)) {
+      if (cappedWidths.insert(name).second) {
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.width-expression-too-large",
+            "the width expression of undeclared '" + name +
+                "' is too large to spell as a range; declare its width explicitly"));
+      }
+    }
+  };
+  capWidthText();
   for (int round = 0; round < 8 && hasUnknownWidth() && !illegalMdaSelect; ++round) {
     const std::vector<TentativeDecl> tentative = tentativeDeclarations(
         widths, explicitWidths, graph, inferredShapeTexts);
@@ -5441,7 +5455,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       break;
     runPhaseA();
     appendDiagnostics(result.diagnostics, constraintDiagnostics);
+    capWidthText();
   }
+  capWidthText();
 
   // Distinct instance overrides feeding one implicit net must agree.
   std::map<std::string, const WidthConstraint*> firstInstanceWidth;

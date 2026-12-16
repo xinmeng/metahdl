@@ -2063,21 +2063,31 @@ WidthExpr WidthExpr::max(WidthExpr left, WidthExpr right) {
   if (args.size() == 1)
     return std::move(args.front());
 
-  bool allConstants = true;
+  // Constants fold into one widest constant even next to symbolic operands:
+  // max(c1, ..., s1, ...) == max(max(c1, ...), s1, ...). Keeping every
+  // constant only makes the spelled max longer.
+  std::vector<WidthExpr> folded;
   int64_t widest = 0;
-  for (const auto& arg : args) {
-    if (!arg.isConstant()) {
-      allConstants = false;
-      break;
-    }
-    widest = std::max(widest, arg.value);
+  for (auto& arg : args) {
+    if (arg.isConstant())
+      widest = std::max(widest, arg.value);
+    else
+      folded.push_back(std::move(arg));
   }
-  if (allConstants)
-    return constant(widest);
+  if (folded.size() != args.size())
+    folded.push_back(constant(widest));
+
+  std::sort(folded.begin(), folded.end(),
+            [](const WidthExpr& lhs, const WidthExpr& rhs) {
+              return lhs.toString() < rhs.toString();
+            });
+  folded.erase(std::unique(folded.begin(), folded.end()), folded.end());
+  if (folded.size() == 1)
+    return std::move(folded.front());
 
   WidthExpr result;
   result.kind = Kind::Max;
-  result.args = std::move(args);
+  result.args = std::move(folded);
   return result;
 }
 
@@ -2312,17 +2322,28 @@ std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight
     case WidthExpr::Kind::Max: {
       if (ternaryMax) {
         // A symbolic max emitted into a range must be a legal constant
-        // expression: fold the operands left-to-right into nested conditionals,
-        // e.g. max(a, b) -> ((a > b) ? a : b).
+        // expression: pair the operands into nested conditionals,
+        // max(a, b) -> ((a > b) ? a : b). Each round halves the number of
+        // parts, so an operand is repeated O(log n) times; a left fold would
+        // repeat the text built so far twice per operand, O(2^n) times.
         if (expr.args.empty())
           return "?";
-        std::string result = printWidth(expr.args[0], 0, false, true);
-        for (size_t i = 1; i < expr.args.size(); ++i) {
-          const std::string next = printWidth(expr.args[i], 0, false, true);
-          result = "((" + result + " > " + next + ") ? " + result + " : " +
-                   next + ")";
+        std::vector<std::string> parts;
+        for (const auto& arg : expr.args)
+          parts.push_back(printWidth(arg, 0, false, true));
+        while (parts.size() > 1) {
+          std::vector<std::string> next;
+          for (size_t i = 0; i < parts.size(); i += 2) {
+            if (i + 1 == parts.size()) {
+              next.push_back(std::move(parts[i]));
+              continue;
+            }
+            next.push_back("((" + parts[i] + " > " + parts[i + 1] + ") ? " + parts[i] +
+                           " : " + parts[i + 1] + ")");
+          }
+          parts = std::move(next);
         }
-        return result;
+        return std::move(parts.front());
       }
       std::string result = "max(";
       for (size_t i = 0; i < expr.args.size(); ++i) {
@@ -2889,6 +2910,70 @@ std::string widthRangeText(const WidthExpr& widthBits) {
     return {};
   WidthExpr msb = WidthExpr::sub(widthBits, WidthExpr::constant(1));
   return printWidth(msb, 0, false, true) + ":0";
+}
+
+namespace {
+
+// Bound arithmetic saturates so that a pathological tree cannot wrap around.
+size_t saturatingAdd(size_t left, size_t right) {
+  const size_t limit = kMaxWidthTextBytes + 1;
+  if (left > kMaxWidthTextBytes || right > kMaxWidthTextBytes ||
+      left > limit - right)
+    return limit;
+  return left + right;
+}
+
+} // namespace
+
+size_t widthTextBound(const WidthExpr& width) {
+  switch (width.kind) {
+    case WidthExpr::Kind::Unknown:
+      return 1;
+    case WidthExpr::Kind::Constant:
+      return 20;
+    case WidthExpr::Kind::Symbol:
+      return width.name.size();
+    case WidthExpr::Kind::Max: {
+      if (width.args.empty())
+        return 1;
+      // Pairing repeats the operand text once per round; a tree of n leaves
+      // has ceil(log2 n) rounds and n - 1 comparisons of 13 characters.
+      size_t total = 0;
+      for (const auto& arg : width.args)
+        total = saturatingAdd(total, widthTextBound(arg));
+      total = saturatingAdd(total, width.args.size() * 16);
+      size_t levels = 0;
+      while ((size_t{1} << levels) < width.args.size())
+        ++levels;
+      if (levels >= 20 || total > (kMaxWidthTextBytes + 1) >> levels)
+        return kMaxWidthTextBytes + 1;
+      return total << levels;
+    }
+    case WidthExpr::Kind::Function: {
+      size_t total = width.name.size() + 2;
+      for (const auto& arg : width.args)
+        total = saturatingAdd(saturatingAdd(total, widthTextBound(arg)), 2);
+      return total;
+    }
+    default:
+      break;
+  }
+  if (width.args.size() != 2)
+    return 1;
+  return saturatingAdd(
+      saturatingAdd(widthTextBound(width.args[0]), widthTextBound(width.args[1])),
+      5);
+}
+
+std::vector<std::string> capUnspellableWidths(std::map<std::string, WidthExpr>& widths) {
+  std::vector<std::string> capped;
+  for (auto& [name, width] : widths) {
+    if (width.isUnknown() || widthTextBound(width) <= kMaxWidthTextBytes)
+      continue;
+    width = WidthExpr::unknown();
+    capped.push_back(name);
+  }
+  return capped;
 }
 
 namespace {

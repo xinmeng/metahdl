@@ -2005,7 +2005,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~-D~                 | name[=value]| Define a preprocessor macro, as in GCC or VCS. Can be repeated.                   |
 | ~-f~                 | file        | Read additional input paths from a file list.                                     |
 | ~-o~                 | directory   | Output base directory (default: current directory).                              |
-| ~-l~                 | file        | Append the interface summary of loaded IP modules to a log file.                  |
+| ~-l~                 | file        | Append the interface summary of loaded IP modules and the source file resolved for each instantiation to a log file. |
 | ~-C~                 |             | Copy every ~.v~ / ~.sv~ source touched by the compiler into the output tree.      |
 | ~-CL~                |             | Emit source line directives that map generated code back to the .mhdl source.           |
 | ~-L~                 |             | Do not emit source line directives; overrides ~-CL~.                                    |
@@ -2030,7 +2030,19 @@ The recognized options are listed below.  Options are case sensitive;
 |----------------------+-------------+----------------------------------------------------------------------------------|
 
 The log file name may be attached to the option (~-lcompile.log~) or
-passed as the next argument.  The preprocessor include path is built in a
+passed as the next argument.  Each loaded module appends a summary line
+~<module> <source> ports=<N> params=<N>~.  While a MetaHDL source is
+compiled, every instantiation statement it contains (including those
+nested in generate blocks) appends a line
+~instance <name> <source> <file>:<line>:<col>~, where ~<name>~ is the
+instantiated module or interface, ~<source>~ is the source file the
+compiler resolved for it (a ~.mhdl~, ~.sv~ or ~.v~ file in the usual
+resolution order, or the file that defines an already loaded module or
+interface) and the last field is the location of the instantiated name.
+~<source>~ is ~<unresolved>~ when no source or loaded definition
+matches the name; the matching ~mhdl::driver.missing-module~ or
+~mhdl::driver.ambiguous-module~ diagnostic explains why.  The
+preprocessor include path is built in a
 fixed order: the ~-I~
 directories in command-line order, then the ~-mb~ tree and every ~-ib~
 tree with all their subdirectories (sorted), then the directories in
@@ -2338,6 +2350,11 @@ it pass through without the usual inference and validation guarantees.
   instance-connection nets are the exception: they are promoted to the
   enclosing module when their width does not use the genvar (see
   [[id:generate-constructs][Generate Constructs]]).
+- An inferred width whose range text would exceed 1 MiB is not spelled:
+  the compiler reports error
+  ~mhdl::infer.width-expression-too-large~ and treats the width as
+  unknown.  Declare the width of the signal explicitly when this
+  diagnostic appears.
 
 The examples below use small child modules from the test fixtures:
 ~moda~ has ports ~i1~, ~i2~ and ~o1~; ~if_ip~ has a

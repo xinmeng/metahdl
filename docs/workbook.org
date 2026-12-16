@@ -534,6 +534,56 @@ slang -E --preprocess-source -I <src> <file.sv>
   文件，确定性检查不受影响）。
 - 验证：`ctest -R '^dwc$'` 通过（~5.0 s）；全量 ctest 26/26。
 
+** 例化源文件日志、符号 max 上限、IB 维度宏与回归日志改造（2026-12-16）
+
+- `-l` 日志记录例化源文件：`mhdlc/src/driver.cpp` 拆出
+  `preferredModuleSources`，新增 `appendLog` 与 `instanceLogLine`；
+  `ModuleDB::findLoaded`（`mhdlc/include/mhdlc/module_db.hh`、
+  `mhdlc/src/module_db.cpp`）只查已加载缓存，不额外解析文件。每条例化
+  语句（含 generate 块内）在依赖加载前追加一行
+  `instance <name> <source> <file>:<line>:<col>`；`<source>` 按现有
+  顺序（`.mhdl` → `.sv` → `.v`，命令行显式文件优先）取唯一候选或
+  `-F` 下的首个候选，否则取已加载 module 定义文件，再取已加载
+  interface 定义文件，均无则为 `<unresolved>`；由后续依赖提供定义的
+  interface 例化在 deferred 阶段确定后写入。不带 `-l` 不写日志，已有
+  模块摘要行不变。用户手册 `-l` 选项说明与日志内容说明已更新。
+- 符号 max 范围文本不再指数增长并新增上限诊断：
+  `mhdlc/src/infer/width.cpp` 的 `WidthExpr::max` 在存在符号操作数时
+  把常量折叠为一个（本例 27 个操作数降为 6 个，数学等价）；符号 max 的
+  范围文本改为两两配对的嵌套条件表达式（一两个操作数的写法与之前相同，
+  如 `((P > Q) ? P : Q) - 1:0`）；新增 `kMaxWidthTextBytes`（1 MiB）、
+  `widthTextBound`、`capUnspellableWidths`
+  （`mhdlc/include/mhdlc/infer/width.hh`、`mhdlc/src/infer/width.cpp`）；
+  `mhdlc/src/infer/infer.cpp` 在 oracle 循环前后将范围文本超过 1 MiB 的
+  宽度置为 unknown 并报一次
+  `mhdl::infer.width-expression-too-large`，提示显式声明宽度。
+- IB 解析时宏在维度中间不展开：`mhdlc/src/ib_parser.cpp` 的 `rawText`
+  增加 `tokenLeavesBuffer` 检测，语法节点范围内出现宏展开 token（来自
+  其他 buffer）时改用 `tokenText` 按展开后的 token 重建文本，否则保持
+  原文子串。`` output [(8*`NFUNC)-1:0] cfg_2ndbus_num ``（`NFUNC` 为 1）
+  的宽度由 unknown 恢复为 8 bit。
+- 回归脚本改造：`tests/` 下所有 `run_test.sh` 只生成一个
+  `run_test.log`，记录每条命令的命令行、stdout、stderr、退出码与
+  Verilator 检查结果，并在末尾输出 passed/failed/skipped/timeouts/commands
+  汇总；不再写 `log/` 拆分目录；每条命令默认 120 秒超时，超时记入日志并
+  计入 `timeouts`。公共逻辑集中在 `tests/slang-mhdlc/runner_log.sh`。
+
+验证：
+- 定向测试：`[module-db]` 10 用例/119 断言、`[ib-parser]` 28 用例/
+  437 断言、`[infer][width][max]` 8 用例/75 断言、
+  `[e2e][compile][instance-log]` 5 用例/21 断言、
+  `[e2e][compile][ib-macro]` 1 用例/4 断言、`[e2e][compile]` 34 用例/
+  335 断言全部通过；driver 脚本回归 96 条命令 exit 0（含 Verilator
+  gate），timeouts 0。
+- 真实工程：`top_pcie.mhdl` 编译退出码 0，
+  `mhdl::infer.unknown-port-width` 警告由 55 条降为 0 条，
+  `cfg_2ndbus_num` 声明变为 `output logic [7:0] cfg_2ndbus_num;`；
+  `pex16_cdm_atu_ctrl.mhdl` 由 120 秒超时、约 26 GB 变为 0.08 秒、
+  约 34 MB；`pex16_DWC_pcie_ctl.mhdl` 由 120 秒超时变为 8.83 秒、
+  约 162 MB；两者不再超时但仍因其他错误编译失败。
+- 用户手册 PDF 已重新生成并同步（111 页）。
+- 完整回归结果待补充。
+
 * 问题与解决记录
 
 | 问题 | 根因 | 解决 |
@@ -1189,6 +1239,152 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     元素宽度（`frame_s` 33 位、`kind_e` 8 位）。golden 57/57 通过（含
     `generate_inst` elaboration/Verilator）；x16_strip 300 compile ok /
     240 compile failed、MATCH 7、unresolved-width first errors 0。
+23. [ ] x16_strip `pex16_DWC_pcie_ctl.mhdl` 编译内存暴涨：执行
+    `build/mhdlc -mb tests/slang-mhdlc/realproj/dwc/x16_strip/mhdl
+    -ib <DWC x16 src> -o <out> <...>/pex16_DWC_pcie_ctl.mhdl` 时 RSS
+    随运行时间持续增长（活动监视器实测 21.79 GB、25.38 GB），最后被
+    120 秒超时杀掉，在 `x16_strip/report.tsv` 里计为 COMPILE_FAIL。
+    进程存活时的 `sample` 采样全部落在 `TypeOracle::query`
+    （`type_oracle.cpp:337`）内部的 slang elaboration
+    （`Compilation::getAllDiagnostics`），栈底是声明 packed 维度上的
+    深层嵌套条件表达式（`evalRangeDimension` 反复进入
+    `ConditionalExpression::fromSyntax`）。需定位触发暴涨的具体语句与
+    slang 行为，确定内存是单次 oracle 调用内增长还是多次调用之间累积，
+    再定修复方案。
+    根因（2026-12-16 分析完成，修复待排期）：单次 `TypeOracle::query` 内
+    的爆炸，不是多次调用累积。`pex16_DWC_pcie_ctl.mhdl` 依赖
+    `pex16_cdm_atu_ctrl.mhdl`，后者 strip 掉了
+    `reg [31:0] atu_ctrl_reg_data_int;` 声明，推断时
+    `mergeShapeRequirement` / `WidthExpr::max` 把大量 bit/part-select
+    上界和 override 相关参数宽度合并成一个 27 操作数的符号 Max
+    （`width.cpp` 的 `WidthExpr::max` 只在全部操作数为常量时才折叠）。
+    `widthRangeText` 调用 `printWidth(..., ternaryMax=true)` 做
+    左折叠 `((a > b) ? a : b)`，每一步都把已有结果复制两次，文本长度
+    按 2 的 n 次方增长：27 个操作数被渲染成 1,277,167,245 字节
+    （约 1.28 GB）的 packed 维度表达式，被拼进 oracle 试探声明
+    `logic [<该表达式>] atu_ctrl_reg_data_int;`。slang 仅解析这段文本
+    就用 27.7 秒，随后 elaborate 嵌套条件表达式时 RSS 涨到 26.67 GB，
+    120 秒超时被杀。同一个 Max 在 `buildInferredShape` 中还被白渲染
+    一次后丢弃。前 186 次 query 的 RSS 仅从 37 MB 增到 119 MB、合计
+    250 ms；同一原始 `.sv` 作为 IB 头解析只需 0.07 秒、30 MB。这是
+    提交 `4fc7f43`（符号化 max 三元输出 + override 相关宽度的符号化
+    join）引入的回归，已包含在发布包
+    `20261216_1603_8fdd07` 中。推荐修复：`WidthExpr::max` 在存在
+    符号操作数时也把常量操作数折叠为一个（本例 27 个降为 6 个，
+    数学等价）；`buildInferredShape` 在结果会被丢弃时不再调用
+    `widthRangeText`；Max 的渲染改为非线性回退形式（辅助 max 函数
+    或平衡树）并对规模设上限、给出明确诊断。
+    （分析报告：
+    `docs/plans/2026-12-16-mhdlc-oracle-memory-analysis.md`。）
+    （实施计划：`docs/plans/2026-12-16-symbolic-max-text-blowup.md`：
+    `WidthExpr::max` 在存在符号操作数时也把常量折叠为一个；符号 max
+    按两两配对的条件表达式输出，替代指数增长的左折叠；范围文本
+    超过 1 MiB 的宽度在求值前置为 unknown 并报告
+    `mhdl::infer.width-expression-too-large`。）
+    已完成（2026-12-16）：`WidthExpr::max` 在存在符号操作数时把常量
+    操作数折叠为一个（27 个操作数降为 6 个，数学等价）；符号 max 的范围
+    文本改为两两配对的嵌套条件表达式（一两个操作数的写法与之前相同，
+    如 `((P > Q) ? P : Q) - 1:0`），操作数文本重复次数由 O(2^n) 降为
+    O(log n)；新增 `kMaxWidthTextBytes`（1 MiB）、`widthTextBound`、
+    `capUnspellableWidths`，`inferModule` 在 oracle 循环前后把范围文本
+    超过 1 MiB 的宽度置为 unknown 并报一次
+    `mhdl::infer.width-expression-too-large`（提示显式声明宽度）。
+    定向测试：`[infer][width][max]` 8 用例/75 断言通过、driver 回归
+    `max_fold` 通过（输出小于 16 KiB 且通过 Verilator gate）。修复前后对比：
+    `pex16_cdm_atu_ctrl.mhdl` 由 120 秒超时、约 26 GB 变为 0.08 秒、
+    约 34 MB，`pex16_DWC_pcie_ctl.mhdl` 由 120 秒超时变为 8.83 秒、
+    约 162 MB；两者不再超时但仍因其他错误编译失败。
+    返工（2026-12-16，用户要求，待实施）：符号 max 不再用条件表达式
+    输出，改为参考 wx 分支“参数化传递 + 按值折叠”的方案：
+    - Max 以二元嵌套调用的语义逐层按值折叠：参数始终带生效值（mhdlc
+      按模块参数默认值推断），每个操作数按生效参数值求数值，值最大者
+      胜出；数值相同时保留引用参数的操作数（输出保持参数化），不再
+      保留符号 max，也不再输出 `((P > Q) ? P : Q)` 这类范围。例：
+      `max(32, max(ATU_LOG2_REGIONS, 20 + PF_WD))` 与 `ATU_BASE_WD`
+      合并后，32 与 `ATU_BASE_WD` 的默认值相等，结果是
+      `ATU_BASE_WD`。
+    - 用户已确认的行为变化：未声明信号的宽度按推断时生效的参数值
+      选定，父模块以后的 override 不会让它自动变宽。
+    - 推断完成后，对按值选定出参数化宽度的信号在屏幕上输出一条
+      Warning：`signal <name> is inferred to parameterized <expr>
+      width, use explicit declaration if this result is not intended`。
+    - 无法按值比较（有操作数求不出数值）的 max 没有范围写法，报告
+      `mhdl::infer.unresolved-width`。
+    - 范围文本不再指数增长，1 MiB 上限
+      （`kMaxWidthTextBytes` / `widthTextBound` / `capUnspellableWidths`）
+      及 `mhdl::infer.width-expression-too-large` 取消。
+    - 测试：检查现有位宽推断测试对该语义的覆盖，不够则补充。
+    （实施计划：`docs/plans/2026-12-16-symbolic-max-text-blowup.md`，
+    已按本要求重写。）
+24. [X] IB 解析器在维度中间的宏不展开，端口宽度退化为 1 bit：用
+    `-ib` 指向 DWC x16 PCIe 控制器源目录编译 `top_pcie.mhdl` 时报告
+    `module 'pex16_DWC_pcie_ctl' port 'cfg_2ndbus_num': M1 cannot
+    determine this port's width` `mhdl::infer.unknown-port-width`。
+    根因（2026-12-16）：`ib_parser.cpp` 的 `rawText` 只比较范围首尾
+    token 所在的 buffer；宏出现在维度中间时首尾 token 同属原文件
+    buffer，直接返回未展开的原文（仍是含反引号宏引用的宽度表达式），
+    `evalRangeText` 求值失败，端口宽度 unknown。宏位于维度两端时首尾
+    token 分属不同 buffer，走 `tokenText` 回退，展开正常。当前
+    `build/mhdlc` 可复现，共 55 个端口受影响（48 output、7 input），
+    生成的 `top_pcie.sv` 中这些端口为 1 bit（如
+    `output logic cfg_2ndbus_num;`，实际应为 8 bit）。修复方向：
+    维度文本统一按预处理后的 token 重建，并补“宏在维度中间”的
+    回归用例。
+    （分析报告：
+    `docs/plans/2026-12-16-mhdlc-cfg-2ndbus-num-port-width-analysis.md`。
+    实施计划：`docs/plans/2026-12-16-ib-macro-in-dimension.md`：IB 解析器
+    在语法节点范围内出现宏展开 token 时，改为按展开后的 token 重建
+    文本。）
+    已完成（2026-12-16）：`ib_parser.cpp` 的 `rawText` 增加
+    `tokenLeavesBuffer` 检测，语法节点范围内任意 token 来自其他 buffer
+    （宏展开）时改用 `tokenText` 按展开后的 token 重建文本，否则保持
+    原文子串；宏位于维度两端或中间的行为统一。`[ib-parser]`（28 用例/
+    437 断言）、`[e2e][compile]`（34 用例/335 断言）测试通过（含维度
+    中间宏的 IB 解析与端到端宽度推断用例）。真实工程 `top_pcie.mhdl`
+    编译退出码 0，
+    `mhdl::infer.unknown-port-width` 警告由 55 条降为 0 条，
+    `cfg_2ndbus_num` 声明变为 `output logic [7:0] cfg_2ndbus_num;`。
+25. [X] 例化语句记录被例化 module / interface 的源文件路径：mhdl
+    编译的依赖解析遇到例化语句时，在 `-l` 日志中追加
+    `instance <name> <source> <file>:<line>:<col>`，其中 `<source>`
+    为按现有解析顺序找到的 `.mhdl` / `.sv` / `.v` 源文件，或已加载的
+    module / interface 定义所在文件；无法解析时为 `<unresolved>`。
+    需覆盖例化 mhdl、例化 SV IP、由后续依赖提供定义的 interface
+    例化、generate 内例化、未解析例化等用例，生成的 SV 通过 Verilator
+    gate，并同步更新手册 `-l` 选项说明。
+    （实施计划：`docs/plans/2026-12-16-instance-source-log.md`。）
+    已完成（2026-12-16）：`driver.cpp` 拆出 `preferredModuleSources`，
+    新增 `appendLog` 与 `instanceLogLine`；`ModuleDB::findLoaded`
+    （`module_db.hh`、`module_db.cpp`）只查已加载缓存，不为写日志解析
+    文件。每条例化语句（含 generate 块内）在依赖加载前追加
+    `instance <name> <source> <file>:<line>:<col>`：`<source>` 按现有
+    顺序（`.mhdl` → `.sv` → `.v`，命令行显式文件优先）取唯一候选或
+    `-F` 下的首个候选，否则取已加载 module 定义文件，再取已加载
+    interface 定义文件，均无则为 `<unresolved>`；由后续依赖提供定义的
+    interface 例化在 deferred 阶段确定后记录；不带 `-l` 不写日志，
+    已有模块摘要行不变。测试覆盖：`[module-db]` 单元测试、
+    `[e2e][compile][instance-log]` 端到端测试（mhdl 例化、SV IP、后续
+    依赖 interface、generate 内例化、未解析、无 `-l` 不写文件，5 用例/
+    21 断言）、driver 脚本回归（含 Verilator gate）全部通过。用户手册
+    `-l` 选项及日志内容说明已更新（PDF 111 页）。
+26. [ ] 屏幕消息统一输出到 stdout 并默认带颜色：目前诊断等屏幕消息
+    分散输出到 stderr，用户重定向 mhdlc 的屏幕消息不方便。要求所有
+    输出到屏幕的消息统一写 stdout；stdout 是终端（TTY）时默认带颜色；
+    检测到 stdout 被重定向或接到管道时自动去掉颜色，保证重定向得到的
+    文本不含转义序列。
+    （实施计划：`docs/plans/2026-12-16-stdout-color-messages.md`。）
+27. [ ] 解析过程的错误个数上限：新增命令行选项
+    `--max-allowed-errors N`（默认 -1，表示不停止，报告全部错误）。
+    mhdlc 统计本次调用中已输出的 error 诊断个数（含 parser、预处理、
+    control、推断与 lowering 错误，warning 不计），只在文件边界检查：
+    每个文件（MetaHDL 文件、加载失败的 SystemVerilog header）的诊断
+    输出完毕后，若 error 个数已超过 N，则输出
+    `Too many errors (N)`，其后的文件不再解析，退出码为 1。不修改
+    vendored slang：越过上限的文件本身仍完整解析并输出其全部诊断。
+    需补定向测试（默认值不停止、越过上限后停止并输出该消息一次及退出
+    码、未越过上限时不输出、之后的文件不再解析、非法取值报 usage
+    错误），并更新手册的命令行选项表。
+    （实施计划：`docs/plans/2026-12-16-max-allowed-errors.md`。）
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 

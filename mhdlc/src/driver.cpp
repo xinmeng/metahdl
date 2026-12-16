@@ -30,8 +30,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& interfaces) {
-  if (opt.logFile.empty())
+/// Appends @a lines to the -l log file.
+void appendLog(const Options& opt, const std::vector<std::string>& lines) {
+  if (opt.logFile.empty() || lines.empty())
     return;
 
   std::ofstream log(opt.logFile, std::ios_base::app);
@@ -39,11 +40,18 @@ void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& inter
     std::fprintf(stderr, "mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
     return;
   }
+  for (const auto& line : lines)
+    log << line << '\n';
+}
+
+void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& interfaces) {
+  std::vector<std::string> lines;
   for (const auto& interface : interfaces) {
-    log << interface.name << ' ' << interface.sourcePath
-        << " ports=" << interface.ports.size() << " params=" << interface.params.size()
-        << '\n';
+    lines.push_back(interface.name + ' ' + interface.sourcePath + " ports=" +
+                   std::to_string(interface.ports.size()) + " params=" +
+                   std::to_string(interface.params.size()));
   }
+  appendLog(opt, lines);
 }
 
 std::string canonicalPath(const std::string& path) {
@@ -136,6 +144,9 @@ private:
 
   std::vector<std::string> moduleSourceCandidates(std::string_view name) const;
   bool hasModuleSource(std::string_view name) const;
+  std::vector<std::string> preferredModuleSources(std::string_view name) const;
+  std::string instanceLogLine(const DependencyRef& dependency,
+                              const slang::SourceManager& sourceManager) const;
   std::optional<std::string> findModuleSource(std::string_view name,
                                               slang::SourceLocation location,
                                               const slang::SourceManager* sourceManager);
@@ -281,24 +292,44 @@ bool Compiler::hasModuleSource(std::string_view name) const {
   return !moduleSourceCandidates(name).empty();
 }
 
-std::optional<std::string> Compiler::findModuleSource(std::string_view name,
-                                                      slang::SourceLocation location,
-                                                      const slang::SourceManager* sourceManager) {
+/// Module sources for @a name in legacy resolution order: the candidates with
+/// the best available extension, ~.mhdl~ first, then ~.sv~, then ~.v~. Empty
+/// when no source exists.
+std::vector<std::string> Compiler::preferredModuleSources(std::string_view name) const {
   const std::vector<std::string> candidates = moduleSourceCandidates(name);
-  if (candidates.empty())
-    return std::nullopt;
-
-  // Legacy resolution order: <name>.mhdl first, then .sv, then .v.
-  std::vector<std::string> preferred;
   for (const char* extension : {".mhdl", ".sv", ".v"}) {
-    preferred.clear();
+    std::vector<std::string> preferred;
     for (const auto& candidate : candidates) {
       if (extensionOf(candidate) == extension)
         preferred.push_back(candidate);
     }
     if (!preferred.empty())
-      break;
+      return preferred;
   }
+  return {};
+}
+
+/// The source file an instantiated name resolves to, for the -l log.
+std::string Compiler::instanceLogLine(const DependencyRef& dependency,
+                                       const slang::SourceManager& sourceManager) const {
+  std::string source;
+  const std::vector<std::string> preferred = preferredModuleSources(dependency.moduleName);
+  if (!preferred.empty() && (preferred.size() == 1 || opt_.fastDepend))
+    source = preferred.front();
+  else if (const ModuleInterface* module = moduleDb_.findLoaded(dependency.moduleName))
+    source = module->sourcePath;
+  else if (const IbInterfaceInfo* interface = moduleDb_.findInterface(dependency.moduleName))
+    source = interface->sourcePath;
+  else
+    source = "<unresolved>";
+  return "instance " + dependency.moduleName + ' ' + source + ' ' +
+         formatSourceLocation(sourceManager, dependency.location);
+}
+
+std::optional<std::string> Compiler::findModuleSource(std::string_view name,
+                                                      slang::SourceLocation location,
+                                                      const slang::SourceManager* sourceManager) {
+  const std::vector<std::string> preferred = preferredModuleSources(name);
   if (preferred.empty())
     return std::nullopt;
 
@@ -834,6 +865,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
       deferredDependencies.push_back(dependency);
       continue;
     }
+    appendLog(opt_, {instanceLogLine(dependency, parsed->sourceManager())});
     if (hierarchyDepthExceeded(dependency))
       continue;
     if (!ensureDependency(dependency, depth, stack, parsed->sourceManager())) {
@@ -844,6 +876,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   }
   if (!exitRequested_) {
     for (const auto& dependency : deferredDependencies) {
+      appendLog(opt_, {instanceLogLine(dependency, parsed->sourceManager())});
       if (knownModules_.contains(dependency.moduleName) ||
           moduleDb_.findInterface(dependency.moduleName) != nullptr)
         continue;
