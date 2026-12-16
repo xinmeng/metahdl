@@ -2008,6 +2008,13 @@ written to standard output, so they can be redirected together with
 to a file or piped to another program the colors are removed automatically,
 and the environment variable ~NO_COLOR~ turns them off as well.
 
+When a compilation produces many errors, ~--max-allowed-errors N~ stops it
+early: once more than ~N~ errors have been reported, no further file is
+parsed and the compiler exits with code 1 after printing
+~Fatal: Too many errors (N)~ as its last line.  Warnings are not counted,
+and the file in which the limit is crossed still reports all of its own
+errors.
+
 The recognized options are listed below.  Options are case sensitive;
 ~-l~ and ~-L~ are different options.
 
@@ -2039,6 +2046,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
 | ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it from its source position on (see [[#macros-and-includes][Macros and Includes]]). |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
+| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and ~Fatal: Too many errors (N)~ is printed as the last line before the compiler exits. The default is ~-1~: every error is reported. |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
 | ~--version~          |             | Print the compiler version, e.g. ~version 2.0 (slang 11.0.0)~.                     |
