@@ -1532,6 +1532,47 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     的小缺口：oracle 前导声明只按 `printCompact` 的 `pkg ::` 形式筛选 unit
     引用的 package，package 内 `rawcode` 块中逐字书写的 `pkg::` 不被识别，
     只在那里用到的 package 不会进入前导声明（需补一个定向测试）。
+32. [ ] x16_strip 回归在待办 23/26/27/28 合并后的 5 个差异（回归数据见文末
+    “待办 23/26/27/28 合并与 x16_strip 回归”）：4 个模块由编译通过变为编译
+    失败，错误都是
+    `net ... has incompatible symbolic width candidates (max(...)); no
+    valid range can be emitted` [mhdl::infer.unresolved-width]：
+    `pex16_DWC_pcie_sii2msi`（`chkout_tmp`，`max(K_ADDR_WD / 8 * 8,
+    K_TLP_DATA_WO_PROT / 8 * 8)`）、`pex16_scramble_slv`（`pre_out_data`，
+    `max(DATA_WD, NB, NB * 8)`）、`pex16_xdlh_tlp_gen_512b_merge`
+    （`next_m_edata`）、`pex16_xdlh_tlp_gen_512b_shift`
+    （`next_shift_edata`）；另有 1 个模块的分类变差：
+    `pex16_serdes_pipe_rx_128b130b_decode` 由 MISSING_DECL_UNUSED 变为
+    MISSING_DECL_USED。
+    根因（2026-12-16 分析完成，修复待排期；分析报告
+    `docs/plans/2026-12-16-x16-strip-regression-analysis.md`）：用待办 28
+    之前的编译器（`46154b8`）重编这 5 个模块，诊断与当前逐字节相同，因此
+    都不是待办 28 引起的。4 个编译失败都由待办 23 的“无法按值比较的 max
+    报 `unresolved-width`”直接造成（待办 23 之前的编译器输出符号 max 的
+    三元表达式、退出码 0），其中暴露出两个原有缺陷、另有一项是预期行为：
+    - `pex16_xdlh_tlp_gen_512b_merge`、`pex16_xdlh_tlp_gen_512b_shift`：
+      max 的叶子都有数值（`EDB_BIT = 4`、`DWEN_BIT = 2` 都是模块内的
+      `localparam`），但 `ParamEnv::substitute` 的
+      `MaxSubstituteDepth = 16` 对每个二元子节点都消耗一层深度，长加法链
+      整体变成 unknown（合成用例 14 项链通过、15 项链失败）。修复方向：
+      `params.cpp` 的 `substituteImpl` 只在展开符号时计深度（与待办 29
+      同一类问题）。
+    - `pex16_DWC_pcie_sii2msi`：`K_ADDR_WD = $bits(b_local_msi.w_header)`，
+      `w_header` 的类型是 interface 的类型参数 `P_HEADERTYPE`，其默认值
+      `logic` 在 `ib_parser.cpp` 中没有被解析成类型，信号宽度记为未知，
+      而这个值本可求出（1 位）。修复方向：解析 interface 类型参数的默认
+      类型（并检查 interface 参数表达式里的 `$bits(P_HEADERTYPE)`）。
+    - `pex16_scramble_slv` 不是缺陷：候选 `DATA_WD = $bits(post_out_data)`
+      确实没有数值（裁剪掉了 `post_out_data` 的声明，剩下的 `.dout` 连接
+      宽度又是 `DATA_WD`，循环依赖），是待办 23 的预期行为，不修改。
+    `pex16_serdes_pipe_rx_128b130b_decode` 的分类变化与待办 23、28 都无关：
+    `decl_emit.cpp` 的 `trimTypeText(syntaxText(*param.type))` 把
+    `std::string` 临时对象的视图存进 `std::string_view`，生成的
+    `localparam` 类型文本读的是已释放内存（含 NUL 等垃圾字节），新旧编译器
+    都有这个问题；垃圾字节不同使规范化工具的解析恢复结果不同，分类在
+    MISSING_DECL_UNUSED 与 MISSING_DECL_USED 之间随机变化（新旧编译器
+    各重复 4 次，两种结果都出现过）。修复方向：把该视图改为 `std::string`。
+    修复时各补定向测试，并重跑这两个 xdlh 模块与 sii2msi 确认。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
@@ -5818,3 +5859,42 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   `docs/metahdl_doc.pdf`，已同步到受跟踪的
   `docs/user_manual/metahdl_doc.pdf`（`cmp` 一致，`pdfinfo`：Pages 111，
   358379 bytes）并移除 stray PDF；未留下 `docs/metahdl_doc.pdf`。
+
+* 开发记录（2026-12-16）：待办 23/26/27/28 合并与 x16_strip 回归
+
+- 范围：四个工作项合并回 `slang_mhdlc`，并在全部改动完成后做一次
+  x16_strip 回归。各工作项的实现与验证记录见待办 23、26、27、28 的完成
+  说明。
+- 合并顺序与提交：item 23 为 `ece0131`；item 26（`7130cdd`）经
+  `sdd-stdout` 合并为 `42c8302`；item 27（`3b8f1c9`）经 `sdd-maxerr`
+  合并为 `46154b8`；item 28（`154691d`）经 `sdd-pkgvis` 合并为
+  `f883e5e`，合并前先提交待办 31 的记录。生成的 tex/pdf 不取合并
+  结果，每次合并后都在 `docs/user_manual/org` 用 pty 方式重建，页数保持
+  112 页。
+- worktree：`wt/sdd-stdout`、`wt/sdd-maxerr`、`wt/sdd-pkgvis` 在合并后
+  删除；分支 `sdd-base`、`sdd-stdout`、`sdd-maxerr`、`sdd-pkgvis` 保留。
+- 测试：四个工作项的定向测试同步到主 worktree 的 `tests/`（嵌套仓库，
+  未提交）。合并后的编译器上 `mhdlc_tests "[e2e]"` 47 用例/410 断言、
+  `"[infer]"` 395 用例/6511 断言、`"[options]"` 13 用例/46 断言、
+  `"[output]"` 8 用例/67 断言通过；e2e-basic 与 legacy_directives 脚本
+  rc=0。
+- x16_strip 回归（`bash
+  tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`，rc=0，
+  540 个模块；改前报告是 2026-12-16 16:44 的结果，早于待办 23）：
+
+  | 项目 | 改前 | 改后 |
+  |---|---|---|
+  | 编译通过 | 300 | 307 |
+  | 编译失败（COMPILE_FAIL） | 240 | 233 |
+  | 超时（rc=124） | 5 | 0 |
+  | MATCH | 7 | 7 |
+  | 首个错误为 `mhdl::infer.unknown-package` | 60 | 1 |
+  | 首个错误为 `mhdl::infer.unresolved-width` | 0 | 4 |
+
+- package 可见性（待办 28）的效果：11 个原先因 `unknown-package` 失败的
+  模块现在编译通过（MISSING_DECL_UNUSED 6、DECL_TYPE_DIFF 3、
+  BODY_DIFF 2）；另有 46 个模块改为其它首个错误（多为
+  `unknown-port`）；原来的 5 个超时模块现在以 rc=1 结束。
+- 变差的 5 个模块记为待办 32：两个原有缺陷被待办 23 暴露（替换深度上限、
+  interface 类型参数的默认类型，共 3 个模块），1 个是 `decl_emit.cpp` 的
+  悬空视图，1 个是待办 23 的预期行为；均与待办 28 无关，修复待排期。
