@@ -383,10 +383,19 @@ width contributes that width (for example ~$bits(P)~).  A standard
 system call that cannot be evaluated reports warning
 ~mhdl::infer.constant-call-unevaluable~ once per call site instead of
 guessing a value or substituting a default parameter value.  Widths
-that depend on an overridable parameter stay symbolic; when a join of
-override-dependent candidates cannot be ordered for every override, it
-is emitted as a constant conditional range such as
-~[((P > Q) ? P : Q) - 1:0]~ rather than a default-derived numeric width.
+that depend on an overridable parameter stay symbolic.  When
+several width candidates of an undeclared signal depend on parameters,
+each candidate is evaluated with the parameter values in effect (the
+declared defaults) and the widest one is kept; an equally wide candidate
+that references a parameter is kept over a constant, so the width stays
+parameterized where possible (for example ~ATU_BASE_WD~ over an equally
+wide constant).  Because the choice uses the default values, an
+instance that overrides a parameter does not make the signal wider, so
+the compiler reports warning ~mhdl::infer.parameterized-width-inferred~
+once per signal whose width was selected this way; declare the width of
+the signal explicitly when the result is not intended.  A maximum that
+cannot be evaluated at all has no range spelling and is reported as
+error ~mhdl::infer.unresolved-width~.
 
 ** Packages
 A ~package ... endpackage~ declaration in the body is copied to the
@@ -2350,11 +2359,6 @@ it pass through without the usual inference and validation guarantees.
   instance-connection nets are the exception: they are promoted to the
   enclosing module when their width does not use the genvar (see
   [[id:generate-constructs][Generate Constructs]]).
-- An inferred width whose range text would exceed 1 MiB is not spelled:
-  the compiler reports error
-  ~mhdl::infer.width-expression-too-large~ and treats the width as
-  unknown.  Declare the width of the signal explicitly when this
-  diagnostic appears.
 
 The examples below use small child modules from the test fixtures:
 ~moda~ has ports ~i1~, ~i2~ and ~o1~; ~if_ip~ has a

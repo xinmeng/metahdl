@@ -2310,8 +2310,7 @@ int precedence(WidthExpr::Kind kind) {
   }
 }
 
-std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight,
-                       bool ternaryMax = false) {
+std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight) {
   switch (expr.kind) {
     case WidthExpr::Kind::Unknown:
       return "?";
@@ -2320,36 +2319,11 @@ std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight
     case WidthExpr::Kind::Symbol:
       return expr.name;
     case WidthExpr::Kind::Max: {
-      if (ternaryMax) {
-        // A symbolic max emitted into a range must be a legal constant
-        // expression: pair the operands into nested conditionals,
-        // max(a, b) -> ((a > b) ? a : b). Each round halves the number of
-        // parts, so an operand is repeated O(log n) times; a left fold would
-        // repeat the text built so far twice per operand, O(2^n) times.
-        if (expr.args.empty())
-          return "?";
-        std::vector<std::string> parts;
-        for (const auto& arg : expr.args)
-          parts.push_back(printWidth(arg, 0, false, true));
-        while (parts.size() > 1) {
-          std::vector<std::string> next;
-          for (size_t i = 0; i < parts.size(); i += 2) {
-            if (i + 1 == parts.size()) {
-              next.push_back(std::move(parts[i]));
-              continue;
-            }
-            next.push_back("((" + parts[i] + " > " + parts[i + 1] + ") ? " + parts[i] +
-                           " : " + parts[i + 1] + ")");
-          }
-          parts = std::move(next);
-        }
-        return std::move(parts.front());
-      }
       std::string result = "max(";
       for (size_t i = 0; i < expr.args.size(); ++i) {
         if (i)
           result += ", ";
-        result += printWidth(expr.args[i], 0, false, ternaryMax);
+        result += printWidth(expr.args[i], 0, false);
       }
       result += ")";
       return result;
@@ -2359,7 +2333,7 @@ std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight
       for (size_t i = 0; i < expr.args.size(); ++i) {
         if (i)
           result += ", ";
-        result += printWidth(expr.args[i], 0, false, ternaryMax);
+        result += printWidth(expr.args[i], 0, false);
       }
       result += ")";
       return result;
@@ -2395,9 +2369,9 @@ std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight
       }
       const int prec = precedence(expr.kind);
       std::string left =
-          printWidth(expr.args[0], prec, false, ternaryMax);
+          printWidth(expr.args[0], prec, false);
       std::string right =
-          printWidth(expr.args[1], prec, true, ternaryMax);
+          printWidth(expr.args[1], prec, true);
       std::string result = left + " " + op + " " + right;
       if (prec < parentPrecedence || (prec == parentPrecedence && isRight &&
                                       expr.kind != WidthExpr::Kind::Power))
@@ -2904,76 +2878,15 @@ std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
 }
 
 std::string widthRangeText(const WidthExpr& widthBits) {
-  if (widthBits.isUnknown() || widthBits.containsUnknown())
+  // A remaining max cannot be ranked by value, so no constant range can
+  // express it.
+  if (widthBits.isUnknown() || widthBits.containsUnknown() ||
+      widthBits.containsMax())
     return {};
   if (widthBits.isConstant() && widthBits.value == 1)
     return {};
   WidthExpr msb = WidthExpr::sub(widthBits, WidthExpr::constant(1));
-  return printWidth(msb, 0, false, true) + ":0";
-}
-
-namespace {
-
-// Bound arithmetic saturates so that a pathological tree cannot wrap around.
-size_t saturatingAdd(size_t left, size_t right) {
-  const size_t limit = kMaxWidthTextBytes + 1;
-  if (left > kMaxWidthTextBytes || right > kMaxWidthTextBytes ||
-      left > limit - right)
-    return limit;
-  return left + right;
-}
-
-} // namespace
-
-size_t widthTextBound(const WidthExpr& width) {
-  switch (width.kind) {
-    case WidthExpr::Kind::Unknown:
-      return 1;
-    case WidthExpr::Kind::Constant:
-      return 20;
-    case WidthExpr::Kind::Symbol:
-      return width.name.size();
-    case WidthExpr::Kind::Max: {
-      if (width.args.empty())
-        return 1;
-      // Pairing repeats the operand text once per round; a tree of n leaves
-      // has ceil(log2 n) rounds and n - 1 comparisons of 13 characters.
-      size_t total = 0;
-      for (const auto& arg : width.args)
-        total = saturatingAdd(total, widthTextBound(arg));
-      total = saturatingAdd(total, width.args.size() * 16);
-      size_t levels = 0;
-      while ((size_t{1} << levels) < width.args.size())
-        ++levels;
-      if (levels >= 20 || total > (kMaxWidthTextBytes + 1) >> levels)
-        return kMaxWidthTextBytes + 1;
-      return total << levels;
-    }
-    case WidthExpr::Kind::Function: {
-      size_t total = width.name.size() + 2;
-      for (const auto& arg : width.args)
-        total = saturatingAdd(saturatingAdd(total, widthTextBound(arg)), 2);
-      return total;
-    }
-    default:
-      break;
-  }
-  if (width.args.size() != 2)
-    return 1;
-  return saturatingAdd(
-      saturatingAdd(widthTextBound(width.args[0]), widthTextBound(width.args[1])),
-      5);
-}
-
-std::vector<std::string> capUnspellableWidths(std::map<std::string, WidthExpr>& widths) {
-  std::vector<std::string> capped;
-  for (auto& [name, width] : widths) {
-    if (width.isUnknown() || widthTextBound(width) <= kMaxWidthTextBytes)
-      continue;
-    width = WidthExpr::unknown();
-    capped.push_back(name);
-  }
-  return capped;
+  return printWidth(msb, 0, false) + ":0";
 }
 
 namespace {
@@ -3555,6 +3468,15 @@ bool referencesParam(const WidthExpr& value, const ParamEnv& params) {
   return false;
 }
 
+WidthExpr selectEqualWidth(const WidthExpr& left, const WidthExpr& right,
+                           const ParamEnv& params) {
+  const bool leftParam = referencesParam(left, params);
+  const bool rightParam = referencesParam(right, params);
+  if (leftParam != rightParam)
+    return leftParam ? left : right;
+  return right.toString() < left.toString() ? right : left;
+}
+
 namespace {
 
 void flattenMaxOperands(const WidthExpr& value,
@@ -3567,12 +3489,26 @@ void flattenMaxOperands(const WidthExpr& value,
   operands.push_back(value);
 }
 
-WidthExpr reduceMaxValue(const WidthExpr& value, const ParamEnv& params) {
+/// True when folding @a operands, which are in canonical order and all have
+/// a numeric value, selects one of several alternatives while an
+/// override-dependent operand takes part.
+bool maxFoldSelectsByValue(const std::vector<WidthExpr>& operands,
+                          const WidthExpr* best, const ParamEnv& params) {
+  return operands.size() > 1 && best != nullptr &&
+         referencesParam(*best, params) &&
+         std::any_of(operands.begin(), operands.end(),
+                     [&params](const WidthExpr& operand) {
+                       return params.dependsOnOverride(operand);
+                     });
+}
+
+WidthExpr reduceMaxValue(const WidthExpr& value, const ParamEnv& params,
+                         bool* selectedByValue = nullptr) {
   if (value.args.empty())
     return value;
   WidthExpr result = value;
   for (auto& arg : result.args)
-    arg = reduceMaxValue(arg, params);
+    arg = reduceMaxValue(arg, params, selectedByValue);
   if (result.kind != WidthExpr::Kind::Max) {
     // A reduced child may expose a foldable binary node (`(8*(W+1)-1)+1`).
     switch (result.kind) {
@@ -3597,48 +3533,24 @@ WidthExpr reduceMaxValue(const WidthExpr& value, const ParamEnv& params) {
     flattenMaxOperands(arg, operands);
   const WidthExpr* best = nullptr;
   int64_t bestValue = 0;
-  bool bestDependent = false;
   for (const auto& operand : operands) {
     const std::optional<int64_t> value =
         params.substitute(operand).constantValue();
+    // An operand without a numeric value cannot be ranked; the max stays.
     if (!value)
       return result;
-    const bool dependent = params.dependsOnOverride(operand);
-    if (!best) {
+    // Operands are in canonical order: the widest one wins, and among
+    // equally wide operands the first that references a parameter keeps the
+    // width parameterized.
+    if (!best || *value > bestValue ||
+        (*value == bestValue && referencesParam(operand, params) &&
+         !referencesParam(*best, params))) {
       best = &operand;
       bestValue = *value;
-      bestDependent = dependent;
-      continue;
-    }
-    // An override-dependent candidate must not be replaced by a concrete one:
-    // the override can make the parameterized branch wider (or narrower), so
-    // keep the parameterized spelling instead of a default-derived constant.
-    if (dependent != bestDependent) {
-      if (dependent) {
-        best = &operand;
-        bestValue = *value;
-        bestDependent = dependent;
-      }
-      continue;
-    }
-    if (dependent) {
-      // Two distinct override-dependent candidates cannot be ranked by their
-      // default-folded values; keep the original symbolic max.
-      if (operand != *best)
-        return result;
-      continue;
-    }
-    if (*value > bestValue) {
-      best = &operand;
-      bestValue = *value;
-      bestDependent = dependent;
-    }
-    else if (*value == bestValue && referencesParam(operand, params)) {
-      best = &operand;
-      bestValue = *value;
-      bestDependent = dependent;
     }
   }
+  if (selectedByValue != nullptr && maxFoldSelectsByValue(operands, best, params))
+    *selectedByValue = true;
   return best ? *best : result;
 }
 
@@ -3646,7 +3558,8 @@ WidthExpr reduceMaxValue(const WidthExpr& value, const ParamEnv& params) {
 /// the widest Max operand with the same policy as reduceMaxValue(). Returns
 /// nullopt when a symbol has no spelling (fail closed).
 std::optional<WidthExpr> spellExprForEnv(const WidthExpr& value,
-                                         const ParamEnv& env, int depth) {
+                                         const ParamEnv& env, int depth,
+                                         bool* selectedByValue = nullptr) {
   constexpr int MaxSpellDepth = 32;
   if (depth > MaxSpellDepth)
     return std::nullopt;
@@ -3659,82 +3572,39 @@ std::optional<WidthExpr> spellExprForEnv(const WidthExpr& value,
       return std::nullopt;
     if (*spelling == value)
       return value;
-    return spellExprForEnv(*spelling, env, depth + 1);
+    return spellExprForEnv(*spelling, env, depth + 1, selectedByValue);
   }
   if (value.kind == WidthExpr::Kind::Max) {
     std::vector<WidthExpr> operands;
     flattenMaxOperands(value, operands);
-    // When two distinct override-dependent operands cannot be ranked, keep the
-    // canonical max over every spelled operand instead of failing closed. This
-    // replaces a genvar with its iteration spelling while parameters stay
-    // symbolic, so the emitted ternary range is legal at module scope.
-    const auto spellAllOperands = [&]() -> std::optional<WidthExpr> {
-      std::optional<WidthExpr> spelled;
-      for (const auto& operand : operands) {
-        std::optional<WidthExpr> item = spellExprForEnv(operand, env, depth + 1);
-        if (!item)
-          return std::nullopt;
-        if (!spelled)
-          spelled = std::move(*item);
-        else
-          spelled = WidthExpr::max(std::move(*spelled), std::move(*item));
-      }
-      return spelled;
-    };
     const WidthExpr* best = nullptr;
     int64_t bestValue = 0;
-    bool bestDependent = false;
     for (const auto& operand : operands) {
       const std::optional<int64_t> numeric =
           env.substitute(operand).constantValue();
+      // An operand without a numeric value cannot be ranked: fail closed.
       if (!numeric)
         return std::nullopt;
-      const bool dependent = env.dependsOnOverride(operand);
-      if (!best) {
+      if (!best || *numeric > bestValue ||
+          (*numeric == bestValue && referencesParam(operand, env) &&
+           !referencesParam(*best, env))) {
         best = &operand;
         bestValue = *numeric;
-        bestDependent = dependent;
-        continue;
-      }
-      // Keep the override-dependent operand over a concrete default, matching
-      // reduceMaxValue() and joinWidth().
-      if (dependent != bestDependent) {
-        if (dependent) {
-          best = &operand;
-          bestValue = *numeric;
-          bestDependent = dependent;
-        }
-        continue;
-      }
-      if (dependent) {
-        // Two distinct override-dependent candidates cannot be ranked by their
-        // default-folded values; keep the canonical max of their symbolic
-        // spellings instead of selecting a default-derived winner.
-        if (operand != *best)
-          return spellAllOperands();
-        continue;
-      }
-      if (*numeric > bestValue) {
-        best = &operand;
-        bestValue = *numeric;
-        bestDependent = dependent;
-      }
-      else if (*numeric == bestValue && referencesParam(operand, env)) {
-        best = &operand;
-        bestValue = *numeric;
-        bestDependent = dependent;
       }
     }
     if (!best)
       return std::nullopt;
-    return spellExprForEnv(*best, env, depth + 1);
+    if (selectedByValue != nullptr && maxFoldSelectsByValue(operands, best, env))
+      *selectedByValue = true;
+    return spellExprForEnv(*best, env, depth + 1, selectedByValue);
   }
   if (value.args.empty())
     return value;
   std::vector<WidthExpr> args;
   args.reserve(value.args.size());
   for (const auto& arg : value.args) {
-    std::optional<WidthExpr> spelled = spellExprForEnv(arg, env, depth + 1);
+    std::optional<WidthExpr> spelled =
+        spellExprForEnv(arg, env, depth + 1, selectedByValue);
     if (!spelled)
       return std::nullopt;
     args.push_back(std::move(*spelled));
@@ -3783,8 +3653,9 @@ WidthExpr unresolvedGenvarWidth(const WidthExpr& reduced) {
 } // namespace
 
 WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params,
-                              const GenvarEnvs* genvarEnvs) {
-  const WidthExpr reduced = reduceMaxValue(value, params);
+                              const GenvarEnvs* genvarEnvs,
+                              bool* selectedByValue) {
+  const WidthExpr reduced = reduceMaxValue(value, params, selectedByValue);
   bool hasGenvar = params.dependsOnGenvar(reduced);
   if (!hasGenvar && genvarEnvs) {
     for (const ParamEnv& env : *genvarEnvs) {
@@ -3820,12 +3691,12 @@ WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params,
   if (!bestEnv)
     return failClosed();
   // Keep the selected iteration's symbolic spelling instead of freezing a
-  // default-derived constant. A spelled max still reaches widthRangeText as a
-  // constant ternary; only unknown nodes have no range representation. If no
-  // spelling can be formed (an unbound or unsupported loop header, or a
-  // genvar with no iteration environments), fail closed with an unknown node:
-  // a width range must never contain a genvar name.
-  if (std::optional<WidthExpr> spelled = spellExprForEnv(value, *bestEnv, 0);
+  // default-derived constant. A Max inside the spelling folds by value like
+  // at module scope. If no spelling can be formed (an unbound or unsupported
+  // loop header, or a genvar with no iteration environments), fail closed
+  // with an unknown node: a width range must never contain a genvar name.
+  if (std::optional<WidthExpr> spelled =
+          spellExprForEnv(value, *bestEnv, 0, selectedByValue);
       spelled && !spelled->containsUnknown() && !spelled->isUnknown())
     return std::move(*spelled);
   return failClosed();

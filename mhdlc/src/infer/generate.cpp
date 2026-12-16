@@ -453,6 +453,7 @@ void solveLocalWidths(GenerateIterationScope& state,
   localJoinParams.clearGenvars();
   std::set<std::string> reportedConflicts;
   std::vector<Diagnostic> roundDiagnostics;
+  std::map<std::string, slang::SourceLocation> valueSelectedWidths;
   for (int round = 0; round < 16; ++round) {
     bool changed = false;
     roundDiagnostics.clear();
@@ -519,7 +520,11 @@ void solveLocalWidths(GenerateIterationScope& state,
           }
           continue;
         }
-        WidthExpr joined = joinWidth(it->second, rhs, &localJoinParams);
+        bool selectedByValue = false;
+        WidthExpr joined = joinWidth(it->second, rhs, &localJoinParams, nullptr,
+                                     &selectedByValue);
+        if (selectedByValue)
+          valueSelectedWidths.emplace(name, constraint.location);
         if (!(joined == it->second)) {
           it->second = std::move(joined);
           changed = true;
@@ -530,6 +535,27 @@ void solveLocalWidths(GenerateIterationScope& state,
       break;
   }
   appendDiagnostics(diagnostics, roundDiagnostics);
+  for (const auto& [name, location] : valueSelectedWidths) {
+    const auto it = state.widths.find(name);
+    if (it == state.widths.end())
+      continue;
+    if (it->second.containsMax()) {
+      diagnostics.push_back(Diagnostic::error(
+          "mhdl::infer.unresolved-width",
+          "net '" + name + "' has incompatible symbolic width candidates (" +
+              it->second.toString() + "); no valid range can be emitted",
+          location));
+      continue;
+    }
+    if (!referencesParam(it->second, localJoinParams))
+      continue;
+    diagnostics.push_back(Diagnostic::warning(
+        "mhdl::infer.parameterized-width-inferred",
+        "signal '" + name + "' is inferred to parameterized " +
+            it->second.toString() +
+            " width, use explicit declaration if this result is not intended",
+        location));
+  }
 }
 
 /// Declared packed range text of a local declaration, in the iteration scope so

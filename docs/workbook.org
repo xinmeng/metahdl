@@ -547,16 +547,17 @@ slang -E --preprocess-source -I <src> <file.sv>
   interface 定义文件，均无则为 `<unresolved>`；由后续依赖提供定义的
   interface 例化在 deferred 阶段确定后写入。不带 `-l` 不写日志，已有
   模块摘要行不变。用户手册 `-l` 选项说明与日志内容说明已更新。
-- 符号 max 范围文本不再指数增长并新增上限诊断：
-  `mhdlc/src/infer/width.cpp` 的 `WidthExpr::max` 在存在符号操作数时
-  把常量折叠为一个（本例 27 个操作数降为 6 个，数学等价）；符号 max 的
-  范围文本改为两两配对的嵌套条件表达式（一两个操作数的写法与之前相同，
-  如 `((P > Q) ? P : Q) - 1:0`）；新增 `kMaxWidthTextBytes`（1 MiB）、
-  `widthTextBound`、`capUnspellableWidths`
-  （`mhdlc/include/mhdlc/infer/width.hh`、`mhdlc/src/infer/width.cpp`）；
-  `mhdlc/src/infer/infer.cpp` 在 oracle 循环前后将范围文本超过 1 MiB 的
-  宽度置为 unknown 并报一次
-  `mhdl::infer.width-expression-too-large`，提示显式声明宽度。
+- 符号 max 按值折叠（返工）：按 wx 分支“参数化传递 + 按值折叠”的方案，
+  `mhdlc/src/infer/width.cpp` 的 `reduceMaxValue`、`spellExprForEnv`、
+  `reduceMaxWithParams` 与 `mhdlc/src/infer/infer.cpp` 的 `joinWidth`、
+  `mergeShapeRequirement` 统一为一条规则：候选宽度按生效参数值求数值，
+  宽者胜出，数值相同时保留引用参数的写法；不再输出
+  `((P > Q) ? P : Q)` 这类条件表达式范围，无法求值的 max 报告
+  `mhdl::infer.unresolved-width`。推断完成后对按值选定出参数化宽度的
+  信号各输出一条 Warning
+  `mhdl::infer.parameterized-width-inferred`。1 MiB 上限
+  （`kMaxWidthTextBytes`、`widthTextBound`、`capUnspellableWidths`）及
+  `mhdl::infer.width-expression-too-large` 已取消。
 - IB 解析时宏在维度中间不展开：`mhdlc/src/ib_parser.cpp` 的 `rawText`
   增加 `tokenLeavesBuffer` 检测，语法节点范围内出现宏展开 token（来自
   其他 buffer）时改用 `tokenText` 按展开后的 token 重建文本，否则保持
@@ -1239,7 +1240,7 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     元素宽度（`frame_s` 33 位、`kind_e` 8 位）。golden 57/57 通过（含
     `generate_inst` elaboration/Verilator）；x16_strip 300 compile ok /
     240 compile failed、MATCH 7、unresolved-width first errors 0。
-23. [ ] x16_strip `pex16_DWC_pcie_ctl.mhdl` 编译内存暴涨：执行
+23. [X] x16_strip `pex16_DWC_pcie_ctl.mhdl` 编译内存暴涨：执行
     `build/mhdlc -mb tests/slang-mhdlc/realproj/dwc/x16_strip/mhdl
     -ib <DWC x16 src> -o <out> <...>/pex16_DWC_pcie_ctl.mhdl` 时 RSS
     随运行时间持续增长（活动监视器实测 21.79 GB、25.38 GB），最后被
@@ -1294,7 +1295,7 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     `pex16_cdm_atu_ctrl.mhdl` 由 120 秒超时、约 26 GB 变为 0.08 秒、
     约 34 MB，`pex16_DWC_pcie_ctl.mhdl` 由 120 秒超时变为 8.83 秒、
     约 162 MB；两者不再超时但仍因其他错误编译失败。
-    返工（2026-12-16，用户要求，待实施）：符号 max 不再用条件表达式
+    返工（2026-12-16，用户要求）：符号 max 不再用条件表达式
     输出，改为参考 wx 分支“参数化传递 + 按值折叠”的方案：
     - Max 以二元嵌套调用的语义逐层按值折叠：参数始终带生效值（mhdlc
       按模块参数默认值推断），每个操作数按生效参数值求数值，值最大者
@@ -1316,6 +1317,31 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     - 测试：检查现有位宽推断测试对该语义的覆盖，不够则补充。
     （实施计划：`docs/plans/2026-12-16-symbolic-max-text-blowup.md`，
     已按本要求重写。）
+    已完成（2026-12-16，返工）：`reduceMaxValue`、`spellExprForEnv`、
+    `reduceMaxWithParams`（`width.cpp`）与 `joinWidth`、
+    `mergeShapeRequirement`（`infer.cpp`）统一按生效参数值折叠候选宽度，
+    宽者胜出，数值相同时保留引用参数的写法（同值取规范序首个写法）；
+    不再输出条件表达式范围，无法求值的 max 报告
+    `mhdl::infer.unresolved-width`；推断完成后对按值选出参数化宽度的
+    信号各输出一条 Warning `mhdl::infer.parameterized-width-inferred`
+    （不同时报 `unresolved-width` 的信号不输出）。1 MiB 上限
+    （`kMaxWidthTextBytes`、`widthTextBound`、`capUnspellableWidths`）及
+    `mhdl::infer.width-expression-too-large` 取消。测试（Review 修复后
+    实测）：`[infer]` 395 用例/6511 断言、`[genvar]` 11 用例、`[e2e]`
+    35 用例/346 断言通过；driver 回归通过（末行 `driver: generated SV
+    Verilator lint passed`）。真实文件：`pex16_cdm_atu_ctrl.mhdl` 退出码
+    1、0.07 秒、最大 RSS 33.8 MB，1 条 `parameterized-width-inferred`
+    警告、0 条 `unresolved-width` 错误（仍因无关的
+    `mhdl::infer.mda-shape-unresolved` 失败、不生成文件，与改动前相同）；
+    `pex16_DWC_pcie_ctl.mhdl` 退出码 1、8.56–8.62 秒（改动前 8.39 秒，
+    运行间波动范围内）、最大 RSS 163.5–164.6 MB（改动前 164 MB），生成
+    200 个 `.sv`、宽度范围中无条件表达式与 `max(`，473 条
+    `parameterized-width-inferred` 警告（每信号一次）、14 条
+    `unresolved-width` 错误（2 条原有、12 条新增：新增信号的宽度操作数
+    无数值，为不可见的 package 常量、嵌套过深的参数默认值或 struct 的
+    `$bits`，均位于已因 `mhdl::infer.unknown-package` / `unknown-type`
+    失败的模块，根因记为待办 28、29）。用户手册已更新并重建 PDF
+    （112 页）。
 24. [X] IB 解析器在维度中间的宏不展开，端口宽度退化为 1 bit：用
     `-ib` 指向 DWC x16 PCIe 控制器源目录编译 `top_pcie.mhdl` 时报告
     `module 'pex16_DWC_pcie_ctl' port 'cfg_2ndbus_num': M1 cannot
@@ -1385,6 +1411,32 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     码、未越过上限时不输出、之后的文件不再解析、非法取值报 usage
     错误），并更新手册的命令行选项表。
     （实施计划：`docs/plans/2026-12-16-max-allowed-errors.md`。）
+28. [ ] 同一次调用中跨文件的 package import 可见性：package 只在其所属
+    unit 编译成功后才登记（`driver.cpp`），而共享预处理会话中的 include
+    guard 跨文件保留；一次编译多个文件时，后续文件里的 package 定义体被
+    guard 跳过，`import pkg::X` 报 `mhdl::infer.unknown-package`，依赖
+    这些常量的宽度无法折叠（单独编译同一文件时可以正常折叠）。另外 unit
+    含未解析的 import 时，常量 oracle 求值也会失败。按值折叠规则实施后，
+    这类信号从输出三元表达式范围改为报 `mhdl::infer.unresolved-width`
+    （x16_strip 顶层 `pex16_DWC_pcie_ctl.mhdl` 新增的 12 个错误中有 6 个
+    属于此类）。需先定位根因并补定向测试（同一调用中先编译 package 定义
+    文件再编译引用文件；package 定义文件编译失败时的行为），再修复。
+29. [ ] 参数表达式求值与折叠的深度上限：`ParamEnv::substitute` 的
+    `MaxSubstituteDepth = 16`（`params.cpp`）使 15 个操作数的加法链返回
+    unknown；宽度求值的 `MaxEvalDepth = 32`（`width.cpp`）使 17 层嵌套
+    三元表达式默认值求值失败；`moduleConstantEnv` 不折叠深层嵌套的三元
+    默认值；结构体的 `$bits` 没有折叠处理。按值折叠规则因此不触发，信号
+    宽度保持符号 max 并报 `mhdl::infer.unresolved-width`（上述 12 个新增
+    错误中其余 6 个）。需评估改为迭代实现或提高上限、补充 `$bits` 折叠，
+    并补定向测试（长加法链、深层嵌套三元默认值、`$bits(结构体)`）。
+30. [ ] generate 局部信号的宽度含 max 时的 unresolved-width 报告（待确认）：
+    模块级信号的宽度若残留 max（或含 Unknown 的复合表达式），由
+    `infer.cpp` 末尾的检查报告 `mhdl::infer.unresolved-width`；generate 循环
+    内声明的局部信号宽度不在该检查范围内。经按值选择得到参数化宽度、随后
+    与无数值候选合并而残留 max 的局部信号已改为报告
+    `mhdl::infer.unresolved-width`（待办 23 返工中修复）；未经按值选择、
+    直接由两个无数值候选合并出 max 的局部信号是否也会静默生成无范围的声明，
+    尚未确认。需先构造用例确认，若成立则补齐报告并补定向测试。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 

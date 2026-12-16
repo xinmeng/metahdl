@@ -748,38 +748,31 @@ std::optional<int64_t> evaluateInterfaceIndexConstant(
 }
 
 WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
-                    const ParamEnv* values, const GenvarEnvs* genvarEnvs) {
+                    const ParamEnv* values, const GenvarEnvs* genvarEnvs,
+                    bool* selectedByValue) {
   const WidthExpr left =
-      values ? reduceMaxWithParams(current, *values, genvarEnvs) : current;
+      values ? reduceMaxWithParams(current, *values, genvarEnvs, selectedByValue)
+             : current;
   const WidthExpr right =
-      values ? reduceMaxWithParams(candidate, *values, genvarEnvs) : candidate;
+      values ? reduceMaxWithParams(candidate, *values, genvarEnvs, selectedByValue)
+             : candidate;
   if (left == right)
     return left;
-  if (values && values->dependsOnOverride(left) &&
-      values->dependsOnOverride(right)) {
-    // Both candidates can move with an override; their default-folded values
-    // cannot decide which will be wider. Fail closed with the symbolic max.
-    return WidthExpr::max(left, right);
-  }
   if (values) {
-    // Compare parameterized widths by their folded values (legacy behavior):
-    // equal sizes keep the parameterized spelling, otherwise the wider one
-    // wins for an inferred net.
+    // Candidates that fold to a numeric value are ranked by that value
+    // (legacy behavior): the wider one wins and equal sizes keep the spelling
+    // that references a parameter. Once an override-dependent candidate takes
+    // part, the result depends on the parameter values in effect.
     const std::optional<int64_t> leftValue =
         values->substitute(left).constantValue();
     const std::optional<int64_t> rightValue =
         values->substitute(right).constantValue();
     if (leftValue && rightValue) {
-      const bool leftDependent = values->dependsOnOverride(left);
-      const bool rightDependent = values->dependsOnOverride(right);
-      // Prefer the override-dependent spelling over a concrete candidate:
-      // an override can make the parameterized branch wider than a concrete
-      // default, so freezing the concrete value would lose parameterization.
-      if (leftDependent != rightDependent)
-        return leftDependent ? left : right;
-      if (*leftValue == *rightValue) {
-        return referencesParam(right, *values) ? right : left;
-      }
+      if (selectedByValue != nullptr && (values->dependsOnOverride(left) ||
+                                        values->dependsOnOverride(right)))
+        *selectedByValue = true;
+      if (*leftValue == *rightValue)
+        return selectEqualWidth(left, right, *values);
       return *leftValue > *rightValue ? left : right;
     }
   }
@@ -795,8 +788,8 @@ WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
     return right;
   if (right.isConstant())
     return left;
-  // Canonical max: joining an already joined width is a structural no-op, so
-  // the fixed point terminates instead of nesting max() trees.
+  // Canonical max of two candidates without numeric values. It has no range
+  // spelling and is reported as an unresolved width.
   return WidthExpr::max(left, right);
 }
 
@@ -921,6 +914,9 @@ struct ShapeRequirement {
   /// True when the use also fixes the number of dimensions: the selected
   /// value's remaining type must equal the opposite side's shape exactly.
   bool exactLength = false;
+  /// A dimension bound of this use was selected among several candidates by
+  /// their numeric values, with an override-dependent candidate taking part.
+  bool valueSelected = false;
   slang::SourceLocation location;
 };
 
@@ -932,6 +928,9 @@ struct ShapeRequirement {
 struct InferredShapeState {
   std::vector<DimensionFact> dims;
   bool exactLength = false;
+  /// A dimension bound of this use was selected among several candidates by
+  /// their numeric values, with an override-dependent candidate taking part.
+  bool valueSelected = false;
   /// Set after a fatal diagnostic: later uses are not merged and the base is
   /// not emitted.
   bool failed = false;
@@ -965,42 +964,13 @@ std::optional<int64_t> shapeWidthValue(const WidthExpr& width,
   return width.isConstant() ? std::optional<int64_t>(width.value) : std::nullopt;
 }
 
-/// True when @a value is a Max mixing override-dependent and override-invariant
-/// operands. Default-folded reduction would drop the invariant lower bound, so
-/// a shape join must keep the symbolic max intact.
-bool isMixedOverrideMax(const WidthExpr& value, const ParamEnv& values) {
-  if (value.kind != WidthExpr::Kind::Max)
-    return false;
-  bool dependent = false;
-  bool invariant = false;
-  for (const auto& operand : value.args) {
-    if (values.dependsOnOverride(operand))
-      dependent = true;
-    else
-      invariant = true;
-  }
-  return dependent && invariant;
-}
-
-/// True when any Max node in @a value mixes override-dependent and
-/// override-invariant operands. Walks the whole expression tree so a mixed
-/// Max wrapped by arithmetic (`Add(Max(31, LSB), 1)`) is still recognized
-/// before default-folded reduction can drop the invariant operand.
-bool containsMixedOverrideMax(const WidthExpr& value, const ParamEnv& values) {
-  if (isMixedOverrideMax(value, values))
-    return true;
-  for (const auto& arg : value.args) {
-    if (containsMixedOverrideMax(arg, values))
-      return true;
-  }
-  return false;
-}
-
 /// Merges one use's required shape into the current inferred shape.
 ///
 /// Returns false when the use conflicts with the current shape. The merge is
 /// monotonic: sizes join to the larger value (a dimension only grows), and an
-/// exact dimension is only ever replaced by an equal or wider exact one.
+/// exact dimension keeps its exactness only when every candidate folds to a
+/// numeric value and none of them depends on a parameter override. Such
+/// override-dependent or symbolic joins become lower bounds (`exact = false`).
 /// Widths are compared by their folded parameter values when @a values is
 /// available; equal sizes keep the parameterized spelling.
 bool mergeShapeRequirement(InferredShapeState& state, const ShapeRequirement& required,
@@ -1008,65 +978,23 @@ bool mergeShapeRequirement(InferredShapeState& state, const ShapeRequirement& re
                            std::vector<Diagnostic>& diagnostics) {
   if (state.failed)
     return false;
+  if (required.valueSelected)
+    state.valueSelected = true;
   std::vector<DimensionFact> incomingDims = required.dims;
   if (values) {
-    for (auto& dim : incomingDims) {
-      if (containsMixedOverrideMax(dim.width, *values))
-        continue;
-      dim.width = reduceMaxWithParams(dim.width, *values);
-    }
+    for (auto& dim : incomingDims)
+      dim.width =
+          reduceMaxWithParams(dim.width, *values, nullptr, &state.valueSelected);
   }
   const size_t common = std::min(state.dims.size(), incomingDims.size());
   for (size_t dimension = 0; dimension < common; ++dimension) {
     DimensionFact& current = state.dims[dimension];
     const DimensionFact& incoming = incomingDims[dimension];
-    if (values && !containsMixedOverrideMax(current.width, *values)) {
-      const WidthExpr reduced = reduceMaxWithParams(current.width, *values);
-      if (!(reduced == current.width))
-        current.width = reduced;
-    }
+    if (values)
+      current.width = reduceMaxWithParams(current.width, *values, nullptr,
+                                          &state.valueSelected);
     if (current.width == incoming.width) {
       current.exact = current.exact || incoming.exact;
-      continue;
-    }
-    if (values &&
-        (containsMixedOverrideMax(current.width, *values) ||
-         containsMixedOverrideMax(incoming.width, *values)) &&
-        !values->dependsOnGenvar(current.width) &&
-        !values->dependsOnGenvar(incoming.width)) {
-      // A mixed override Max already carries both the dependent and invariant
-      // bounds. Join symbolically without reducing again: the reducer would
-      // pick the dependent operand and drop the invariant bound. A
-      // genvar-bearing width falls through to the fail-closed joins below.
-      current.width = WidthExpr::max(current.width, incoming.width);
-      current.exact = false;
-      continue;
-    }
-    if (values && values->dependsOnOverride(current.width) &&
-        values->dependsOnOverride(incoming.width)) {
-      // Two override-dependent candidates cannot be ranked by their
-      // default-folded values: a default parameter value must never choose the
-      // winner. Join symbolically; the max is a lower bound, not an exact
-      // dimension.
-      current.width = reduceMaxWithParams(
-          WidthExpr::max(current.width, incoming.width), *values);
-      current.exact = false;
-      continue;
-    }
-    // One override-dependent candidate joined with an override-invariant bound
-    // must not be ranked by its default-folded value either: the override can
-    // make the dependent branch wider than the fixed bound. Join symbolically.
-    const bool currentDep = values && values->dependsOnOverride(current.width);
-    const bool incomingDep = values && values->dependsOnOverride(incoming.width);
-    if (values && (currentDep || incomingDep) && currentDep != incomingDep) {
-      WidthExpr joined = WidthExpr::max(current.width, incoming.width);
-      // Keep the max even though the default-folded reduction would prefer the
-      // dependent operand: the invariant bound is part of the lower bound. A
-      // genvar-bearing join still goes through the reduction to fail closed.
-      current.width = values->dependsOnGenvar(joined)
-                          ? reduceMaxWithParams(joined, *values)
-                          : std::move(joined);
-      current.exact = false;
       continue;
     }
     const std::optional<int64_t> currentValue =
@@ -1074,12 +1002,25 @@ bool mergeShapeRequirement(InferredShapeState& state, const ShapeRequirement& re
     const std::optional<int64_t> incomingValue =
         shapeWidthValue(incoming.width, values);
     if (currentValue && incomingValue) {
+      if (values && (values->dependsOnOverride(current.width) ||
+                     values->dependsOnOverride(incoming.width)))
+        state.valueSelected = true;
       if (*currentValue == *incomingValue) {
         // Same size, different spelling: keep the parameterized operand so
         // auto-parameterization survives.
         if (values && referencesParam(incoming.width, *values))
           current.width = incoming.width;
         current.exact = current.exact || incoming.exact;
+        continue;
+      }
+      if (values && (values->dependsOnOverride(current.width) ||
+                     values->dependsOnOverride(incoming.width))) {
+        // An override-dependent candidate is ranked by the values in effect:
+        // the wider one wins, and the join is a lower bound rather than an
+        // exact dimension because an override could flip the choice.
+        if (*incomingValue > *currentValue)
+          current.width = incoming.width;
+        current.exact = false;
         continue;
       }
       const std::string dimensionText = "dimension " + std::to_string(dimension);
@@ -1119,15 +1060,14 @@ bool mergeShapeRequirement(InferredShapeState& state, const ShapeRequirement& re
       continue;
     }
 
-    // A symbolic join with no folded value has no range spelling.
-    diagnostics.push_back(Diagnostic::error(
-        "mhdl::infer.mda-shape-unresolved",
-        "selects on undeclared '" + std::string(name) + "' disagree on dimension " +
-            std::to_string(dimension) + " (" + current.width.toString() + " vs " +
-            incoming.width.toString() + "); declare the net explicitly",
-        required.location));
-    state.failed = true;
-    return false;
+    // A candidate without a numeric value cannot be ranked: keep the symbolic
+    // max. Such a width has no range spelling: for a net width it is reported
+    // after inference as `mhdl::infer.unresolved-width`; for a select
+    // dimension the shape build fails earlier and reports
+    // `mhdl::infer.mda-shape-unresolved`.
+    current.width = WidthExpr::max(current.width, incoming.width);
+    current.exact = false;
+    continue;
   }
   if (incomingDims.size() > state.dims.size()) {
     if (state.exactLength) {
@@ -1186,23 +1126,9 @@ bool requirementFromSelects(const std::vector<const ElementSelectSyntax*>& selec
     if (!bound)
       return false;
     WidthExpr width = std::move(*bound);
-    if (values) {
-      bool hasGenvar = values->dependsOnGenvar(width);
-      if (!hasGenvar && genvarEnvs) {
-        for (const ParamEnv& env : *genvarEnvs) {
-          if (env.dependsOnGenvar(width)) {
-            hasGenvar = true;
-            break;
-          }
-        }
-      }
-      // A mixed override Max keeps both endpoints: reducing it would select
-      // the dependent operand and drop the invariant bound. A genvar-bearing
-      // bound still goes through the reducer to fold per iteration or fail
-      // closed.
-      if (hasGenvar || !containsMixedOverrideMax(width, *values))
-        width = reduceMaxWithParams(width, *values, genvarEnvs);
-    }
+    if (values)
+      width = reduceMaxWithParams(width, *values, genvarEnvs,
+                                  &required.valueSelected);
     required.dims.push_back(
         DimensionFact{std::move(width), /* exact */ false, unresolvedLocation});
   }
@@ -4740,6 +4666,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // Packed shapes of undeclared select bases, merged incrementally as each
   // select/assignment use is visited.
   std::map<std::string, InferredShapeState> selectEvidence;
+  // Undeclared signals whose width was selected by value with an
+  // override-dependent candidate taking part.
+  std::map<std::string, bool> valueSelectedJoins;
   const DeclaredBoundsContext declaredBounds{
       &moduleDeclaredShapes, &explicitWidths, &moduleValues,
       result.ir.moduleScope.get()};
@@ -5343,8 +5272,11 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
           if (constraint.scope && constraint.scope->widthLookup())
             genvarEnvs =
                 constraint.scope->widthLookup()->findGenvarEnvironments();
-          WidthExpr joined =
-              joinWidth(it->second, rhs, &moduleValues, genvarEnvs);
+          bool selectedByValue = false;
+          WidthExpr joined = joinWidth(it->second, rhs, &moduleValues, genvarEnvs,
+                                       &selectedByValue);
+          if (selectedByValue)
+            valueSelectedJoins[name] = true;
           if (!(joined == it->second)) {
             it->second = std::move(joined);
             changed = true;
@@ -5396,20 +5328,6 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   }
   const OracleBody oracleBody =
       buildOracleBody(unit, result.ir, oracleInterfaceNames);
-  // A width whose range text cannot be spelled in a sane size is reported
-  // once and fails closed; spelling it is what exhausted memory before.
-  std::set<std::string> cappedWidths;
-  auto capWidthText = [&]() {
-    for (const auto& name : capUnspellableWidths(widths)) {
-      if (cappedWidths.insert(name).second) {
-        result.diagnostics.push_back(Diagnostic::error(
-            "mhdl::infer.width-expression-too-large",
-            "the width expression of undeclared '" + name +
-                "' is too large to spell as a range; declare its width explicitly"));
-      }
-    }
-  };
-  capWidthText();
   for (int round = 0; round < 8 && hasUnknownWidth() && !illegalMdaSelect; ++round) {
     const std::vector<TentativeDecl> tentative = tentativeDeclarations(
         widths, explicitWidths, graph, inferredShapeTexts);
@@ -5455,9 +5373,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       break;
     runPhaseA();
     appendDiagnostics(result.diagnostics, constraintDiagnostics);
-    capWidthText();
   }
-  capWidthText();
 
   // Distinct instance overrides feeding one implicit net must agree.
   std::map<std::string, const WidthConstraint*> firstInstanceWidth;
@@ -5665,14 +5581,15 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     inferredShapeTexts.emplace(name, "0:0");
   }
 
-  // A symbolic max join is emitted as a constant ternary range; only a width
-  // whose expression contains an unknown node still has no SystemVerilog range
-  // syntax. A plain Unknown width is the ordinary unresolved-width state
-  // handled by other diagnostics (typed declarations keep their type text), so
-  // only report `?`-containing compound expressions here instead of emitting
-  // text such as `? - 1:0`.
+  // A width with a remaining max or an unknown node has no SystemVerilog
+  // range spelling: a max only stays when an operand has no numeric value. A
+  // plain Unknown width is the ordinary unresolved-width state handled by
+  // other diagnostics (typed declarations keep their type text), so only
+  // report compound expressions here instead of emitting text such as
+  // `? - 1:0` or `max(A, B) - 1:0`.
   for (const auto& [name, width] : widths) {
-    if (width.isUnknown() || !width.containsUnknown())
+    if (width.isUnknown() ||
+        (!width.containsUnknown() && !width.containsMax()))
       continue;
     const DeclIR* decl = directionDecl(result.ir, name);
     const NetGraph::Node* node = graph.find(name);
@@ -5680,6 +5597,32 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         "mhdl::infer.unresolved-width",
         "net '" + name + "' has incompatible symbolic width candidates (" +
             width.toString() + "); no valid range can be emitted",
+        signalLocation(decl, node)));
+  }
+
+  // A width selected among several candidates by their values under the
+  // parameters in effect is reported once per signal: an override of a
+  // parameter does not make the signal wider.
+  std::set<std::string> valueSelectedWidths;
+  for (const auto& [name, state] : selectEvidence)
+    if (state.valueSelected)
+      valueSelectedWidths.insert(name);
+  for (const auto& [name, selected] : valueSelectedJoins)
+    if (selected)
+      valueSelectedWidths.insert(name);
+  for (const std::string& name : valueSelectedWidths) {
+    const auto it = widths.find(name);
+    if (it == widths.end() || it->second.containsMax() ||
+        it->second.containsUnknown() ||
+        !referencesParam(it->second, moduleValues))
+      continue;
+    const DeclIR* decl = directionDecl(result.ir, name);
+    const NetGraph::Node* node = graph.find(name);
+    result.diagnostics.push_back(Diagnostic::warning(
+        "mhdl::infer.parameterized-width-inferred",
+        "signal '" + name + "' is inferred to parameterized " +
+            it->second.toString() +
+            " width, use explicit declaration if this result is not intended",
         signalLocation(decl, node)));
   }
 

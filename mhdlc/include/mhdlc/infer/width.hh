@@ -68,8 +68,8 @@ struct WidthExpr {
   /// or unknown expressions.
   std::optional<int64_t> constantValue() const;
 
-  /// True when the expression contains a Max join. A symbolic max can be
-  /// emitted as a constant ternary range, so this only describes the tree.
+  /// True when the expression contains a Max join. A Max only remains when an
+  /// operand has no numeric value; such a width has no range spelling.
   bool containsMax() const;
 
   /// True when the expression contains an Unknown node anywhere in the tree.
@@ -91,26 +91,40 @@ class ParamEnv;
 /// fold widths containing genvar references.
 using GenvarEnvs = std::vector<ParamEnv>;
 
-/// Joins two width candidates into the least upper bound of the inference
-/// lattice. Unknown is the bottom element; two distinct constants join to the
-/// larger one; symbolic values dominate concrete ones, and two distinct
-/// symbolic values join to a canonical `max`. Joining an already joined width
-/// is a structural no-op, so a fixed point terminates.
+/// Joins two width candidates of an undeclared signal. Unknown is the bottom
+/// element. Candidates that fold to a numeric value under @a params are ranked
+/// by that value: the wider one wins and equal sizes keep the spelling that
+/// references a parameter, so the width stays parameterized. Two candidates
+/// without numeric values join to a canonical `max`, which has no range
+/// spelling. When @a selectedByValue is non-null it is set to true once a
+/// choice by value involves an override-dependent candidate, so the result
+/// depends on the parameter values in effect.
 WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
                     const ParamEnv* params = nullptr,
-                    const GenvarEnvs* genvarEnvs = nullptr);
+                    const GenvarEnvs* genvarEnvs = nullptr,
+                    bool* selectedByValue = nullptr);
+
+/// Picks between two distinct candidates that fold to the same numeric value:
+/// the one referencing a bound parameter keeps the width parameterized; when
+/// both or neither do, the canonically first spelling wins so the result does
+/// not depend on the order of the joins.
+WidthExpr selectEqualWidth(const WidthExpr& left, const WidthExpr& right,
+                           const ParamEnv& params);
 
 /// True when @a value references a name bound by @a params.
 bool referencesParam(const WidthExpr& value, const ParamEnv& params);
 
-/// Replaces every Max node whose operands have numeric values under @a params
-/// with the operand carrying the largest value. Ties prefer the operand that
-/// references a bound parameter, preserving auto-parameterization. Max nodes
-/// that cannot be evaluated stay in place. When @a genvarEnvs is non-empty,
-/// each environment supplies one concrete generate-loop iteration, so a Max
-/// containing genvars folds to the widest iteration value.
+/// Folds every Max node whose operands have numeric values under @a params
+/// to the operand carrying the largest value. Ties keep the first operand that
+/// references a bound parameter, preserving parameterization. Max nodes that
+/// cannot be evaluated stay in place. When @a genvarEnvs is non-empty, each
+/// environment supplies one concrete generate-loop iteration, so a Max
+/// containing genvars folds to the widest iteration value. When
+/// @a selectedByValue is non-null it is set to true once a Max is folded and
+/// an override-dependent operand takes part.
 WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params,
-                              const GenvarEnvs* genvarEnvs = nullptr);
+                              const GenvarEnvs* genvarEnvs = nullptr,
+                              bool* selectedByValue = nullptr);
 
 /// One width constraint contributed by an assignment or an instance port.
 ///
@@ -315,21 +329,11 @@ std::string inlineTypeIdentity(const slang::syntax::SyntaxNode& node);
 bool isUnsupportedDeclType(const slang::syntax::DataTypeSyntax& type);
 
 /// Canonical range text (without brackets) for a width in bits: 8 -> "7:0",
-/// 1 -> "" (scalar), a symbolic W -> "W - 1:0". A symbolic max is spelled as a
-/// constant ternary such as `((P > Q) ? P : Q) - 1:0`. Unknown or a tree
-/// containing an unknown node -> empty.
+/// 1 -> "" (scalar), a symbolic W -> "W - 1:0". A Max only remains when one
+/// of its operands has no numeric value; such a width, an Unknown and a tree
+/// containing an Unknown node have no range spelling and yield an empty
+/// string.
 std::string widthRangeText(const WidthExpr& widthBits);
-
-/// Largest range text spelled for one width.
-constexpr size_t kMaxWidthTextBytes = size_t{1} << 20;
-
-/// Upper bound for the bytes `widthRangeText` spells for @a width, saturating
-/// at `kMaxWidthTextBytes + 1`.
-size_t widthTextBound(const WidthExpr& width);
-
-/// Replaces every width whose range text would exceed `kMaxWidthTextBytes` by
-/// Unknown and returns the names that were replaced.
-std::vector<std::string> capUnspellableWidths(std::map<std::string, WidthExpr>& widths);
 
 /// Bit width of a declaration's packed dimension list, e.g. `[2:0]` -> 3 and
 /// `[1:0][7:0]` -> 16. Returns Unknown when any dimension is unresolved.
