@@ -1,8 +1,8 @@
 #include "mhdlc/options.hh"
+#include "mhdlc/output.hh"
 #include "slang/util/VersionInfo.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -94,8 +94,7 @@ std::vector<std::string> preprocessorIncludePaths(const Options& opt) {
         appendPath(paths, seen, entry);
         continue;
       }
-      std::fprintf(stderr,
-                   "mhdlc: warning: '%s' is not a valid directory in "
+      screenPrintf("mhdlc: warning: '%s' is not a valid directory in "
                    "METAHDL_SEARCH_PATH; skipped\n",
                    entry.c_str());
     }

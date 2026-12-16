@@ -159,13 +159,14 @@ std::string formatSourceLocation(const slang::SourceManager& sourceManager,
 void printSlangDiagnostics(const slang::SourceManager& sourceManager,
                            const slang::Diagnostics& diagnostics);
 
-/// Writes a severity label ("error", "warning", "note", "fatal") to stderr.
+/// Writes a severity label ("error", "warning", "note", "fatal") to the
+/// screen (stdout).
 ///
 /// On an interactive terminal the label is tinted (soft red for errors, soft
 /// amber for warnings, blue for notes) and reset immediately after, so the
-/// message text keeps the terminal's default color. Redirected output and
-/// NO_COLOR / TERM=dumb stay plain, which keeps logs and golden comparisons
-/// byte-stable.
+/// message text keeps the terminal's default color. Redirected or piped
+/// output and NO_COLOR / TERM=dumb stay plain, which keeps logs and golden
+/// comparisons byte-stable.
 void printSeverityLabel(std::string_view severity);
 
 /// True when @a diagnostics contains at least one error.

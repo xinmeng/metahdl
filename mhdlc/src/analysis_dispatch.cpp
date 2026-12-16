@@ -1,13 +1,14 @@
 #include "mhdlc/analysis_dispatch.hh"
 
 #include <cerrno>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include <unistd.h>
+
+#include "mhdlc/output.hh"
 
 namespace mhdlc {
 
@@ -32,9 +33,10 @@ int runDesignAnalysis(const Options& opt) {
     cargs.push_back(arg.data());
   cargs.push_back(nullptr);
 
+  flushScreen();
   execvp(python.c_str(), cargs.data());
 
-  std::fprintf(stderr, "mhdlc: cannot exec '%s': %s\n", python.c_str(),
+  screenPrintf("mhdlc: cannot exec '%s': %s\n", python.c_str(),
                std::strerror(errno));
   return 127;
 }

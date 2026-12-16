@@ -1,33 +1,16 @@
 #include "mhdlc/frontend/frontend.hh"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string_view>
-#include <unistd.h>
 
 #include "slang/diagnostics/DiagnosticEngine.h"
 
+#include "mhdlc/output.hh"
+
 namespace mhdlc {
-
-namespace {
-
-bool colorDiagnosticsEnabled() {
-  static const bool enabled = [] {
-    if (std::getenv("NO_COLOR") != nullptr)
-      return false;
-    if (const char* term = std::getenv("TERM");
-        term && std::string_view(term) == "dumb")
-      return false;
-    return ::isatty(STDERR_FILENO) != 0;
-  }();
-  return enabled;
-}
-
-} // namespace
 
 void printSeverityLabel(std::string_view severity) {
   const char* color = nullptr;
@@ -39,12 +22,10 @@ void printSeverityLabel(std::string_view severity) {
     color = "\x1b[38;5;110m";
   else if (severity == "fatal")
     color = "\x1b[1;38;5;198m";
-  if (color && colorDiagnosticsEnabled())
-    std::fprintf(stderr, "%s%.*s\x1b[0m", color,
-                 static_cast<int>(severity.size()), severity.data());
+  if (color)
+    screenWriteColored(color, severity, screenColorsEnabled());
   else
-    std::fprintf(stderr, "%.*s", static_cast<int>(severity.size()),
-                 severity.data());
+    screenWrite(severity);
 }
 
 namespace {
@@ -357,13 +338,13 @@ void printSlangDiagnostics(const slang::SourceManager& sourceManager,
 
     const std::string location = formatSourceLocation(sourceManager, diagnostic.location);
     if (!location.empty())
-      std::fprintf(stderr, "%s: ", location.c_str());
+      screenPrintf("%s: ", location.c_str());
     else
-      std::fputs("mhdlc: ", stderr);
+      screenWrite("mhdlc: ");
     printSeverityLabel(severityText);
-    std::fprintf(stderr, ": %s [%s]\n",
-                 engine.formatMessage(diagnostic).c_str(),
-                 std::string(slang::toString(diagnostic.code)).c_str());
+    screenPrintf(": %s [%s]\n",
+                  engine.formatMessage(diagnostic).c_str(),
+                  std::string(slang::toString(diagnostic.code)).c_str());
   }
 }
 

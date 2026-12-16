@@ -1454,7 +1454,7 @@ pass-through branch copies them into the generated source verbatim
 |-----------------------------+-------------------------------------------------------------------------------------------------|
 | Form                        | Behavior                                                                                        |
 |-----------------------------+-------------------------------------------------------------------------------------------------|
-| metahdl message "text";     | Print ~text~ on stderr with the source location and continue.                                   |
+| metahdl message "text";     | Print ~text~ on stdout with the source location and continue.                                   |
 | metahdl exit;               | Stop compilation at this statement; the process exits with code 1.                              |
 | metahdl parse "text";       | Parse ~text~ as mhdl source and splice its members into the module body at this position.       |
 |                             | Macros and include paths of the containing file apply inside the injected text.                 |
@@ -1813,7 +1813,7 @@ means "disable".
 There are two special form of control syntax: ~exit~ syntax, and
 ~message~ syntax.  The former is used to command compiler exit when
 the statement is encountered.  The latter is used to print messages on
-~stderr~.  They are usually used with preprocessor to guarantee
+~stdout~.  They are usually used with preprocessor to guarantee
 correct configuration settings.  
 
 Working scope of all variables can be /Modular/ or /Effective/.
@@ -1991,6 +1991,13 @@ parentheses, or between connections) are also preserved.  The
 compiler exits with status 0 on success, 1 when an error, a fatal
 warning or ~metahdl exit~ stopped the run, and 2 for a command-line
 usage error.
+
+All messages the compiler prints for the user, including diagnostics, are
+written to standard output, so they can be redirected together with
+~mhdlc ... > log.txt~.  On an interactive terminal the severity label
+(~error~, ~warning~, ~note~) is colored.  When standard output is redirected
+to a file or piped to another program the colors are removed automatically,
+and the environment variable ~NO_COLOR~ turns them off as well.
 
 The recognized options are listed below.  Options are case sensitive;
 ~-l~ and ~-L~ are different options.
