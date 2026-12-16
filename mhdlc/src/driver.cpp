@@ -188,6 +188,14 @@ private:
                               const slang::SourceManager& sourceManager);
   void reportLowerError(const lower::LowerError& error,
                         const slang::SourceManager& sourceManager);
+  void checkErrorLimit() {
+    if (errorLimitExceeded_ || opt_.maxAllowedErrors < 0)
+      return;
+    if (reportedErrors_ <= static_cast<size_t>(opt_.maxAllowedErrors))
+      return;
+    errorLimitExceeded_ = true;
+    hadError_ = true;
+  }
   void reportError(std::string code, std::string message, slang::SourceLocation location = {},
                    const slang::SourceManager* sourceManager = nullptr);
 
@@ -219,6 +227,11 @@ private:
   bool hadError_ = false;
   bool fatalWarning_ = false;
   bool exitRequested_ = false;
+  /// Number of error diagnostics printed so far in this invocation.
+  size_t reportedErrors_ = 0;
+  /// Set when the error count passed --max-allowed-errors; no further file is
+  /// parsed.
+  bool errorLimitExceeded_ = false;
 };
 
 void Compiler::indexSources() {
@@ -447,12 +460,14 @@ void Compiler::reportError(std::string code, std::string message,
                            slang::SourceLocation location,
                            const slang::SourceManager* sourceManager) {
   hadError_ = true;
+  ++reportedErrors_;
   if (sourceManager)
     printLocationPrefix(*sourceManager, location);
   else
     screenWrite("mhdlc: ");
   printSeverityLabel("error");
   screenPrintf(": %s [%s]\n", message.c_str(), code.c_str());
+  checkErrorLimit();
 }
 
 void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
@@ -462,11 +477,13 @@ void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
                     diagnostic.location);
     if (diagnostic.severity == ControlSeverity::Error) {
       hadError_ = true;
+      ++reportedErrors_;
     }
     else if (variables.warningIsFatal(diagnostic.location)) {
       fatalWarning_ = true;
     }
   }
+  checkErrorLimit();
 }
 
 void Compiler::reportParserDiagnostics(const slang::SourceManager& sourceManager,
@@ -476,8 +493,10 @@ void Compiler::reportParserDiagnostics(const slang::SourceManager& sourceManager
   // must be visible even when the driver exits 0.
   printSlangDiagnostics(sourceManager, diagnostics);
   for (const auto& diagnostic : diagnostics) {
-    if (diagnostic.isError())
+    if (diagnostic.isError()) {
+      ++reportedErrors_;
       continue;
+    }
     if (slang::getDefaultSeverity(diagnostic.code) != slang::DiagnosticSeverity::Warning)
       continue;
     // The warning has already been printed above; escalation only changes the
@@ -485,6 +504,7 @@ void Compiler::reportParserDiagnostics(const slang::SourceManager& sourceManager
     if (variables.warningIsFatal(diagnostic.location))
       fatalWarning_ = true;
   }
+  checkErrorLimit();
 }
 
 void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
@@ -496,6 +516,7 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
       case infer::Severity::Error:
         severity = "error";
         hadError_ = true;
+        ++reportedErrors_;
         break;
       case infer::Severity::Warning:
         severity = "warning";
@@ -523,16 +544,19 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
         (lint && variables.lintWarningIsFatal(controlLocation)))
       fatalWarning_ = true;
   }
+  checkErrorLimit();
 }
 
 void Compiler::reportLowerError(const lower::LowerError& error,
                                 const slang::SourceManager& sourceManager) {
   hadError_ = true;
+  ++reportedErrors_;
   const lower::Diagnostic& diagnostic = error.diagnostic();
   printLocationPrefix(sourceManager, diagnostic.location);
   printSeverityLabel("error");
   screenPrintf(": %s [%s]\n", diagnostic.message.c_str(),
                diagnostic.code.c_str());
+  checkErrorLimit();
 }
 
 void Compiler::registerInterface(const ModuleInterface& iface, std::string_view lookupName) {
@@ -672,6 +696,10 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
                                      slang::SourceLocation location,
                                      const slang::SourceManager* sourceManager) {
   const std::string canonical = canonicalPath(path);
+  // After the limit is crossed no further file is loaded; a file that is
+  // already loaded still gets the check of the expected module name below.
+  if (errorLimitExceeded_ && !loadedSystemVerilog_.contains(canonical))
+    return false;
   if (!loadedSystemVerilog_.contains(canonical)) {
     IbFileContents contents;
     try {
@@ -681,12 +709,14 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
       // This is a source error, not a driver usage error: anchor it at the
       // instantiating location when one is available.
       hadError_ = true;
+      ++reportedErrors_;
       if (sourceManager)
         printLocationPrefix(*sourceManager, location);
       else
         screenWrite("mhdlc: ");
       printSeverityLabel("error");
       screenPrintf(": %s\n", e.what());
+      checkErrorLimit();
       return false;
     }
     loadedSystemVerilog_.insert(canonical);
@@ -742,7 +772,7 @@ bool Compiler::ensureDependency(const DependencyRef& dependency, size_t childDep
 
 bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
                               std::vector<StackEntry>& stack) {
-  if (exitRequested_)
+  if (exitRequested_ || errorLimitExceeded_)
     return false;
 
   const std::string canonical = canonicalPath(path);
@@ -890,7 +920,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     }
   }
 
-  if (dependencyFailed || exitRequested_) {
+  if (dependencyFailed || exitRequested_ || errorLimitExceeded_) {
     stack.pop_back();
     cache_[canonical] = ModuleCacheEntry{};
     return false;
@@ -974,6 +1004,8 @@ int Compiler::run() {
   // Load explicit SystemVerilog inputs first so MetaHDL modules can instantiate
   // them regardless of command-line order. Parse errors are aggregated.
   for (const auto& path : inputs) {
+    if (errorLimitExceeded_)
+      break;
     if (!isSystemVerilogPath(path))
       continue;
     loadSystemVerilogFile(path, {}, {}, nullptr);
@@ -981,7 +1013,7 @@ int Compiler::run() {
 
   std::vector<StackEntry> stack;
   for (const auto& path : inputs) {
-    if (exitRequested_)
+    if (exitRequested_ || errorLimitExceeded_)
       break;
     if (isMetaHDLPath(path)) {
       compileMetaHDL(path, /* depth */ 0, stack);
@@ -1000,6 +1032,12 @@ int Compiler::run() {
     screenPrintf("mhdlc: connection-rule-stats rules=%zu regex-compiles=%zu "
                  "rule-applications=%zu\n",
                  stats.rules, stats.regexCompiles, stats.applications);
+  }
+
+  // Printed last so that the user sees why the compiler stopped.
+  if (errorLimitExceeded_) {
+    screenWriteColored("\x1b[1;38;5;198m", "Fatal", screenColorsEnabled());
+    screenPrintf(": Too many errors (%d)\n", opt_.maxAllowedErrors);
   }
 
   if (exitRequested_ || hadError_ || fatalWarning_)

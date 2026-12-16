@@ -3,6 +3,8 @@
 #include "slang/util/VersionInfo.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -110,7 +112,7 @@ std::string versionText() {
 }
 
 std::string usageText() {
-  return R"(syntax: mhdlc [options] filename
+  return R"USAGE(syntax: mhdlc [options] filename
 subcommands:
   design-analysis-mode <args...>
              Dispatch to the slang_mhdlc_py Python package (new in mhdlc).
@@ -176,10 +178,15 @@ options:
   --preserve-postpp-file
              Preserve the post-preprocessing file for debugging.
 
+  --max-allowed-errors N
+             Stop after a file once more than N errors have been reported, and print
+             "Fatal: Too many errors (N)" as the last line before the compiler
+             exits.  The default is -1: every error is reported.
+
   --version  Display version information.
   -env       Display values of METAHDL_SEARCH_PATH and METAHDL_OUTPUT_PATH.
   -h         Print this message.
-)";
+)USAGE";
 }
 
 Options parseCommandLine(int argc, char** argv) {
@@ -268,6 +275,25 @@ Options parseCommandLine(int argc, char** argv) {
       opt.warnWidthMismatch = true;
     else if (arg == "--no-warn-width-mismatch")
       opt.warnWidthMismatch = false;
+    else if (arg == "--max-allowed-errors" || startsWith(arg, "--max-allowed-errors=")) {
+      // The default value -1 starts with '-', so requireValue cannot be used.
+      std::string value;
+      if (startsWith(arg, "--max-allowed-errors="))
+        value = arg.substr(std::string_view("--max-allowed-errors=").size());
+      else if (i + 1 < argc)
+        value = argv[++i];
+      else
+        throw UsageError("no value provided to --max-allowed-errors");
+      int64_t limit = 0;
+      const char* const begin = value.data();
+      const char* const end = begin + value.size();
+      const std::from_chars_result parsed = std::from_chars(begin, end, limit);
+      if (parsed.ec != std::errc() || parsed.ptr != end || limit < -1 ||
+          limit > 2147483647)
+        throw UsageError("invalid value '" + value +
+                         "' for --max-allowed-errors (expected an integer from -1 to 2147483647)");
+      opt.maxAllowedErrors = static_cast<int>(limit);
+    }
     else if (arg == "--annotate-macro") {
       const std::string value = requireValue(argc, argv, i, arg);
       if (value != "0" && value != "1")

@@ -42,6 +42,7 @@ struct Options {
   bool preservePostppFile = false;     // --preserve-postpp-file
   bool dump2D = false;                 // +dump2D+ (accepted for compatibility)
   std::vector<std::string> noSanityCheck; // --no-sanity-check NAME
+  int maxAllowedErrors = -1; // --max-allowed-errors N; -1 reports every error
   bool analysisMode = false;
   std::vector<std::string> analysisArgs;
 };

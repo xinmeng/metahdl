@@ -1399,18 +1399,44 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     gate）；手工检查重定向输出无 ESC、pty 输出含 ESC。用户手册
     `metahdl message` 行与 "User Control" 章改为 stdout，Compiler Usage
     章选项表前新增屏幕输出与颜色说明，org/tex/pdf 已同步（PDF 111 页）。
-27. [ ] 解析过程的错误个数上限：新增命令行选项
+27. [X] 解析过程的错误个数上限：新增命令行选项
     `--max-allowed-errors N`（默认 -1，表示不停止，报告全部错误）。
     mhdlc 统计本次调用中已输出的 error 诊断个数（含 parser、预处理、
     control、推断与 lowering 错误，warning 不计），只在文件边界检查：
-    每个文件（MetaHDL 文件、加载失败的 SystemVerilog header）的诊断
-    输出完毕后，若 error 个数已超过 N，则输出
-    `Too many errors (N)`，其后的文件不再解析，退出码为 1。不修改
-    vendored slang：越过上限的文件本身仍完整解析并输出其全部诊断。
-    需补定向测试（默认值不停止、越过上限后停止并输出该消息一次及退出
-    码、未越过上限时不输出、之后的文件不再解析、非法取值报 usage
-    错误），并更新手册的命令行选项表。
+    若 error 个数已超过 N，其后的文件不再解析或加载（越过上限的文件
+    仍完整解析，并输出该文件中不需要其它文件的诊断）；编译器退出前在
+    屏幕最后一行输出一次 `Fatal: Too many errors (N)`，让用户知道是
+    因为错误太多而退出，退出码为 1。`Fatal` 为严重级别标签：终端上
+    着色，重定向时为纯文本。不修改 vendored slang。需补定向测试（默认
+    值不停止、越过上限后停止并在最后一行输出该消息一次及退出码、未越过
+    上限时不输出、之后的文件不再解析、非法取值报 usage 错误），并更新
+    手册的命令行选项表。
     （实施计划：`docs/plans/2026-12-16-max-allowed-errors.md`。）
+    已完成（2026-12-16）：新增命令行选项 `--max-allowed-errors N`
+    （`Options::maxAllowedErrors`，默认 -1，非法取值为 usage 错误，退出码
+    2）；编译器统计本次调用中输出的全部 error 诊断个数（warning 不计），
+    只在文件边界检查；一旦超过上限，后续文件不再解析或加载
+    （`driver.cpp`：`compileMetaHDL` 与 `loadSystemVerilogFile` 的入口
+    检查、输入文件循环），越过上限文件自身不需要新文件的诊断仍照常
+    输出；退出前由 `Compiler::run` 在屏幕最后一行输出一次
+    `Fatal: Too many errors (N)`（`Fatal` 标签在终端上着色，重定向时为
+    纯文本），退出码 1；不修改 vendored slang 解析器。验证：
+    `cmake --build build -j8` 通过、无告警；
+    `mhdlc_tests "[options]"` 全部通过（13 用例/46 断言，含
+    `--max-allowed-errors` 两个用例）；`mhdlc_tests "[output]"` 全部通过
+    （8 用例/67 断言）；`mhdlc_tests "[e2e]"` 全部通过（35 用例/346
+    断言）；`bash tests/slang-mhdlc/syntax/e2e-basic/run_test.sh --build`
+    与 `bash tests/slang-mhdlc/syntax/e2e-basic/run_test.sh` 通过（34 条
+    命令，exit 0；`--max-allowed-errors` 测试块：默认与 -1 报告全部 14 个
+    错误且不输出该消息、越限时在最后一行只输出一次、未越限（5 个/1 个
+    错误）不输出、越限后的文件不再解析、跨文件累计 6 个错误、非法值
+    退出码 2，以及 `limit_ctl`、`limit_missing`、`limit_amb`、
+    `limit_loaded`、`limit_hdr`、`limit_stats`、`limit_exit` 与终端/重定向
+    颜色用例）；`bash tests/slang-mhdlc/preprocessor/legacy_directives/run_test.sh`
+    通过（5 个 directive fixture）。用户手册命令行选项表新增该选项行并补充
+    说明，org/tex/pdf 已同步（PDF 111 页）。`mhdlc: cannot find file ...`
+    与 `mhdlc: unsupported source file ...` 没有诊断编号，也不计入错误
+    个数上限。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
