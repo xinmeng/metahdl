@@ -1498,6 +1498,17 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     `mhdl::infer.unresolved-width`（待办 23 返工中修复）；未经按值选择、
     直接由两个无数值候选合并出 max 的局部信号是否也会静默生成无范围的声明，
     尚未确认。需先构造用例确认，若成立则补齐报告并补定向测试。
+31. [ ] 全局 package 表：解析过的 package 结构（声明文本、常量、typedef）
+    像 ModuleDB 中的 module 定义一样，保存在一次调用全局可见的数据中，
+    遇到 `import` 时先查这张全局 package 表。package 不做搜索，由
+    `include` 或命令行文件列表显式指定；从 `.v`/`.sv` 输入加载的 package
+    也要保存完整结构（目前只登记名字，依赖其函数或 typedef 的宽度无法
+    解析）。实施时替换待办 28 在 `Compiler` 中增加的
+    `packageDeclarations_`、`packageTypes_` 以及 `inferModule` 的两个额外
+    参数，待办 28 的全部测试须保持通过。实施时一并处理待办 28 Review 保留
+    的小缺口：oracle 前导声明只按 `printCompact` 的 `pkg ::` 形式筛选 unit
+    引用的 package，package 内 `rawcode` 块中逐字书写的 `pkg::` 不被识别，
+    只在那里用到的 package 不会进入前导声明（需补一个定向测试）。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
