@@ -1561,7 +1561,9 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
       `w_header` 的类型是 interface 的类型参数 `P_HEADERTYPE`，其默认值
       `logic` 在 `ib_parser.cpp` 中没有被解析成类型，信号宽度记为未知，
       而这个值本可求出（1 位）。修复方向：解析 interface 类型参数的默认
-      类型（并检查 interface 参数表达式里的 `$bits(P_HEADERTYPE)`）。
+      类型（并检查 interface 参数表达式里的 `$bits(P_HEADERTYPE)`）；与
+      SVUG 待办 6（模块自身 `parameter type` 报 `unknown-type`）是同一缺口的
+      两处（看待办 6 的根因说明，IB 侧一并修复）。
     - `pex16_scramble_slv` 不是缺陷：候选 `DATA_WD = $bits(post_out_data)`
       确实没有数值（裁剪掉了 `post_out_data` 的声明，剩下的 `.dout` 连接
       宽度又是 `DATA_WD`，循环依赖），是待办 23 的预期行为，不修改。
@@ -5921,3 +5923,37 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 - 变差的 5 个模块记为待办 32：两个原有缺陷被待办 23 暴露（替换深度上限、
   interface 类型参数的默认类型，共 3 个模块），1 个是 `decl_emit.cpp` 的
   悬空视图，1 个是待办 23 的预期行为；均与待办 28 无关，修复待排期。
+
+* 开发记录（2026-12-17）：x16_strip `infer.unknown-type` 根因分析（待办 6，暂不修复）
+
+- 范围：用户要求分析 x16_strip 回归中 `mhdl::infer.unknown-type` 的原因并
+  记录，暂不修复。只读分析，未改编译器源码、测试或手册。
+- 数据来源：最新回归报告 `report.tsv` 中首个错误为 `infer.unknown-type` 的
+  26 个模块，按错误点归为 8 处（8 个 stripped 模块，对应 16/3/2/1/1/1/1/1
+  个顶层模块）。逐个重编这 8 个 stripped 模块，共 31 条 `unknown-type` 错误
+  （27 条 `declaration ... uses unknown type`，4 条 `local typedef ...
+  references unknown type`），全部指向同一文件里的 `parameter type P_*`。
+- 根因（一处）：`ir.cpp` 的 `appendParameters` 对
+  `parameter type P = <默认>;` 只记录名字，丢弃默认类型；`P_*` 不是类型
+  （不在模块 typedef、package typedef、`ModuleDB` 中），端口、信号和
+  `typedef P alias;` 按命名类型查找失败，在 `infer.cpp:4476` 与
+  `width.cpp:3194` 报 `unknown-type`。package import、struct 默认类型
+  （`P_BUS_T`）、类型参数的 packed 数组（`P_DATATYPE [P_INPUTS-1:0]`）都是
+  同一缺陷的不同写法。
+- 影响面：裁剪语料中 15 个模块在端口上使用自己的类型参数；8 个是可见错误
+  点，4 个被依赖错误挡住，3 个更早因其它错误失败。修复这 8 处后这些模块
+  仍有 generate-bounds、width-mismatch、`$bits(P_*)` 等其它错误，不会仅因此
+  编译通过。
+- 对比 SV 路径：`ib_parser.cpp` 的类型参数只把默认类型存为文本
+  `ParamInfo.defaultExpr`，参数化端口记为未知类型、未知宽度；实测 `.mhdl`
+  顶层把普通 net 连到这类端口报 `unknown-port-width` 与 `type-mismatch`，
+  复核表中“导入 SV 模块支持参数化端口类型”只在 fixture 内成立。
+- 生成侧已能原样重打 `parameter type`、端口类型文本及父模块的
+  `.P_...(类型)` override；输出必须保持类型参数写法，不能用默认类型替换
+  （父模块 override 为 32/64 位 struct）。
+- 记录位置：待办 6（SVUG 列表）补根因、影响面与修复方向
+  （`ParamIR` 保存默认 `DataTypeSyntax`、在 `resolveLocalTypedefs` 之后解析
+  并纳入类型查找、`ib_parser.cpp` 的 SV 模块与 interface 类型参数一并处理、
+  缺失默认给专门诊断、先定宽度语义）；待办 32 的 interface 类型参数条目加
+  交叉引用。分析报告：
+  `docs/plans/2026-12-17-x16-strip-unknown-type-analysis.md`。修复待排期。
