@@ -277,7 +277,7 @@ private:
     syntax::MetaHDLNonPortDeclarationSyntax& parseMetaHDLNonPortDeclaration(AttrList attributes);
     syntax::MetaHDLForcePortDeclarationSyntax& parseMetaHDLForcePortDeclaration(AttrList attributes);
     syntax::MetaHDLInstanceSyntax& parseMetaHDLInstance(AttrList attributes);
-    syntax::MetaHDLInstanceItemSyntax& parseMetaHDLInstanceItem();
+    syntax::MetaHDLInstanceItemSyntax& parseMetaHDLInstanceItem(bool orderedContext);
     syntax::SyntaxList<syntax::MemberSyntax> expandMetaHDLParseStatements(
         const syntax::SyntaxList<syntax::MemberSyntax>& members);
     bool parseMetaHDLParseText(const syntax::MetaHDLParseStatementSyntax& statement,

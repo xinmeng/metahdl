@@ -1,6 +1,7 @@
 #include "mhdlc/infer/type_oracle.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -17,9 +18,11 @@
 #include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/ast/symbols/ValueSymbol.h"
 #include "slang/ast/types/Type.h"
 #include "slang/diagnostics/Diagnostics.h"
+#include "slang/numeric/ConstantValue.h"
 #include "slang/syntax/SyntaxTree.h"
 #include "slang/text/SourceManager.h"
 #include "slang/util/Bag.h"
@@ -225,6 +228,16 @@ private:
   size_t& evidenceCount_;
 };
 
+std::string sourceLineText(const SourceManager& sourceManager,
+                           SourceLocation location) {
+  std::string line(sourceManager.getSourceLine(location));
+  const size_t first = line.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos)
+    return {};
+  const size_t last = line.find_last_not_of(" \t\r\n");
+  return line.substr(first, last - first + 1);
+}
+
 OracleResult elaborate(std::string_view text, const std::vector<std::string>& names,
                        const std::set<std::string>& unresolved) {
   OracleResult result;
@@ -240,6 +253,7 @@ OracleResult elaborate(std::string_view text, const std::vector<std::string>& na
   for (const auto& diagnostic : tree->diagnostics()) {
     if (diagnostic.isError()) {
       result.error = std::string(toString(diagnostic.code));
+      result.context = sourceLineText(*sourceManager, diagnostic.location);
       return result;
     }
   }
@@ -256,6 +270,7 @@ OracleResult elaborate(std::string_view text, const std::vector<std::string>& na
   for (const auto& diagnostic : compilation.getAllDiagnostics()) {
     if (diagnostic.isError()) {
       result.error = std::string(toString(diagnostic.code));
+      result.context = sourceLineText(*sourceManager, diagnostic.location);
       return result;
     }
   }
@@ -289,11 +304,17 @@ OracleResult elaborate(std::string_view text, const std::vector<std::string>& na
 } // namespace
 
 OracleResult TypeOracle::query(std::string_view moduleBody,
-                               const std::vector<TentativeDecl>& tentative) const {
+                               const std::vector<TentativeDecl>& tentative,
+                               std::string_view preamble) const {
   std::string text;
+  if (!preamble.empty()) {
+    text += preamble;
+    if (text.back() != '\n')
+      text += '\n';
+  }
   text += "module __mhdlc_oracle;\n";
   text += moduleBody;
-  if (!text.empty() && text.back() != '\n')
+  if (!moduleBody.empty() && text.back() != '\n')
     text += '\n';
 
   std::vector<TentativeDecl> sorted = tentative;
@@ -350,6 +371,106 @@ OracleResult TypeOracle::probeWidths(const std::vector<ProbeParam>& params,
       widths[decls[i].name] = it->second;
   }
   result.widths = std::move(widths);
+  return result;
+}
+
+ConstantValueResult ConstantValueOracle::evaluate(std::string_view moduleBody,
+                                                  std::string_view exprText) {
+  return evaluate(std::string_view{}, moduleBody, exprText);
+}
+
+ConstantValueResult ConstantValueOracle::evaluate(std::string_view preamble,
+                                                  std::string_view moduleBody,
+                                                  std::string_view exprText) {
+  using namespace slang;
+
+  ConstantValueResult result;
+  std::string text;
+  if (!preamble.empty()) {
+    text += preamble;
+    if (text.back() != '\n')
+      text += '\n';
+  }
+  text += "module __mhdlc_const;\n";
+  text += moduleBody;
+  if (!text.empty() && text.back() != '\n')
+    text += '\n';
+  // An untyped probe keeps real-valued system calls (`$floor`, `$ceil`) as
+  // real ConstantValues so the integrality check below can reject fractional
+  // results instead of letting an `integer` conversion silently truncate.
+  text += "localparam __mhdlc_value = (" + std::string(exprText) + ");\n";
+  text += "endmodule\n";
+
+  auto sourceManager = std::make_shared<SourceManager>();
+  auto tree = syntax::SyntaxTree::fromFileInMemory(
+      text, *sourceManager, "mhdlc_const_oracle.sv");
+  if (!tree) {
+    result.error = "failed to create syntax tree";
+    return result;
+  }
+  for (const auto& diagnostic : tree->diagnostics()) {
+    if (diagnostic.isError()) {
+      result.error = std::string(toString(diagnostic.code));
+      result.context = sourceLineText(*sourceManager, diagnostic.location);
+      return result;
+    }
+  }
+
+  ast::CompilationOptions options;
+  options.flags = ast::CompilationFlags::IgnoreUnknownModules |
+                  ast::CompilationFlags::AllowTopLevelIfacePorts |
+                  ast::CompilationFlags::AllowUseBeforeDeclare;
+  options.errorLimit = 32;
+  ast::Compilation compilation(options);
+  compilation.addSyntaxTree(tree);
+
+  const ast::RootSymbol& root = compilation.getRoot();
+  for (const auto& diagnostic : compilation.getAllDiagnostics()) {
+    if (diagnostic.isError()) {
+      result.error = std::string(toString(diagnostic.code));
+      result.context = sourceLineText(*sourceManager, diagnostic.location);
+      return result;
+    }
+  }
+
+  for (const auto* instance : root.topInstances) {
+    if (!instance)
+      continue;
+    for (const auto& member : instance->body.members()) {
+      if (member.name != "__mhdlc_value")
+        continue;
+      const auto* parameter = member.as_if<ast::ParameterSymbol>();
+      if (!parameter) {
+        result.error = "constant probe is not a parameter";
+        return result;
+      }
+      ConstantValue value = parameter->getValue();
+      if (value.isReal() || value.isShortReal()) {
+        const double real = value.isReal() ? value.real().v
+                                           : value.shortReal().v;
+        const double rounded = std::floor(real);
+        if (real != rounded) {
+          // Non-integral width is not a valid integer width.
+          result.error = "constant probe is not an integral value";
+          return result;
+        }
+        value = ConstantValue(SVInt(64, static_cast<uint64_t>(rounded), true));
+      }
+      if (!value.isInteger()) {
+        result.error = "constant probe is not an integer";
+        return result;
+      }
+      const std::optional<int64_t> integer = value.integer().as<int64_t>();
+      if (!integer) {
+        result.error = "constant probe does not fit in int64_t";
+        return result;
+      }
+      result.ok = true;
+      result.value = *integer;
+      return result;
+    }
+  }
+  result.error = "constant probe not found";
   return result;
 }
 

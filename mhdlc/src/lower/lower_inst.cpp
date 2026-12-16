@@ -276,13 +276,26 @@ struct InstanceComments {
 };
 
 /// Collects comments embedded at every token boundary of the instance's
-/// connection list. Named/bare connections are keyed by port name so comments
-/// travel with the connection when lowering sorts ports alphabetically.
-InstanceComments collectInstanceComments(const MetaHDLInstanceSyntax& syntax,
-                                         int connectionIndent) {
+/// connection list. Connections are keyed by the port name lowering emits:
+/// named/bare items use their own port name, ordered items map by position to
+/// the child module's port order, and a wildcard item's comments attach to
+/// the first connection it expands. That keeps comments travelling with the
+/// connection when lowering sorts named ports alphabetically.
+InstanceComments collectInstanceComments(
+    const MetaHDLInstanceSyntax& syntax,
+    const std::vector<infer::InstanceConnection>& connections,
+    int connectionIndent) {
   InstanceComments result;
   std::vector<std::string> pendingLines;
   ConnectionComments* previous = nullptr;
+  size_t orderedIndex = 0;
+  std::string wildcardTargetPort;
+  for (const auto& connection : connections) {
+    if (connection.fromWildcard) {
+      wildcardTargetPort = connection.portName;
+      break;
+    }
+  }
 
   auto addTrailing = [&](const std::string& trailing) {
     if (trailing.empty())
@@ -397,6 +410,62 @@ InstanceComments collectInstanceComments(const MetaHDLInstanceSyntax& syntax,
       }
       previous = nullptr;
     }
+
+    if (item.kind == SyntaxKind::MetaHDLOrderedConnection) {
+      const auto& ordered = item.as<MetaHDLOrderedConnectionSyntax>();
+      const ExpressionSyntax* expr = ordered.expr;
+      if (!expr) {
+        ++orderedIndex;
+        previous = nullptr;
+        continue;
+      }
+      LeadingTriviaParts leading = splitLeadingTrivia(expr->getFirstToken());
+      addTrailing(leading.trailingComment);
+      pendingLines.insert(pendingLines.end(), leading.ownLines.begin(),
+                          leading.ownLines.end());
+      if (orderedIndex < connections.size()) {
+        ConnectionComments& comments =
+            result.byPort[connections[orderedIndex].portName];
+        comments.leadingLines.insert(comments.leadingLines.end(),
+                                     pendingLines.begin(), pendingLines.end());
+        pendingLines.clear();
+        previous = &comments;
+      }
+      else {
+        previous = nullptr;
+      }
+      ++orderedIndex;
+      continue;
+    }
+
+    if (item.kind == SyntaxKind::MetaHDLWildcardConnection) {
+      const auto& wildcard = item.as<MetaHDLWildcardConnectionSyntax>();
+      const slang::parsing::Token first =
+          presentToken(wildcard.dot) ? wildcard.dot : wildcard.star;
+      LeadingTriviaParts leading = splitLeadingTrivia(first);
+      addTrailing(leading.trailingComment);
+      pendingLines.insert(pendingLines.end(), leading.ownLines.begin(),
+                          leading.ownLines.end());
+      if (presentToken(wildcard.star)) {
+        const std::string gap = inlineComments(wildcard.star, connectionIndent);
+        if (!gap.empty()) {
+          const std::string_view trimmed = trimTrivia(gap);
+          if (!trimmed.empty())
+            pendingLines.emplace_back(trimmed);
+        }
+      }
+      if (!wildcardTargetPort.empty()) {
+        ConnectionComments& comments = result.byPort[wildcardTargetPort];
+        comments.leadingLines.insert(comments.leadingLines.end(),
+                                     pendingLines.begin(), pendingLines.end());
+        pendingLines.clear();
+        previous = &comments;
+      }
+      else {
+        previous = nullptr;
+      }
+      continue;
+    }
   }
 
   LeadingTriviaParts closeLeading = splitLeadingTrivia(syntax.closeParen);
@@ -469,19 +538,18 @@ bool instanceArrayRequiresScalarExpansion(const infer::InferredInstance& instanc
     return false;
 
   // Explicit `.port(...)` items keep their source form, including an empty
-  // `.port()`; every rule, dotless/bare item, or port omitted from the source
-  // list needs per-instance expansion and cannot be replayed as an array.
+  // `.port()`; every rule, dotless/bare item, ordered connection, implicit
+  // named `.port`, wildcard `.*`, or port omitted from the source list needs
+  // per-instance expansion and cannot be replayed as an array.
   std::vector<std::string_view> explicitPorts;
   for (const auto* item : instance.syntax->items) {
     if (!item)
       continue;
-    if (item->kind == SyntaxKind::MetaHDLConnectionRule)
-      return true;
     if (item->kind != SyntaxKind::MetaHDLInstanceConnection)
-      continue;
+      return true;
     const auto& connection = item->as<MetaHDLInstanceConnectionSyntax>();
-    if (connection.dot.isMissing() || connection.openParen.isMissing() ||
-        connection.closeParen.isMissing())
+    if (!presentToken(connection.dot) || !presentToken(connection.openParen) ||
+        !presentToken(connection.closeParen))
       return true;
     explicitPorts.push_back(connection.portName.valueText());
   }
@@ -512,9 +580,13 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
   // diagnostic there (validation rejects it before emission).
   //
   // Legacy mhdlc prints connections in the alphabetical order of its port map,
-  // independent of the module's declaration order.
+  // independent of the module's declaration order. Ordered connections are the
+  // exception: they already carry the child module's port declaration order,
+  // and the standard says the first actual binds to the first port, so keep
+  // that order visible in the emitted named connections.
   std::vector<const infer::InstanceConnection*> connections;
   connections.reserve(instance.connections.size());
+  bool hasOrdered = false;
   for (const auto& connection : instance.connections) {
     if (ctx.verilog() && connection.direction == mhdlc::PortDir::Interface) {
       throw LowerError(Diagnostic{
@@ -523,18 +595,23 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
               connection.portName + "' cannot be represented in Verilog-2001",
           connection.location});
     }
+    if (connection.kind == infer::ConnectionKind::Ordered)
+      hasOrdered = true;
     connections.push_back(&connection);
   }
-  std::stable_sort(connections.begin(), connections.end(),
-                   [](const infer::InstanceConnection* a,
-                      const infer::InstanceConnection* b) {
-                     return a->portName < b->portName;
-                   });
+  if (!hasOrdered) {
+    std::stable_sort(connections.begin(), connections.end(),
+                     [](const infer::InstanceConnection* a,
+                        const infer::InstanceConnection* b) {
+                       return a->portName < b->portName;
+                     });
+  }
 
   const int connectionIndent = indent + (kConnectionIndent - kModuleIndent);
   InstanceComments comments;
   if (instance.syntax)
-    comments = collectInstanceComments(*instance.syntax, connectionIndent);
+    comments = collectInstanceComments(*instance.syntax, instance.connections,
+                                       connectionIndent);
 
   std::string header(instance.moduleName);
   const std::string parameters = parameterOverrides(instance.parameters, ctx);

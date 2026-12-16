@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <set>
@@ -15,9 +16,26 @@
 
 namespace mhdlc::infer {
 
+/// How an instance port connection was written in the MetaHDL source.
+enum class ConnectionKind {
+  /// Implicit same-name default seeded for a port omitted from the list, or a
+  /// rule-derived connection.
+  Default,
+  /// Explicit named connection `.port(expr)` / `.port()` or the dotless form
+  /// (also the legacy bare `port;` item).
+  ExplicitNamed,
+  /// Implicit named connection `.port` without parentheses.
+  ImplicitNamed,
+  /// Ordered connection mapped to a port by module port order.
+  Ordered,
+  /// Connection expanded from wildcard `.*`.
+  Wildcard,
+};
+
 /// One port connection of a resolved instance.
 ///
 /// MetaHDL connection rules (`x_ +`, `+ _22`, `"s/o/out/g"`), explicit named
+/// connections, ordered connections, implicit named connections, wildcard
 /// connections and the implicit same-name defaults are all resolved into this
 /// shape before net-graph and width work.
 struct InstanceConnection {
@@ -44,6 +62,13 @@ struct InstanceConnection {
   /// never a net-graph participant.
   bool isInterface = false;
   bool unconnected = false;
+  /// How the connection was spelled/resolved.
+  ConnectionKind kind = ConnectionKind::Default;
+  /// True when the connection was produced by wildcard `.*` expansion.
+  bool fromWildcard = false;
+  /// True when the connection is empty and relies on the child port's
+  /// declaration default value (e.g. `.*` with no matching declaration).
+  bool usesDefault = false;
   slang::SourceLocation location;
 };
 
@@ -128,7 +153,15 @@ void resetConnectionRuleStats();
 /// part-select or constant). Every conflict is reported as
 /// `mhdl::infer.type-mismatch`; nothing is inferred for interface ports.
 TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
-                         const std::vector<ResolvedInstance>& instances);
+                         const std::vector<ResolvedInstance>& instances,
+                         const std::vector<DeclIR>* outerDecls = nullptr);
+
+/// Closed inclusive bit-index interval, stored as [msb, lsb] with
+/// @c msb greater than or equal to @c lsb.
+struct BitInterval {
+  int64_t msb = 0;
+  int64_t lsb = 0;
+};
 
 /// Directed source/sink graph over module-level signals.
 ///
@@ -144,11 +177,17 @@ public:
     /// Identity of the code block that produced each driver. Used to avoid
     /// reporting if/else branches of one always block as multiple drivers.
     std::vector<const void*> driverSites;
+    /// Closed bit intervals driven by each @c drivers entry, at the same
+    /// index. An empty interval set means the whole net and overlaps every
+    /// other driver.
+    std::vector<std::vector<BitInterval>> driverBits;
   };
 
   /// @param site identity of the driving code block (optional).
+  /// @param bits closed bit intervals driven on the net; empty means whole net.
   void addDriver(std::string_view name, slang::SourceLocation location,
-                 const void* site = nullptr);
+                 const void* site = nullptr,
+                 std::vector<BitInterval> bits = {});
   void addSink(std::string_view name, slang::SourceLocation location);
 
   const Node* find(std::string_view name) const;

@@ -201,8 +201,9 @@ private:
   std::unordered_set<std::string> copiedSources_;
   /// Package constants of successfully compiled files, in compilation order.
   /// A later package definition shadows an earlier one; importing a package
-  /// that has not been compiled yet stays unresolved, matching IEEE 1800
-  /// compilation-order rules.
+  /// that has not been compiled/parsed yet is reported by inference as
+  /// `mhdl::infer.unknown-package` (matching IEEE 1800 compilation-order
+  /// rules), while widths may still stay unresolved.
   infer::PackageConstants packageConstants_;
   bool hadError_ = false;
   bool fatalWarning_ = false;
@@ -658,6 +659,8 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
       return false;
     }
     loadedSystemVerilog_.insert(canonical);
+    moduleDb_.addPackages(contents.packages);
+    moduleDb_.addTypes(contents.types);
     for (auto& interface : contents.modules) {
       knownModules_.insert(interface.name);
       moduleDb_.add(interface);

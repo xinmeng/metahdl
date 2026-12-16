@@ -6,7 +6,17 @@
 
 #include "mhdlc/module_db.hh"
 
+namespace slang::syntax {
+struct MetaHDLModuleSyntax;
+}
+
 namespace mhdlc {
+
+/// Extracts package typedef metadata from the package declarations in a
+/// MetaHDL compilation unit, keyed by package name then typedef name. The
+/// result stays package-scoped: callers apply package import visibility
+/// themselves, so unimported package types never enter unqualified lookup.
+PackageTypes collectPackageTypes(const slang::syntax::MetaHDLModuleSyntax& unit);
 
 /// Extracts the interface of one module from a SystemVerilog / Verilog file.
 /// @a includePaths adds `include search directories (-I); @a defines adds
@@ -31,6 +41,12 @@ struct IbFileContents {
   /// source resolution, so a file containing only `interface foo ...` still
   /// reports `foo` even though it yields no module.
   std::vector<IbInterfaceInfo> interfaces;
+  /// Top-level package names parsed from this file, in source order.
+  std::vector<std::string> packages;
+  /// Package-scoped typedefs parsed from this file. A package-only source has
+  /// no module interface to carry them, so the driver/module database merges
+  /// these directly for mixed-language imports.
+  std::vector<IbTypeInfo> types;
 };
 
 /// Extracts the interfaces of every module and every standalone interface

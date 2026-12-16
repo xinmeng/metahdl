@@ -1829,7 +1829,8 @@ void appendGenerateUnsupported(const MemberSyntax& node, std::string_view label,
   diagnostics.push_back(Diagnostic::error(
       "mhdl::infer.generate-unsupported",
       "MetaHDL '" + std::string(label) +
-          "' inside a generate region is not supported in M1; deferred to M2",
+          "' is not supported inside a generate region at this location; move it "
+          "outside the generate construct or rewrite it as plain SystemVerilog",
       node.getFirstToken().location()));
 }
 

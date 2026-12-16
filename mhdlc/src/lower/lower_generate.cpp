@@ -118,7 +118,7 @@ std::string localRangeText(const infer::InferredSignal& signal, const EmitContex
     return substituteIdentifierText(signal.declaredRangeText, ctx);
   std::string range = infer::widthRangeText(signal.width);
   if (range.empty() && ctx.options.forceWidthOutput && !signal.width.isUnknown() &&
-      !signal.width.containsMax())
+      !signal.width.containsUnknown())
     range = "0:0";
   return range;
 }
@@ -834,9 +834,10 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
           throw LowerError(Diagnostic{
               "mhdl::lower.instance-array",
               "instance array '" + instanceOutputName(*entry, *instance, ctx) +
-                  "' uses MetaHDL connection rules or implicit defaults; "
-                  "expand it into scalar instances or use explicit "
-                  ".port(actual) connections",
+                  "' uses non-explicit connection forms (rules, ordered, "
+                  "implicit named, wildcard, or omitted ports); expand it "
+                  "into scalar instances or use explicit .port(actual) "
+                  "connections",
               member.syntax->getFirstToken().location()});
         }
         appendMember(out, *member.syntax, indent, ctx);

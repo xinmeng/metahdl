@@ -45,9 +45,31 @@ void suppressRuleEscapeWarnings(Diagnostics& diagnostics, const Token& token) {
     }
 }
 
+/// Non-identifier expressions that can start an ordered port connection.
+/// Identifiers stay on the MetaHDL implicit named connection path, and `+`
+/// stays on the prefix / suffix connection rule path.
+bool isMetaHDLOrderedConnectionStart(TokenKind kind) {
+    switch (kind) {
+        case TokenKind::IntegerLiteral:
+        case TokenKind::UnbasedUnsizedLiteral:
+        case TokenKind::RealLiteral:
+        case TokenKind::TimeLiteral:
+        case TokenKind::NullKeyword:
+        case TokenKind::OpenBrace:
+        case TokenKind::ApostropheOpenBrace:
+        case TokenKind::OpenParenthesis:
+            return true;
+        default:
+            if (kind == TokenKind::Plus)
+                return false;
+            return SyntaxFacts::getUnaryPrefixExpression(kind) != SyntaxKind::Unknown;
+    }
+}
+
 /// Tokens that can start an item in a MetaHDL instance connection list:
-/// a named connection (`.`), a prefix / suffix rule (`+`), or a regexp rule
-/// (a string literal).
+/// a named connection (`.`) or wildcard (`.*`), a prefix / suffix rule (`+`),
+/// an implicit named connection (an identifier), a regexp rule (a string
+/// literal), or an ordered connection (a non-identifier expression).
 bool isMetaHDLInstanceItemStart(TokenKind kind) {
     switch (kind) {
         case TokenKind::Dot:
@@ -56,7 +78,7 @@ bool isMetaHDLInstanceItemStart(TokenKind kind) {
         case TokenKind::StringLiteral:
             return true;
         default:
-            return false;
+            return isMetaHDLOrderedConnectionStart(kind);
     }
 }
 
@@ -399,10 +421,30 @@ bool Parser::isMetaHDLInstantiation() {
     return false;
 }
 
-MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
+MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem(bool orderedContext) {
     if (peek(TokenKind::Dot)) {
         auto dot = consume();
+        if (peek(TokenKind::Star)) {
+            // Wildcard port connection: `.*`
+            auto star = consume();
+            return factory.metaHDLWildcardConnection(dot, star);
+        }
+
         auto portName = expect(TokenKind::Identifier);
+        if (!peek(TokenKind::OpenParenthesis)) {
+            // Implicit named connection: `.name` connects to the same-name
+            // declaration. The parentheses are absent from the source (rather
+            // than synthesized missing tokens), matching the standard
+            // NamedPortConnection syntax and allowing the printer to round-trip
+            // `.name` without expanding it to `.name()`. The expression stays
+            // null so resolution can preserve the implicit named connection
+            // distinction from `.name(name)`.
+            Token openParen;
+            Token closeParen;
+            return factory.metaHDLInstanceConnection(dot, portName, openParen, nullptr,
+                                                     closeParen);
+        }
+
         auto openParen = expect(TokenKind::OpenParenthesis);
         ExpressionSyntax* expr = nullptr;
         if (!peek(TokenKind::CloseParenthesis))
@@ -420,6 +462,14 @@ MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
     }
 
     if (peek(TokenKind::Identifier)) {
+        // Once an ordered list has started, a following identifier is an
+        // ordered actual expression (`(1'b0, a, b)`), not a MetaHDL bare
+        // same-name connection item.
+        if (orderedContext) {
+            auto& expr = parseExpression();
+            return factory.metaHDLOrderedConnection(expr);
+        }
+
         // Dotless implicit named connection: `port(expr)`. It is the same
         // connection as `.port(expr)`; the dot is synthesized so the CST and
         // downstream resolution can share one node shape.
@@ -470,6 +520,11 @@ MetaHDLInstanceItemSyntax& Parser::parseMetaHDLInstanceItem() {
         return factory.metaHDLConnectionRule(Token(), Token(), Token(), regex);
     }
 
+    if (isMetaHDLOrderedConnectionStart(peek().kind)) {
+        auto& expr = parseExpression();
+        return factory.metaHDLOrderedConnection(expr);
+    }
+
     addDiag(diag::ExpectedPortConnection, peek().range());
     skipToken(std::nullopt);
     return factory.metaHDLConnectionRule(Token(), Token(), Token(), Token());
@@ -506,6 +561,7 @@ MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
             closeParen = missingToken(TokenKind::CloseParenthesis, current.location());
         }
         else {
+            bool orderedContext = false;
             while (true) {
                 // A token that cannot start an item (for example a port
                 // declaration keyword in sources that mix declarations into
@@ -515,7 +571,10 @@ MetaHDLInstanceSyntax& Parser::parseMetaHDLInstance(AttrList attributes) {
                 if (!isMetaHDLInstanceItemStart(peek().kind))
                     break;
 
-                buffer.push_back(&parseMetaHDLInstanceItem());
+                auto& item = parseMetaHDLInstanceItem(orderedContext);
+                if (item.kind == SyntaxKind::MetaHDLOrderedConnection)
+                    orderedContext = true;
+                buffer.push_back(&item);
 
                 auto next = peek();
                 if (next.kind == TokenKind::CloseParenthesis ||

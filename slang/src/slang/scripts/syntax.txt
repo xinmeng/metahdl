@@ -2263,6 +2263,13 @@ token openParen
 Expression? expr
 token closeParen
 
+MetaHDLOrderedConnection base=MetaHDLInstanceItem
+Expression expr
+
+MetaHDLWildcardConnection base=MetaHDLInstanceItem
+token dot
+token star
+
 MetaHDLConnectionRule base=MetaHDLInstanceItem
 token prefix
 token plus

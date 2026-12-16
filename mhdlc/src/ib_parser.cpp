@@ -1673,6 +1673,7 @@ void appendAnsiPort(const SourceManager& sourceManager, const MemberSyntax& memb
     case SyntaxKind::ImplicitAnsiPort: {
       auto& ansiPort = member.as<ImplicitAnsiPortSyntax>();
       port.name = std::string(ansiPort.declarator->name.valueText());
+      port.hasDefaultValue = static_cast<bool>(ansiPort.declarator->initializer);
       auto header = analyzeHeader(*ansiPort.header);
       if (header.isInterface) {
         port.dir = PortDir::Interface;
@@ -1747,6 +1748,7 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
     std::string modport;
     std::string arrayDimExpr;
     bool arrayDimUnknown = false;
+    bool hasDefaultValue = false;
   };
   std::unordered_map<std::string, DeclaredPort> declared;
   for (auto member : module.members) {
@@ -1775,6 +1777,7 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
       DeclaredPort info;
       info.dir = header.direction;
       info.type = type;
+      info.hasDefaultValue = static_cast<bool>(declarator->initializer);
       unpackedDimensions(sourceManager, declarator->dimensions,
                          info.arrayDimExpr, info.arrayDimUnknown);
       declared[std::string(declarator->name.valueText())] = std::move(info);
@@ -1800,6 +1803,7 @@ void applyPortDeclarations(const SourceManager& sourceManager, const ModuleDecla
     port.packedSelectorsOnUnpacked =
         it->second.type.packedSelectorsOnUnpacked;
     port.modport = it->second.modport;
+    port.hasDefaultValue = it->second.hasDefaultValue;
     port.arrayDimExpr = it->second.arrayDimExpr;
     port.arrayDimUnknown = it->second.arrayDimUnknown;
   }
@@ -1869,6 +1873,27 @@ ModuleInterface buildInterface(const SourceManager& sourceManager,
 
 } // namespace
 
+PackageTypes collectPackageTypes(const MetaHDLModuleSyntax& unit) {
+  TypeTable table;
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::PackageDeclaration)
+      continue;
+    const auto& package = member->as<ModuleDeclarationSyntax>();
+    if (package.header->name.valueText().empty())
+      continue;
+    addPackageTypes(table, package);
+  }
+
+  PackageTypes result;
+  for (size_t i = 0; i < table.size(); ++i) {
+    const TypeEntry& entry = table.entry(i);
+    if (entry.package.empty())
+      continue;
+    result[entry.package][entry.name] = typeInfoOf(table, i);
+  }
+  return result;
+}
+
 IbFileContents parseIbFile(const std::string& path,
                            const std::vector<std::string>& includePaths,
                            const std::vector<std::string>& defines) {
@@ -1927,9 +1952,15 @@ IbFileContents parseIbFile(const std::string& path,
     throw std::runtime_error(errors);
 
   TypeTable table;
+  std::vector<std::string> packageNames;
   for (auto member : tree->root().as<CompilationUnitSyntax>().members) {
-    if (member->kind == SyntaxKind::PackageDeclaration)
-      addPackageTypes(table, member->as<ModuleDeclarationSyntax>());
+    if (member->kind != SyntaxKind::PackageDeclaration)
+      continue;
+    const auto& package = member->as<ModuleDeclarationSyntax>();
+    const std::string name(package.header->name.valueText());
+    if (!name.empty())
+      packageNames.push_back(name);
+    addPackageTypes(table, package);
   }
   for (const auto* module : modules)
     addModuleTypes(table, *module);
@@ -1943,6 +1974,11 @@ IbFileContents parseIbFile(const std::string& path,
 
   IbFileContents result;
   result.interfaces = interfaceDefs;
+  result.packages = std::move(packageNames);
+  for (size_t i = 0; i < table.size(); ++i) {
+    if (!table.entry(i).package.empty())
+      result.types.push_back(typeInfoOf(table, i));
+  }
   for (const auto* module : modules)
     result.modules.push_back(
         buildInterface(sourceManager, *module, path, table, interfaceDefs));

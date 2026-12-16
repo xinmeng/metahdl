@@ -32,14 +32,23 @@
    测试目录及其 `CMakeLists.txt` 的 `add_test`），不得跳过。生成的
    SystemVerilog 必须通过 Verilator gate（复用
    `tests/slang-mhdlc/verilator_lint.sh` 的 `verilator --lint-only --sv`
-   检查），未通过者不得提交。代码必须交由独立的 Agent 完成 Review，
-   Review 意见未处理完不得提交，不得跳过或由实现者自行替代。
+   检查），未通过者不得提交。代码必须交由独立于实现者的 `@dev-executor`
+   Agent 完成 Review，Review 意见未处理完不得提交，不得跳过或由实现者
+   自行替代。
 2. **问题必须先记录待办，再排计划实施，完成后更新状态。** 开发过程中
    遇到的问题必须先记录到 `docs/workbook.org` 的待办，然后排定计划再
    实施；实施完成后必须回写并更新该待办的状态（完成、搁置及原因等），
    不得只做不记或只记不更新。
-3. **开发执行与过程管理分工。** 开发实施必须派 `@dev-executor` 执行；
-   主对话负责任务拆解、上下文传递、进度跟踪、状态收集与验收汇总。
+3. **开发执行、测试生成与过程管理分工。**
+   - **后台开发、Code Review 与 Bug 分析：** 功能实现、缺陷根因分析和代码
+     Review 必须派 `@dev-executor` 在后台执行；实现者与 Reviewer 使用不同
+     的 `@dev-executor` 实例，保证 Review 独立。
+   - **后台测试生成：** 定向测试、3–5 个变体用例及 fixtures 的编写与接入，
+     必须派 `@tests-generator` 在后台执行；生成结果仍需实际运行验证、纳入
+     runner/`ctest`，并通过 Verilator gate。
+   - **主会话职责：** 主会话只负责管理 sub-agent（任务拆解、上下文传递、
+     后台调度、进度与状态收集、验收汇总），不直接承担开发、Review、Bug
+     分析或测试生成。
 4. **每个功能开发必须先创建 superpowers 计划再实施。** 每项功能开发先
    使用 superpowers 的计划类 SKILL（如 `superpowers:writing-plans`；
    需求或设计不明确时先用 `superpowers:brainstorming`）产出开发与测试

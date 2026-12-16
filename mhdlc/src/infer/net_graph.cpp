@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <optional>
 #include <set>
 #include <string>
@@ -10,6 +11,7 @@
 #include <boost_regex.hpp>
 
 #include "mhdlc/module_db.hh"
+#include "mhdlc/infer/width.hh"
 
 namespace mhdlc::infer {
 namespace {
@@ -131,6 +133,123 @@ NetTarget baseNet(const ExpressionSyntax& expr) {
     default:
       return {};
   }
+}
+
+/// Builds the typed state recorded for one declaration.
+TypeState declarationTypeState(const DeclIR& decl, const ModuleDB* db = nullptr) {
+  TypeState state;
+  state.isTyped = true;
+  state.typeName = decl.typeName;
+  state.typePackage = decl.typePackage;
+  state.typeText = decl.typeText;
+  state.typeKind = decl.typeKind;
+  state.unpacked = decl.typeUnpacked;
+  state.canonicalName = decl.typeCanonicalName;
+  state.canonicalPackage = decl.typeCanonicalPackage;
+  if (state.canonicalName.empty() && db && !decl.typeName.empty() &&
+      !decl.typePackage.empty()) {
+    if (const IbTypeInfo* info = db->findType(decl.typeName, decl.typePackage)) {
+      state.typeKind = info->kind;
+      state.unpacked = info->unpacked;
+      state.canonicalName =
+          info->canonicalName.empty() ? info->name : info->canonicalName;
+      state.canonicalPackage =
+          info->canonicalPackage.empty() ? info->package : info->canonicalPackage;
+    }
+  }
+  return state;
+}
+
+/// Resolves a declared typed array selected by @a expr to its element type.
+///
+/// Only a chain of single-element bit selects consuming every declared packed
+/// named selector and declarator unpacked dimension names one complete element.
+/// Partial/range/member selects, scalar bases and undeclared bases return
+/// nullopt.
+std::optional<TypeState> declaredElementTypeImpl(const DeclIR& decl,
+                                                 const ExpressionSyntax& expr,
+                                                 const ModuleDB* db) {
+  if (!decl.isTyped || decl.name.empty())
+    return std::nullopt;
+
+  std::vector<const ElementSelectSyntax*> selects;
+  std::string baseName;
+  if (expr.kind == SyntaxKind::IdentifierSelectName) {
+    const auto& name = expr.as<IdentifierSelectNameSyntax>();
+    baseName = std::string(name.identifier.valueText());
+    for (const ElementSelectSyntax* select : name.selectors) {
+      if (!select)
+        return std::nullopt;
+      selects.push_back(select);
+    }
+  }
+  else if (expr.kind == SyntaxKind::ElementSelectExpression) {
+    const ExpressionSyntax* base = &expr;
+    while (base->kind == SyntaxKind::ElementSelectExpression) {
+      const auto& select = base->as<ElementSelectExpressionSyntax>();
+      if (!select.select)
+        return std::nullopt;
+      selects.push_back(select.select);
+      base = select.left;
+    }
+    std::reverse(selects.begin(), selects.end());
+    if (base->kind == SyntaxKind::IdentifierSelectName) {
+      const auto& name = base->as<IdentifierSelectNameSyntax>();
+      baseName = std::string(name.identifier.valueText());
+      std::vector<const ElementSelectSyntax*> inner;
+      for (const ElementSelectSyntax* select : name.selectors) {
+        if (!select)
+          return std::nullopt;
+        inner.push_back(select);
+      }
+      selects.insert(selects.begin(), inner.begin(), inner.end());
+    }
+    else if (base->kind == SyntaxKind::IdentifierName) {
+      baseName =
+          std::string(base->as<IdentifierNameSyntax>().identifier.valueText());
+    }
+    else {
+      return std::nullopt;
+    }
+  }
+  else {
+    return std::nullopt;
+  }
+
+  if (baseName != decl.name || selects.empty())
+    return std::nullopt;
+  for (const ElementSelectSyntax* select : selects) {
+    if (!select || !select->selector ||
+        select->selector->kind != SyntaxKind::BitSelect)
+      return std::nullopt;
+  }
+
+  size_t dimensions = 0;
+  if (decl.type) {
+    if (const auto* packed = namedTypePackedSelectors(*decl.type))
+      dimensions += packed->size();
+  }
+  if (decl.declarator) {
+    dimensions += decl.declarator->dimensions.size();
+  }
+  else if (!decl.unpackedDimsText.empty()) {
+    dimensions += static_cast<size_t>(std::count(decl.unpackedDimsText.begin(),
+                                                 decl.unpackedDimsText.end(), '['));
+  }
+  if (dimensions == 0 || selects.size() != dimensions)
+    return std::nullopt;
+
+  return declarationTypeState(decl, db);
+}
+
+std::optional<TypeState> declaredElementType(const DeclIR& decl,
+                                             const ExpressionSyntax& expr) {
+  return declaredElementTypeImpl(decl, expr, nullptr);
+}
+
+[[maybe_unused]] std::optional<TypeState> declaredElementType(
+    const DeclIR& decl, const ExpressionSyntax& expr, const ModuleDB& db) {
+  return declaredElementTypeImpl(decl, expr, &db);
 }
 
 /// Returns true when the connection expression is a literal-like value.
@@ -330,10 +449,11 @@ const IbInterfaceInfo* InterfaceAccessContext::definition(
 }
 
 void NetGraph::addDriver(std::string_view name, SourceLocation location,
-                         const void* site) {
+                         const void* site, std::vector<BitInterval> bits) {
   Node& node = nodes_[std::string(name)];
   node.drivers.push_back(location);
   node.driverSites.push_back(site);
+  node.driverBits.push_back(std::move(bits));
 }
 
 void NetGraph::addSink(std::string_view name, SourceLocation location) {
@@ -350,6 +470,42 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
                                                std::vector<Diagnostic>& diagnostics) {
   std::vector<ResolvedInstance> result;
   result.reserve(ir.instances.size());
+  // Interface instances are not signals in the module scope; collect their
+  // names so `.name` and `.*` can resolve a matching interface declaration.
+  std::set<std::string> interfaceInstanceNames;
+  for (const auto& candidate : ir.instances) {
+    if (candidate.instanceName.empty())
+      continue;
+    if (!lookupModule(db, candidate.moduleName) &&
+        db.findInterface(candidate.moduleName) != nullptr)
+      interfaceInstanceNames.insert(candidate.instanceName);
+  }
+  const Scope* scope = ir.moduleScope.get();
+  const auto hasDeclaration = [&](std::string_view name, PortDir direction) {
+    if (direction == PortDir::Interface &&
+        interfaceInstanceNames.contains(std::string(name)))
+      return true;
+    if (!scope)
+      return false;
+    const NameClass kind = scope->resolve(name);
+    return kind == NameClass::ModuleSignal || kind == NameClass::Param;
+  };
+  const auto findPortInfo = [](const mhdlc::ModuleInterface& moduleInterface,
+                               std::string_view portName) -> const mhdlc::PortInfo* {
+    for (const auto& port : moduleInterface.ports) {
+      if (port.name == portName)
+        return &port;
+    }
+    return nullptr;
+  };
+  const auto tokenPresent = [](const slang::parsing::Token& token) {
+    return !token.isMissing() && !token.rawText().empty();
+  };
+  const auto isImplicitNamed = [&](const MetaHDLInstanceConnectionSyntax& named) {
+    return tokenPresent(named.dot) && !tokenPresent(named.openParen) &&
+           !tokenPresent(named.closeParen) && named.expr == nullptr;
+  };
+
   // Invalid rules are reported once per rule text within the module, however
   // many connections or instances encounter them.
   std::set<std::string> reportedInvalidRules;
@@ -387,12 +543,198 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
     }
 
     if (instance.syntax) {
+      // Validate the list shape before applying any item: mixing ordered and
+      // named connections (including MetaHDL connection rules) or using `.*`
+      // twice is illegal for the whole instance. Repeated named connections
+      // (explicit `.port(...)` / `.port()` and implicit `.name`) are checked
+      // below: identical actuals are benign and keep one connection, while
+      // conflicting actuals invalidate the whole instance.
+      bool hasOrdered = false;
+      bool hasNamed = false;
+      bool hasRule = false;
+      size_t orderedItemCount = 0;
+      size_t wildcardCount = 0;
+      const MetaHDLWildcardConnectionSyntax* secondWildcard = nullptr;
+      std::map<std::string, std::vector<const MetaHDLInstanceConnectionSyntax*>>
+          namedOccurrences;
+      std::vector<std::string> duplicatePortOrder;
+      slang::SourceLocation mixLocation = instance.location;
+      bool mixLocationSet = false;
+      for (auto* item : instance.syntax->items) {
+        if (!item)
+          continue;
+        if (!mixLocationSet) {
+          const slang::SourceLocation location =
+              item->getFirstToken().location();
+          if (location.valid()) {
+            mixLocation = location;
+            mixLocationSet = true;
+          }
+        }
+        if (item->kind == SyntaxKind::MetaHDLOrderedConnection) {
+          hasOrdered = true;
+          ++orderedItemCount;
+        }
+        else if (item->kind == SyntaxKind::MetaHDLInstanceConnection) {
+          hasNamed = true;
+          const auto& named = item->as<MetaHDLInstanceConnectionSyntax>();
+          const std::string portName(named.portName.valueText());
+          if (!portName.empty()) {
+            auto& occurrences = namedOccurrences[portName];
+            occurrences.push_back(&named);
+            if (occurrences.size() == 2)
+              duplicatePortOrder.push_back(portName);
+          }
+        }
+        else if (item->kind == SyntaxKind::MetaHDLWildcardConnection) {
+          hasNamed = true;
+          ++wildcardCount;
+          if (wildcardCount == 2)
+            secondWildcard = &item->as<MetaHDLWildcardConnectionSyntax>();
+        }
+        else if (item->kind == SyntaxKind::MetaHDLConnectionRule) {
+          hasRule = true;
+        }
+      }
+      const std::string instanceLabel =
+          instance.instanceName.empty() ? instance.moduleName : instance.instanceName;
+      if (hasOrdered && (hasNamed || hasRule)) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.mixed-connections",
+            "ordered and named port connections cannot be mixed in one instance: "
+            "ordered connections cannot be combined with named connections or "
+            "connection rules (instance '" +
+                instanceLabel + "' of module '" + instance.moduleName + "')",
+            mixLocation));
+        // Leave the instance without resolved connections so the illegal
+        // spelling produces no downstream net, type, width or lowering
+        // effects (especially no defaults seeded for omitted ports).
+        resolved.connections.clear();
+        result.push_back(std::move(resolved));
+        continue;
+      }
+      if (wildcardCount > 1) {
+        const slang::SourceLocation location =
+            secondWildcard && secondWildcard->star.location().valid()
+                ? secondWildcard->star.location()
+                : instance.location;
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.duplicate-wildcard",
+            "duplicate wildcard port connection '.*': it may appear at most "
+            "once in one instance (instance '" +
+                instanceLabel + "' of module '" + instance.moduleName + "')",
+            location));
+        resolved.connections.clear();
+        result.push_back(std::move(resolved));
+        continue;
+      }
+      // Repeated named connections to one port are benign only when every
+      // occurrence has the same actual text (including repeated empty
+      // `.port()` and repeated implicit `.name`). Keep the first occurrence
+      // and drop the rest; differing actuals stay an error for the instance.
+      const auto connectionForm = [&](const MetaHDLInstanceConnectionSyntax& named) {
+        if (isImplicitNamed(named))
+          return std::string("implicit");
+        if (named.expr == nullptr)
+          return std::string("empty");
+        return "expr:" + printCompact(*named.expr);
+      };
+      std::set<const MetaHDLInstanceConnectionSyntax*> duplicateItemsToSkip;
+      bool hasConflictingDuplicates = false;
+      for (const auto& portName : duplicatePortOrder) {
+        auto& occurrences = namedOccurrences[portName];
+        if (occurrences.size() < 2)
+          continue;
+        const std::string firstForm = connectionForm(*occurrences.front());
+        bool identical = true;
+        for (size_t i = 1; i < occurrences.size(); ++i) {
+          if (connectionForm(*occurrences[i]) != firstForm) {
+            identical = false;
+            break;
+          }
+        }
+        const auto& duplicate = *occurrences[1];
+        const slang::SourceLocation location =
+            duplicate.portName.location().valid()
+                ? duplicate.portName.location()
+                : (duplicate.getFirstToken().location().valid()
+                       ? duplicate.getFirstToken().location()
+                       : instance.location);
+        if (identical) {
+          diagnostics.push_back(Diagnostic::warning(
+              "mhdl::infer.duplicate-port",
+              "port '" + portName + "' of module '" + instance.moduleName +
+                  "' is connected more than once with the identical actual in "
+                  "instance '" + instanceLabel + "'; keeping one connection",
+              location));
+          for (size_t i = 1; i < occurrences.size(); ++i)
+            duplicateItemsToSkip.insert(occurrences[i]);
+        }
+        else {
+          hasConflictingDuplicates = true;
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.duplicate-port",
+              "port '" + portName + "' of module '" + instance.moduleName +
+                  "' is connected more than once in instance '" + instanceLabel +
+                  "'",
+              location));
+        }
+      }
+      if (hasConflictingDuplicates) {
+        resolved.connections.clear();
+        result.push_back(std::move(resolved));
+        continue;
+      }
+
+      // Ordered connections follow the child module's port declaration order.
+      // Unlike the legacy omitted-port defaults, an ordered list leaves every
+      // trailing port unconnected (using its declared default if present).
+      if (hasOrdered) {
+        for (auto& connection : resolved.connections) {
+          const mhdlc::PortInfo* portInfo =
+              findPortInfo(*resolved.interface, connection.portName);
+          connection.kind = ConnectionKind::Ordered;
+          connection.expr = nullptr;
+          connection.netName.clear();
+          connection.constantText.clear();
+          connection.plainNet = false;
+          connection.explicitSlice = false;
+          connection.unconnected = true;
+          connection.fromWildcard = false;
+          connection.usesDefault = portInfo && portInfo->hasDefaultValue;
+          connection.location = instance.location;
+        }
+      }
+
+      // Explicit named items override `.*` regardless of their source order,
+      // so pre-scan their port names before expanding a wildcard.
+      std::set<std::string> explicitNamedPorts;
+      for (auto* item : instance.syntax->items) {
+        if (!item || item->kind != SyntaxKind::MetaHDLInstanceConnection)
+          continue;
+        const auto& named = item->as<MetaHDLInstanceConnectionSyntax>();
+        explicitNamedPorts.insert(std::string(named.portName.valueText()));
+      }
+
+      size_t orderedIndex = 0;
+      bool reportedTooManyOrdered = false;
       for (auto* item : instance.syntax->items) {
         if (!item)
           continue;
         if (item->kind == SyntaxKind::MetaHDLInstanceConnection) {
           auto& named = item->as<MetaHDLInstanceConnectionSyntax>();
+          if (duplicateItemsToSkip.contains(&named))
+            continue;
           const std::string portName(named.portName.valueText());
+          const bool implicitNamed = isImplicitNamed(named);
+          if (implicitNamed) {
+            diagnostics.push_back(Diagnostic::warning(
+                "mhdl::infer.implicit-named-port",
+                "implicit named port connection detected: '." + portName +
+                    "' connects to '" + portName +
+                    "'; this syntax can hide a missing signal",
+                named.portName.location()));
+          }
           auto it = std::find_if(resolved.connections.begin(), resolved.connections.end(),
                                  [&](const InstanceConnection& connection) {
                                    return connection.portName == portName;
@@ -404,12 +746,36 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
                 named.portName.location()));
             continue;
           }
-          it->expr = named.expr;
+          const mhdlc::PortInfo* portInfo =
+              findPortInfo(*resolved.interface, portName);
+          it->fromWildcard = false;
           it->location = named.portName.location();
-          it->netName.clear();
           it->constantText.clear();
-          it->plainNet = false;
           it->explicitSlice = false;
+          it->plainNet = false;
+          it->netName.clear();
+          it->unconnected = true;
+          it->usesDefault = false;
+          if (implicitNamed) {
+            it->kind = ConnectionKind::ImplicitNamed;
+            it->expr = nullptr;
+            if (hasDeclaration(portName, it->direction)) {
+              it->netName = portName;
+              it->plainNet = it->direction != PortDir::Interface;
+              it->unconnected = false;
+            }
+            else {
+              diagnostics.push_back(Diagnostic::error(
+                  "mhdl::infer.implicit-named-port-undeclared",
+                  "implicit named port connection '." + portName +
+                      "' requires an existing declaration of '" + portName +
+                      "' in the instantiation scope",
+                  named.portName.location()));
+            }
+            continue;
+          }
+          it->kind = ConnectionKind::ExplicitNamed;
+          it->expr = named.expr;
           it->unconnected = named.expr == nullptr;
           if (named.expr) {
             NetTarget target = baseNet(*named.expr);
@@ -419,10 +785,89 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
             if (isLiteralLike(*named.expr))
               it->unconnected = true;
           }
+          else {
+            it->usesDefault = portInfo && portInfo->hasDefaultValue;
+          }
         }
         else if (item->kind == SyntaxKind::MetaHDLConnectionRule) {
           applyRule(resolved.connections, item->as<MetaHDLConnectionRuleSyntax>(),
                     diagnostics, reportedInvalidRules);
+        }
+        else if (item->kind == SyntaxKind::MetaHDLOrderedConnection) {
+          auto& ordered = item->as<MetaHDLOrderedConnectionSyntax>();
+          if (orderedIndex >= resolved.connections.size()) {
+            if (!reportedTooManyOrdered) {
+              const slang::SourceLocation location =
+                  ordered.expr->sourceRange().start().valid()
+                      ? ordered.expr->sourceRange().start()
+                      : instance.location;
+              diagnostics.push_back(Diagnostic::error(
+                  "mhdl::infer.ordered-port-count",
+                  "too many ordered port connections for module '" +
+                      instance.moduleName + "': " +
+                      std::to_string(orderedItemCount) + " provided, " +
+                      std::to_string(resolved.connections.size()) + " port(s)",
+                  location));
+              reportedTooManyOrdered = true;
+            }
+            continue;
+          }
+          InstanceConnection& target = resolved.connections[orderedIndex++];
+          const ExpressionSyntax* expr = ordered.expr;
+          const slang::SourceLocation location =
+              expr && expr->sourceRange().start().valid()
+                  ? expr->sourceRange().start()
+                  : instance.location;
+          target.kind = ConnectionKind::Ordered;
+          target.fromWildcard = false;
+          target.expr = expr;
+          target.location = location;
+          target.constantText.clear();
+          target.plainNet = false;
+          target.explicitSlice = false;
+          target.netName.clear();
+          target.unconnected = expr == nullptr;
+          target.usesDefault =
+              expr == nullptr && target.usesDefault;
+          if (expr) {
+            NetTarget net = baseNet(*expr);
+            target.netName = net.name;
+            target.plainNet = net.plain;
+            target.explicitSlice = net.hasSlice;
+            if (isLiteralLike(*expr))
+              target.unconnected = true;
+            target.usesDefault = false;
+          }
+        }
+        else if (item->kind == SyntaxKind::MetaHDLWildcardConnection) {
+          auto& wildcard = item->as<MetaHDLWildcardConnectionSyntax>();
+          const slang::SourceLocation location =
+              wildcard.star.location().valid() ? wildcard.star.location()
+                                               : instance.location;
+          for (auto& connection : resolved.connections) {
+            if (explicitNamedPorts.contains(connection.portName))
+              continue;
+            const mhdlc::PortInfo* portInfo =
+                findPortInfo(*resolved.interface, connection.portName);
+            connection.kind = ConnectionKind::Wildcard;
+            connection.fromWildcard = true;
+            connection.expr = nullptr;
+            connection.constantText.clear();
+            connection.explicitSlice = false;
+            connection.location = location;
+            if (hasDeclaration(connection.portName, connection.direction)) {
+              connection.netName = connection.portName;
+              connection.plainNet = connection.direction != PortDir::Interface;
+              connection.unconnected = false;
+              connection.usesDefault = false;
+            }
+            else {
+              connection.netName.clear();
+              connection.plainNet = false;
+              connection.unconnected = true;
+              connection.usesDefault = portInfo && portInfo->hasDefaultValue;
+            }
+          }
         }
       }
     }
@@ -431,7 +876,6 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
   }
   return result;
 }
-
 namespace {
 
 /// Removes all whitespace so inline type spellings that differ only in layout
@@ -538,33 +982,50 @@ slang::SourceLocation connectionLocation(const InstanceConnection& connection) {
 } // namespace
 
 TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
-                         const std::vector<ResolvedInstance>& instances) {
+                         const std::vector<ResolvedInstance>& instances,
+                         const std::vector<DeclIR>* outerDecls) {
   TypeResult result;
 
   // Explicit declarations: a typed declaration carries the net's type state;
   // every other declaration is a plain logic/integer net, which no typed port
-  // may connect to.
+  // may connect to. Enclosing-module declarations are visible inside generate
+  // iterations, with local declarations shadowing them.
   std::map<std::string, TypeState> declared;
   std::set<std::string> declaredPlain;
+  std::map<std::string, const DeclIR*> declaredDecls;
+  if (outerDecls) {
+    for (const auto& decl : *outerDecls) {
+      if (decl.name.empty() || decl.isInterface)
+        continue;
+      declaredDecls.try_emplace(decl.name, &decl);
+      if (!decl.isTyped) {
+        declaredPlain.insert(decl.name);
+        continue;
+      }
+      declared.emplace(decl.name, declarationTypeState(decl));
+    }
+  }
+
+  std::set<std::string> shadowedOuter;
   for (const auto& decl : decls) {
     if (decl.name.empty() || decl.isInterface)
       continue;
+    if (shadowedOuter.insert(decl.name).second) {
+      declared.erase(decl.name);
+      declaredPlain.erase(decl.name);
+      declaredDecls.erase(decl.name);
+    }
     if (!decl.isTyped) {
       declaredPlain.insert(decl.name);
+      declaredDecls.insert_or_assign(decl.name, &decl);
       continue;
     }
-    TypeState state;
-    state.isTyped = true;
-    state.typeName = decl.typeName;
-    state.typePackage = decl.typePackage;
-    state.typeText = decl.typeText;
-    state.typeKind = decl.typeKind;
-    state.unpacked = decl.typeUnpacked;
-    state.canonicalName = decl.typeCanonicalName;
-    state.canonicalPackage = decl.typeCanonicalPackage;
+    const TypeState state = declarationTypeState(decl);
     auto [it, inserted] = declared.emplace(decl.name, state);
-    if (inserted)
+    if (inserted) {
+      declaredDecls.insert_or_assign(decl.name, &decl);
       continue;
+    }
     // Repeated declarations of one net must use the same type.
     if (sameTypeState(it->second, state))
       continue;
@@ -594,6 +1055,35 @@ TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
       const TypeState portState = typeStateOf(*port);
       const slang::SourceLocation location = connectionLocation(connection);
 
+      // An explicit select may still name exactly one array element of a typed
+      // declaration. Resolve that element's type before the non-plain check
+      // rejects the connection; any other explicit slice keeps the rejection
+      // path below.
+      bool unsupportedExplicitSlice = false;
+      if (connection.explicitSlice && !connection.netName.empty() &&
+          !declaredPlain.contains(connection.netName)) {
+        if (connection.expr) {
+          if (const auto declIt = declaredDecls.find(connection.netName);
+              declIt != declaredDecls.end() && declIt->second) {
+            if (const std::optional<TypeState> elementState =
+                    declaredElementType(*declIt->second, *connection.expr)) {
+              if (!sameTypeState(*elementState, portState)) {
+                reportMismatch(
+                    location,
+                    "net '" + connection.netName + "' is declared as type '" +
+                        typeStateLabel(*elementState) +
+                        "' but is connected to port '" + connection.portName +
+                        "' of type '" + typeStateLabel(portState) + "'");
+              }
+              // Keep the declared array TypeState in result.types; the result
+              // loop below inserts it unchanged.
+              continue;
+            }
+          }
+        }
+        unsupportedExplicitSlice = true;
+      }
+
       // Typed ports only accept a matching net, never a constant, a
       // concatenation or a part-select.
       if (!connection.plainNet || connection.netName.empty()) {
@@ -614,6 +1104,14 @@ TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
                                      "typed port '" +
                                      connection.portName + "' of type '" +
                                      typeStateLabel(portState) + "'");
+        continue;
+      }
+
+      if (unsupportedExplicitSlice) {
+        reportMismatch(location,
+                       "typed port '" + connection.portName + "' of module '" +
+                           resolved.interface->name +
+                           "' requires a matching net");
         continue;
       }
 
@@ -650,6 +1148,48 @@ TypeResult inferNetTypes(const std::vector<DeclIR>& decls,
 }
 
 namespace {
+
+/// Returns the constant value of a selector bound, or nullopt when symbolic.
+std::optional<int64_t> constantBitIndex(const ExpressionSyntax& expr,
+                                        const Scope& scope) {
+  return evalConstant(expr, scope).constantValue();
+}
+
+/// Normalizes two constant bounds into a closed [msb, lsb] interval.
+BitInterval closedBitInterval(int64_t lhs, int64_t rhs) {
+  return BitInterval{std::max(lhs, rhs), std::min(lhs, rhs)};
+}
+
+/// Bit coverage of the selectors on an lvalue base name.
+///
+/// A single constant bit select or simple range select maps to one closed
+/// interval. Multiple dimensions, indexed part-selects (`+:`/`-:`) and
+/// symbolic bounds return an empty set (whole net) so the overlap lint fails
+/// closed.
+std::vector<BitInterval> selectorBitIntervals(
+    const SyntaxList<ElementSelectSyntax>& selectors, const Scope& scope) {
+  if (selectors.size() != 1)
+    return {};
+  const ElementSelectSyntax* select = selectors[0];
+  if (!select || !select->selector)
+    return {};
+  const SelectorSyntax& selector = *select->selector;
+  if (selector.kind == SyntaxKind::BitSelect) {
+    const auto& bit = selector.as<BitSelectSyntax>();
+    if (const auto index = constantBitIndex(*bit.expr, scope))
+      return {BitInterval{*index, *index}};
+    return {};
+  }
+  if (selector.kind == SyntaxKind::SimpleRangeSelect) {
+    const auto& range = selector.as<RangeSelectSyntax>();
+    const auto left = constantBitIndex(*range.left, scope);
+    const auto right = constantBitIndex(*range.right, scope);
+    if (!left || !right)
+      return {};
+    return {closedBitInterval(*left, *right)};
+  }
+  return {};
+}
 
 /// Walks a module body and populates a NetGraph. Locals are resolved through
 /// lexical scopes; only module signals (declared or implicit) become nodes.
@@ -1319,7 +1859,8 @@ private:
     }
   }
 
-  void writeTarget(const ExpressionSyntax& expr, const Scope& scope, const void* site) {
+  void writeTarget(const ExpressionSyntax& expr, const Scope& scope,
+                   const void* site, bool forceWholeNet = false) {
     switch (expr.kind) {
       case SyntaxKind::IdentifierName: {
         const std::string name(expr.as<IdentifierNameSyntax>().identifier.valueText());
@@ -1334,8 +1875,13 @@ private:
           (*onSelectChain_)(expr, scope);
         const std::string text(name.identifier.valueText());
         const NameClass kind = scope.resolve(text);
-        if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown)
-          graph_.addDriver(text, name.identifier.location(), site);
+        if (kind == NameClass::ModuleSignal || kind == NameClass::Unknown) {
+          std::vector<BitInterval> bits;
+          if (!forceWholeNet)
+            bits = selectorBitIntervals(name.selectors, scope);
+          graph_.addDriver(text, name.identifier.location(), site,
+                           std::move(bits));
+        }
         for (auto* select : name.selectors) {
           if (select)
             readSelector(*select, scope);
@@ -1363,7 +1909,7 @@ private:
               return;
             }
           }
-          writeTarget(*scoped.left, scope, site);
+          writeTarget(*scoped.left, scope, site, /*forceWholeNet=*/true);
         }
         return;
       }
@@ -1371,7 +1917,7 @@ private:
         auto& select = expr.as<ElementSelectExpressionSyntax>();
         if (onSelectChain_)
           (*onSelectChain_)(expr, scope);
-        writeTarget(*select.left, scope, site);
+        writeTarget(*select.left, scope, site, /*forceWholeNet=*/true);
         if (select.select->selector) {
           if (select.select->selector->kind == SyntaxKind::BitSelect) {
             readExpression(*select.select->selector->as<BitSelectSyntax>().expr, scope);
@@ -1389,23 +1935,24 @@ private:
         if (interfaceMember(*access.left, access.name.valueText(),
                             access.name.location(), /*write=*/true, scope))
           return;
-        writeTarget(*access.left, scope, site);
+        writeTarget(*access.left, scope, site, /*forceWholeNet=*/true);
         return;
       }
       case SyntaxKind::ParenthesizedExpression:
-        writeTarget(*expr.as<ParenthesizedExpressionSyntax>().expression, scope, site);
+        writeTarget(*expr.as<ParenthesizedExpressionSyntax>().expression, scope,
+                    site, forceWholeNet);
         return;
       case SyntaxKind::ConcatenationExpression:
         for (auto* element : expr.as<ConcatenationExpressionSyntax>().expressions) {
           if (element)
-            writeTarget(*element, scope, site);
+            writeTarget(*element, scope, site, forceWholeNet);
         }
         return;
       case SyntaxKind::StreamingConcatenationExpression:
         for (auto* element :
              expr.as<StreamingConcatenationExpressionSyntax>().expressions) {
           if (element && element->expression)
-            writeTarget(*element->expression, scope, site);
+            writeTarget(*element->expression, scope, site, forceWholeNet);
         }
         return;
       default:
@@ -1765,6 +2312,48 @@ private:
   const void* statementSite_ = nullptr;
 };
 
+/// Merged bit coverage of all drivers that share one site.
+struct SiteBitCoverage {
+  const void* site = nullptr;
+  bool wholeNet = false;
+  std::vector<BitInterval> intervals;
+};
+
+/// Sorts and merges overlapping closed intervals in place.
+void mergeBitIntervals(std::vector<BitInterval>& intervals) {
+  if (intervals.empty())
+    return;
+  std::sort(intervals.begin(), intervals.end(),
+            [](const BitInterval& lhs, const BitInterval& rhs) {
+              return lhs.lsb != rhs.lsb ? lhs.lsb < rhs.lsb
+                                        : lhs.msb < rhs.msb;
+            });
+  std::vector<BitInterval> merged;
+  merged.reserve(intervals.size());
+  for (const BitInterval& interval : intervals) {
+    if (!merged.empty() && interval.lsb <= merged.back().msb)
+      merged.back().msb = std::max(merged.back().msb, interval.msb);
+    else
+      merged.push_back(interval);
+  }
+  intervals = std::move(merged);
+}
+
+/// True when two sites drive at least one common bit. A site with unknown
+/// (whole-net) coverage overlaps every other site.
+bool siteCoverageOverlaps(const SiteBitCoverage& lhs,
+                          const SiteBitCoverage& rhs) {
+  if (lhs.wholeNet || rhs.wholeNet)
+    return true;
+  for (const BitInterval& left : lhs.intervals) {
+    for (const BitInterval& right : rhs.intervals) {
+      if (left.msb >= right.lsb && right.msb >= left.lsb)
+        return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 void collectNetGraph(const ModuleIR& ir, const std::vector<ResolvedInstance>& instances,
@@ -1896,27 +2485,75 @@ NetGraph::DirectionResult NetGraph::inferDirections(const std::vector<DeclIR>& d
 
   // Lint findings.
   for (const auto& [name, node] : nodes_) {
-    std::vector<const void*> sites;
-    for (const void* site : node.driverSites) {
-      if (std::find(sites.begin(), sites.end(), site) == sites.end())
-        sites.push_back(site);
+    std::vector<SiteBitCoverage> coverage;
+    // Coverage entry of each driver, parallel to node.drivers.
+    std::vector<size_t> driverCoverage(node.drivers.size(), 0);
+    for (size_t index = 0; index < node.drivers.size(); ++index) {
+      const void* site =
+          index < node.driverSites.size() ? node.driverSites[index] : nullptr;
+      auto entry = std::find_if(
+          coverage.begin(), coverage.end(),
+          [site](const SiteBitCoverage& candidate) {
+            return candidate.site == site;
+          });
+      if (entry == coverage.end()) {
+        coverage.push_back(SiteBitCoverage{site, false, {}});
+        entry = std::prev(coverage.end());
+      }
+      driverCoverage[index] =
+          static_cast<size_t>(entry - coverage.begin());
+      if (entry->wholeNet)
+        continue;
+      if (index >= node.driverBits.size() || node.driverBits[index].empty()) {
+        entry->wholeNet = true;
+        entry->intervals.clear();
+      }
+      else {
+        entry->intervals.insert(entry->intervals.end(),
+                                node.driverBits[index].begin(),
+                                node.driverBits[index].end());
+      }
     }
-    if (sites.size() > 1) {
+    for (SiteBitCoverage& entry : coverage) {
+      if (!entry.wholeNet)
+        mergeBitIntervals(entry.intervals);
+    }
+
+    std::vector<bool> participating(coverage.size(), false);
+    for (size_t lhs = 0; lhs < coverage.size(); ++lhs) {
+      for (size_t rhs = lhs + 1; rhs < coverage.size(); ++rhs) {
+        if (siteCoverageOverlaps(coverage[lhs], coverage[rhs])) {
+          participating[lhs] = true;
+          participating[rhs] = true;
+        }
+      }
+    }
+    const size_t participantCount = static_cast<size_t>(
+        std::count(participating.begin(), participating.end(), true));
+    if (participantCount > 1) {
+      // Report at the first participating driver in source order and evaluate
+      // exit-style EVARs (exitonlintwarning) at the last participating driver.
+      // Drivers of disjoint sites must not move either location.
+      SourceLocation primaryLocation;
+      SourceLocation controlLocation;
+      for (size_t index = 0; index < node.drivers.size(); ++index) {
+        if (!participating[driverCoverage[index]])
+          continue;
+        const SourceLocation driver = node.drivers[index];
+        if (!driver.valid())
+          continue;
+        if (!primaryLocation.valid() || driver < primaryLocation)
+          primaryLocation = driver;
+        if (!controlLocation.valid() || controlLocation < driver)
+          controlLocation = driver;
+      }
       Diagnostic diagnostic = Diagnostic::warning(
           "mhdl::infer.multi-driver",
-          "net '" + name + "' has " + std::to_string(sites.size()) + " drivers",
-          node.drivers.empty() ? SourceLocation() : node.drivers.front());
-      // The conflict appears with the last driver in source order; exit-style
-      // EVARs (exitonlintwarning) apply there.
-      if (diagnostic.location.valid()) {
-        SourceLocation trigger = diagnostic.location;
-        for (const SourceLocation& driver : node.drivers) {
-          if (driver.valid() && driver.buffer() == trigger.buffer() &&
-              driver.offset() > trigger.offset())
-            trigger = driver;
-        }
-        diagnostic.controlLocation = trigger;
-      }
+          "net '" + name + "' has " + std::to_string(participantCount) +
+              " drivers",
+          primaryLocation);
+      if (diagnostic.location.valid())
+        diagnostic.controlLocation = controlLocation;
       result.diagnostics.push_back(std::move(diagnostic));
     }
   }

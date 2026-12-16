@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,6 +36,8 @@ struct OracleResult {
   size_t expressionEvidence = 0;
   /// First parse/elaboration error code, when @c ok is false.
   std::string error;
+  /// Source line that triggered the first error, when available.
+  std::string context;
 };
 
 /// Phase B type oracle: re-parses and elaborates the module with tentative
@@ -42,9 +45,12 @@ struct OracleResult {
 class TypeOracle {
 public:
   /// Wraps @a moduleBody in a module, appends the tentative declarations and
-  /// elaborates it. Unknown modules are ignored.
+  /// elaborates it. Unknown modules are ignored. @a preamble holds
+  /// compilation-unit declarations (such as packages) and is emitted before
+  /// the synthesized module.
   OracleResult query(std::string_view moduleBody,
-                     const std::vector<TentativeDecl>& tentative) const;
+                     const std::vector<TentativeDecl>& tentative,
+                     std::string_view preamble = {}) const;
 
   /// Elaborates an already complete module text and returns the bit width of
   /// each named member of its top instances.
@@ -66,6 +72,28 @@ public:
   };
   static OracleResult probeWidths(const std::vector<ProbeParam>& params,
                                   const std::vector<ProbeDecl>& decls);
+};
+
+/// Result of folding one constant expression through slang.
+struct ConstantValueResult {
+  bool ok = false;
+  std::optional<int64_t> value;
+  std::string error;
+  std::string context;
+};
+
+/// Constant-value oracle: elaborates a probe module containing the module's
+/// packages, typedefs and function definitions plus one localparam initialized
+/// to the expression text, then reads the parameter's elaborated value.
+class ConstantValueOracle {
+public:
+  static ConstantValueResult evaluate(std::string_view moduleBody,
+                                      std::string_view exprText);
+  /// Same as above, with compilation-unit declarations (@a preamble, such as
+  /// package declarations) emitted before the synthesized probe module.
+  static ConstantValueResult evaluate(std::string_view preamble,
+                                      std::string_view moduleBody,
+                                      std::string_view exprText);
 };
 
 } // namespace mhdlc::infer

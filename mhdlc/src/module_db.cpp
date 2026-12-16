@@ -107,6 +107,8 @@ const ModuleInterface* ModuleDB::find(std::string_view name) {
   }
 
   IbFileContents contents = parseIbFile(*path, includePaths_, defines_);
+  addPackages(contents.packages);
+  addTypes(contents.types);
   ++parseCount_;
   for (auto& iface : contents.modules) {
     if (iface.name != key)
@@ -131,18 +133,22 @@ const ModuleInterface* ModuleDB::find(std::string_view name) {
   throw std::runtime_error("module '" + key + "' not found in '" + *path + "'");
 }
 
-void ModuleDB::mergeMetadata(const ModuleInterface& iface) {
-  for (const auto& type : iface.types) {
-    auto [it, inserted] = types_.try_emplace(type.name, type);
-    if (!inserted && !sameType(it->second, type))
-      ambiguousTypes_.insert(type.name);
-    if (!type.package.empty()) {
-      const std::string key = qualifiedKey(type.package, type.name);
-      auto [qit, qinserted] = qualifiedTypes_.try_emplace(key, type);
-      if (!qinserted && !sameType(qit->second, type))
-        ambiguousQualifiedTypes_.insert(key);
-    }
+void ModuleDB::mergeType(const IbTypeInfo& type) {
+  auto [it, inserted] = types_.try_emplace(type.name, type);
+  if (!inserted && !sameType(it->second, type))
+    ambiguousTypes_.insert(type.name);
+  if (!type.package.empty()) {
+    packages_.insert(type.package);
+    const std::string key = qualifiedKey(type.package, type.name);
+    auto [qit, qinserted] = qualifiedTypes_.try_emplace(key, type);
+    if (!qinserted && !sameType(qit->second, type))
+      ambiguousQualifiedTypes_.insert(key);
   }
+}
+
+void ModuleDB::mergeMetadata(const ModuleInterface& iface) {
+  for (const auto& type : iface.types)
+    mergeType(type);
   for (const auto& ifaceDef : iface.interfaces)
     mergeInterface(ifaceDef);
 }
@@ -163,6 +169,22 @@ void ModuleDB::add(ModuleInterface iface) {
 void ModuleDB::addInterfaces(const std::vector<IbInterfaceInfo>& interfaces) {
   for (const auto& ifaceDef : interfaces)
     mergeInterface(ifaceDef);
+}
+
+void ModuleDB::addPackages(const std::vector<std::string>& packages) {
+  for (const auto& package : packages) {
+    if (!package.empty())
+      packages_.insert(package);
+  }
+}
+
+void ModuleDB::addTypes(const std::vector<IbTypeInfo>& types) {
+  for (const auto& type : types)
+    mergeType(type);
+}
+
+bool ModuleDB::hasPackage(std::string_view package) const {
+  return packages_.contains(std::string(package));
 }
 
 const IbTypeInfo* ModuleDB::findType(std::string_view name) const {

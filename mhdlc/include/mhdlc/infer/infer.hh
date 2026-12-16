@@ -364,6 +364,9 @@ struct GenerateIterationScope {
   /// Constant values visible as parameters in this iteration (genvar and local
   /// parameters).
   std::map<std::string, WidthExpr> paramValues;
+  /// Concrete iteration environments of this generate scope (genvar and local
+  /// parameters bound per iteration), used to fold genvar width expressions.
+  std::vector<ParamEnv> genvarEnvs;
 };
 
 /// Everything the generate inference needs from the module pipeline.
@@ -416,6 +419,9 @@ struct GenerateInferenceContext {
   /// wire/reg classification.
   std::vector<const void*>& proceduralSites;
   std::vector<Diagnostic>& diagnostics;
+  /// Module-level constant-call evaluator forwarded to instance parameter and
+  /// port range folding inside generate scopes.
+  ConstantCallEvaluator constantCallEvaluator;
   /// Product of the iteration counts of every enclosing constant loop. A
   /// driver inside such a loop reaches an outer net once per iteration, just
   /// like the equivalent unrolled copies would.

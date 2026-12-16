@@ -6,8 +6,10 @@
 #include <cctype>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <utility>
 
 namespace mhdlc::infer {
@@ -100,6 +102,22 @@ bool isComparisonOrLogicalKind(SyntaxKind kind) {
   }
 }
 
+bool isFoldableCompareOrLogicalKind(SyntaxKind kind) {
+  switch (kind) {
+    case SyntaxKind::EqualityExpression:
+    case SyntaxKind::InequalityExpression:
+    case SyntaxKind::LessThanExpression:
+    case SyntaxKind::LessThanEqualExpression:
+    case SyntaxKind::GreaterThanExpression:
+    case SyntaxKind::GreaterThanEqualExpression:
+    case SyntaxKind::LogicalAndExpression:
+    case SyntaxKind::LogicalOrExpression:
+      return true;
+    default:
+      return false;
+  }
+}
+
 std::optional<WidthExpr::Kind> valueBinaryKind(SyntaxKind kind) {
   switch (kind) {
     case SyntaxKind::AddExpression:
@@ -137,6 +155,31 @@ void addM2Message(std::vector<Diagnostic>* diagnostics, const SyntaxNode& node,
   diagnostics->push_back(Diagnostic::warning(
       "mhdl::infer.m2-unsupported", std::move(message),
       node.getFirstToken().location()));
+}
+
+/// Reports a diagnostic with an explicit code and severity, deduplicating
+/// identical diagnostics so fixed-point rounds do not repeat a message.
+void addM2Message(std::vector<Diagnostic>* diagnostics, const SyntaxNode& node,
+                  std::string message, std::string_view code,
+                  Severity severity) {
+  if (!diagnostics)
+    return;
+  Diagnostic diagnostic;
+  diagnostic.severity = severity;
+  diagnostic.code = std::string(code);
+  diagnostic.message = std::move(message);
+  diagnostic.location = node.getFirstToken().location();
+  if (std::find(diagnostics->begin(), diagnostics->end(), diagnostic) ==
+      diagnostics->end())
+    diagnostics->push_back(std::move(diagnostic));
+}
+
+void addConstantCallWarning(std::vector<Diagnostic>* diagnostics,
+                            const SyntaxNode& node, std::string_view name) {
+  addM2Message(diagnostics, node,
+               "cannot evaluate standard system call '" + std::string(name) +
+                   "' in a constant expression",
+               "mhdl::infer.constant-call-unevaluable", Severity::Warning);
 }
 
 /// Reports a packed-layout assumption on an unpacked type as a hard error:
@@ -250,6 +293,153 @@ std::optional<int64_t> literalWidth(const ExpressionSyntax& expr) {
   }
 }
 
+/// Resolves the bit width of a unary reduction operand. Literals use their
+/// spelling width; parameter identifiers use their declared type or default
+/// declaration width. Returns nullopt when the width is not unambiguous so
+/// callers fold to Unknown instead of guessing a 32-bit integer.
+std::optional<int64_t> reductionOperandWidth(const ExpressionSyntax& expr,
+                                             const Scope& scope,
+                                             int depth = 0) {
+  if (depth > MaxEvalDepth)
+    return std::nullopt;
+  if (auto width = literalWidth(expr))
+    return width && *width > 0 ? width : std::nullopt;
+  switch (expr.kind) {
+    case SyntaxKind::ParenthesizedExpression:
+      return reductionOperandWidth(
+          *expr.as<ParenthesizedExpressionSyntax>().expression, scope, depth + 1);
+    case SyntaxKind::UnaryPlusExpression:
+    case SyntaxKind::UnaryMinusExpression:
+    case SyntaxKind::UnaryBitwiseNotExpression:
+      return reductionOperandWidth(
+          *expr.as<PrefixUnaryExpressionSyntax>().operand, scope, depth + 1);
+    case SyntaxKind::SignedCastExpression: {
+      const auto& cast = expr.as<SignedCastExpressionSyntax>();
+      if (cast.inner)
+        return reductionOperandWidth(*cast.inner->expression, scope, depth + 1);
+      return std::nullopt;
+    }
+    case SyntaxKind::ConditionalExpression: {
+      const auto& conditional = expr.as<ConditionalExpressionSyntax>();
+      const auto left =
+          reductionOperandWidth(*conditional.left, scope, depth + 1);
+      const auto right =
+          reductionOperandWidth(*conditional.right, scope, depth + 1);
+      if (!left || !right)
+        return std::nullopt;
+      return std::max(*left, *right);
+    }
+    case SyntaxKind::MinTypMaxExpression:
+      return reductionOperandWidth(
+          *expr.as<MinTypMaxExpressionSyntax>().typ, scope, depth + 1);
+    case SyntaxKind::BadExpression:
+      return reductionOperandWidth(*expr.as<BadExpressionSyntax>().expr, scope,
+                                   depth + 1);
+    case SyntaxKind::IdentifierName: {
+      const std::string_view name =
+          expr.as<IdentifierNameSyntax>().identifier.valueText();
+      const Scope* owner = &scope;
+      while (owner && !owner->hasParam(name))
+        owner = owner->parent();
+      if (!owner)
+        return std::nullopt;
+      if (const auto* type = owner->paramType(name)) {
+        const bool defaultImplicit =
+            type->kind == SyntaxKind::ImplicitType &&
+            type->as<ImplicitTypeSyntax>().dimensions.empty() &&
+            !type->as<ImplicitTypeSyntax>().signing;
+        if (!defaultImplicit) {
+          const WidthExpr declared = typeWidth(*type, scope, nullptr);
+          if (const auto width = declared.constantValue())
+            return *width > 0 ? width : std::nullopt;
+          return std::nullopt;
+        }
+      }
+      if (const auto* defaultValue = owner->paramDefault(name))
+        return reductionOperandWidth(*defaultValue, scope, depth + 1);
+      return std::nullopt;
+    }
+    default:
+      break;
+  }
+  if (BinaryExpressionSyntax::isKind(expr.kind)) {
+    const auto& binary = expr.as<BinaryExpressionSyntax>();
+    if (isAssignmentKind(expr.kind))
+      return reductionOperandWidth(*binary.right, scope, depth + 1);
+    if (isArithmeticKind(expr.kind) || isBitwiseKind(expr.kind)) {
+      const auto left =
+          reductionOperandWidth(*binary.left, scope, depth + 1);
+      const auto right =
+          reductionOperandWidth(*binary.right, scope, depth + 1);
+      if (!left || !right)
+        return std::nullopt;
+      return std::max(*left, *right);
+    }
+    if (isShiftKind(expr.kind))
+      return reductionOperandWidth(*binary.left, scope, depth + 1);
+    if (isComparisonOrLogicalKind(expr.kind))
+      return 1;
+  }
+  return std::nullopt;
+}
+
+bool oddParity(uint64_t bits) {
+  bool parity = false;
+  while (bits != 0) {
+    parity = !parity;
+    bits &= bits - 1;
+  }
+  return parity;
+}
+
+/// True when @a expr derives its width solely from unsized decimal or unsized
+/// based literals (possibly through context-determined operators and unary
+/// sign/bitwise operators). Such an expression still has the legacy 32-bit
+/// width on its own, but its width is context-determined when paired with a
+/// non-literal operand in an assignment.
+bool isUnsizedLiteralWidth(const ExpressionSyntax& expr) {
+  switch (expr.kind) {
+    case SyntaxKind::IntegerLiteralExpression:
+      return true;
+    case SyntaxKind::IntegerVectorExpression:
+      return !expr.as<IntegerVectorExpressionSyntax>().size;
+    case SyntaxKind::ParenthesizedExpression:
+      return isUnsizedLiteralWidth(
+          *expr.as<ParenthesizedExpressionSyntax>().expression);
+    case SyntaxKind::UnaryPlusExpression:
+    case SyntaxKind::UnaryMinusExpression:
+    case SyntaxKind::UnaryBitwiseNotExpression:
+      return isUnsizedLiteralWidth(
+          *expr.as<PrefixUnaryExpressionSyntax>().operand);
+    case SyntaxKind::SignedCastExpression: {
+      const auto& cast = expr.as<SignedCastExpressionSyntax>();
+      return cast.inner && isUnsizedLiteralWidth(*cast.inner->expression);
+    }
+    case SyntaxKind::ConditionalExpression: {
+      const auto& conditional = expr.as<ConditionalExpressionSyntax>();
+      return isUnsizedLiteralWidth(*conditional.left) &&
+             isUnsizedLiteralWidth(*conditional.right);
+    }
+    case SyntaxKind::MinTypMaxExpression:
+      return isUnsizedLiteralWidth(
+          *expr.as<MinTypMaxExpressionSyntax>().typ);
+    case SyntaxKind::BadExpression:
+      return isUnsizedLiteralWidth(*expr.as<BadExpressionSyntax>().expr);
+    default:
+      break;
+  }
+  if (BinaryExpressionSyntax::isKind(expr.kind)) {
+    const auto& binary = expr.as<BinaryExpressionSyntax>();
+    if (isArithmeticKind(expr.kind) || isBitwiseKind(expr.kind)) {
+      return isUnsizedLiteralWidth(*binary.left) &&
+             isUnsizedLiteralWidth(*binary.right);
+    }
+    if (isShiftKind(expr.kind))
+      return isUnsizedLiteralWidth(*binary.left);
+  }
+  return false;
+}
+
 int64_t clog2Value(int64_t value) {
   // Legacy mhdlc: $clog2(0) == 1, $clog2(1) == 0, otherwise ceil(log2(v)).
   if (value <= 0)
@@ -304,14 +494,209 @@ const ExpressionSyntax* firstArgument(const InvocationExpressionSyntax& invocati
   return nullptr;
 }
 
+const ExpressionSyntax* argumentExpression(const ArgumentSyntax& argument) {
+  if (argument.kind == SyntaxKind::OrderedArgument) {
+    const PropertyExprSyntax* property = argument.as<OrderedArgumentSyntax>().expr;
+    if (!property || property->kind != SyntaxKind::SimplePropertyExpr)
+      return nullptr;
+    const SequenceExprSyntax* sequence =
+        property->as<SimplePropertyExprSyntax>().expr;
+    if (!sequence || sequence->kind != SyntaxKind::SimpleSequenceExpr)
+      return nullptr;
+    return sequence->as<SimpleSequenceExprSyntax>().expr;
+  }
+  if (argument.kind == SyntaxKind::NamedArgument) {
+    const PropertyExprSyntax* property = argument.as<NamedArgumentSyntax>().expr;
+    if (!property || property->kind != SyntaxKind::SimplePropertyExpr)
+      return nullptr;
+    const SequenceExprSyntax* sequence =
+        property->as<SimplePropertyExprSyntax>().expr;
+    if (!sequence || sequence->kind != SyntaxKind::SimpleSequenceExpr)
+      return nullptr;
+    return sequence->as<SimpleSequenceExprSyntax>().expr;
+  }
+  return nullptr;
+}
+
 struct EvalContext {
   const Scope& scope;
   std::vector<Diagnostic>* diagnostics = nullptr;
   int depth = 0;
+  /// Set while evaluating an assignment right-hand side, where unsized
+  /// literals are context-determined by the other operand.
+  bool assignmentRhs = false;
+  /// Memoizes slang constant-expression probes within one evaluation.
+  std::map<std::string, std::optional<int64_t>> constantCache;
 };
 
 WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context);
+WidthExpr evalImplLocal(const ExpressionSyntax& expr, EvalContext& context);
 WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context);
+
+std::string_view systemCallName(const ExpressionSyntax& expr) {
+  if (expr.kind != SyntaxKind::InvocationExpression)
+    return {};
+  const std::string_view name =
+      calleeName(expr.as<InvocationExpressionSyntax>());
+  if (name.empty() || name.front() != '$')
+    return {};
+  return name;
+}
+
+bool isKnownConstantSystemFunction(std::string_view name) {
+  return name == "$clog2" || name == "$bits" || name == "$floor" ||
+         name == "$ceil";
+}
+
+bool isConstantLiteralExpression(const ExpressionSyntax& expr) {
+  switch (expr.kind) {
+    case SyntaxKind::IntegerLiteralExpression:
+    case SyntaxKind::IntegerVectorExpression:
+    case SyntaxKind::UnbasedUnsizedLiteralExpression:
+    case SyntaxKind::RealLiteralExpression:
+    case SyntaxKind::StringLiteralExpression:
+    case SyntaxKind::TimeLiteralExpression:
+    case SyntaxKind::NullLiteralExpression:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// Returns true when every leaf of @p expr can be modelled by the slang
+/// constant oracle: literals and parameters declared in the current scope.
+/// Expressions touching signals, struct members or package scopes are left to
+/// the local evaluator so the oracle is not invoked for non-constant data.
+bool constantOracleEligible(const ExpressionSyntax& expr, const Scope& scope,
+                            int depth = 0) {
+  if (depth > MaxEvalDepth * 4)
+    return false;
+  const auto check = [&](const ExpressionSyntax* child) {
+    return child && constantOracleEligible(*child, scope, depth + 1);
+  };
+  switch (expr.kind) {
+    case SyntaxKind::IntegerLiteralExpression:
+    case SyntaxKind::IntegerVectorExpression:
+    case SyntaxKind::UnbasedUnsizedLiteralExpression:
+    case SyntaxKind::RealLiteralExpression:
+    case SyntaxKind::StringLiteralExpression:
+    case SyntaxKind::TimeLiteralExpression:
+    case SyntaxKind::NullLiteralExpression:
+      return true;
+    case SyntaxKind::IdentifierName: {
+      const std::string name(
+          expr.as<IdentifierNameSyntax>().identifier.valueText());
+      return scope.resolve(name) == NameClass::Param;
+    }
+    case SyntaxKind::IdentifierSelectName:
+      return false;
+    case SyntaxKind::ParenthesizedExpression:
+      return check(expr.as<ParenthesizedExpressionSyntax>().expression);
+    case SyntaxKind::SignedCastExpression: {
+      const auto& cast = expr.as<SignedCastExpressionSyntax>();
+      return cast.inner && check(cast.inner->expression);
+    }
+    case SyntaxKind::ConcatenationExpression: {
+      const auto& concat = expr.as<ConcatenationExpressionSyntax>();
+      if (concat.expressions.empty())
+        return false;
+      for (const auto* element : concat.expressions) {
+        if (!check(element))
+          return false;
+      }
+      return true;
+    }
+    case SyntaxKind::MultipleConcatenationExpression: {
+      const auto& concat = expr.as<MultipleConcatenationExpressionSyntax>();
+      if (!check(concat.expression) || !concat.concatenation)
+        return false;
+      if (concat.concatenation->expressions.empty())
+        return false;
+      for (const auto* element : concat.concatenation->expressions) {
+        if (!check(element))
+          return false;
+      }
+      return true;
+    }
+    case SyntaxKind::ConditionalExpression: {
+      const auto& conditional = expr.as<ConditionalExpressionSyntax>();
+      if (!conditional.predicate || conditional.predicate->conditions.empty())
+        return false;
+      for (const auto* pattern : conditional.predicate->conditions) {
+        if (!pattern || !pattern->expr || !check(pattern->expr))
+          return false;
+      }
+      return check(conditional.left) && check(conditional.right);
+    }
+    case SyntaxKind::InvocationExpression: {
+      const auto& invocation = expr.as<InvocationExpressionSyntax>();
+      if (calleeName(invocation).empty())
+        return false;
+      if (!invocation.arguments)
+        return true;
+      for (const auto* argument : invocation.arguments->parameters) {
+        if (!argument)
+          return false;
+        const ExpressionSyntax* expression = argumentExpression(*argument);
+        if (!expression || !check(expression))
+          return false;
+      }
+      return true;
+    }
+    default:
+      break;
+  }
+  if (BinaryExpressionSyntax::isKind(expr.kind)) {
+    const auto& binary = expr.as<BinaryExpressionSyntax>();
+    if (isAssignmentKind(expr.kind))
+      return check(binary.right);
+    return check(binary.left) && check(binary.right);
+  }
+  switch (expr.kind) {
+    case SyntaxKind::UnaryPlusExpression:
+    case SyntaxKind::UnaryMinusExpression:
+    case SyntaxKind::UnaryBitwiseNotExpression:
+    case SyntaxKind::UnaryLogicalNotExpression:
+    case SyntaxKind::UnaryBitwiseAndExpression:
+    case SyntaxKind::UnaryBitwiseNandExpression:
+    case SyntaxKind::UnaryBitwiseOrExpression:
+    case SyntaxKind::UnaryBitwiseNorExpression:
+    case SyntaxKind::UnaryBitwiseXorExpression:
+    case SyntaxKind::UnaryBitwiseXnorExpression:
+      return check(expr.as<PrefixUnaryExpressionSyntax>().operand);
+    default:
+      return false;
+  }
+}
+
+std::optional<int64_t> evaluateConstantExpression(const ExpressionSyntax& expr,
+                                                  EvalContext& context) {
+  if (isConstantLiteralExpression(expr))
+    return std::nullopt;
+  if (expr.kind == SyntaxKind::IdentifierName ||
+      expr.kind == SyntaxKind::IdentifierSelectName)
+    return std::nullopt;
+  if (!constantOracleEligible(expr, context.scope))
+    return std::nullopt;
+  const Scope::WidthLookup* lookup = context.scope.widthLookup();
+  if (!lookup)
+    return std::nullopt;
+  const std::string key = printCompact(expr);
+  if (const auto cached = context.constantCache.find(key);
+      cached != context.constantCache.end())
+    return cached->second;
+  // Preserve parameterization: never fold an expression that an override of
+  // an overridable module parameter could change. Generate planning lookups
+  // do not report override dependence here, so they still fold module
+  // defaults for branch selection and loop bounds.
+  if (lookup->expressionDependsOnOverride(expr)) {
+    context.constantCache.emplace(key, std::nullopt);
+    return std::nullopt;
+  }
+  const std::optional<int64_t> value = lookup->evaluateConstantCall(expr);
+  context.constantCache.emplace(key, value);
+  return value;
+}
 
 /// Combined width of the packed selectors on a named type (`byte_t [3:0]`).
 /// Defined with the declaration-width helpers further down.
@@ -393,28 +778,10 @@ WidthExpr productOfDimensions(const std::vector<WidthExpr>& dims, size_t from) {
   return total;
 }
 
-/// Packed shape of the base of an element-select chain. Declared module
-/// signals and locals come from their type; an undeclared base uses the shape
-/// inferred from all of its select chains.
+/// Packed shape of the base of an element-select chain. Defined after the
+/// named-type lookup helpers it reuses.
 std::optional<std::vector<WidthExpr>> shapeOfSelectBase(std::string_view name,
-                                                        EvalContext& context) {
-  const NameClass kind = context.scope.resolve(name);
-  if (kind == NameClass::Unknown) {
-    if (const auto* lookup = context.scope.widthLookup()) {
-      if (const auto* shape = lookup->findSignalShape(name))
-        return *shape;
-    }
-    return std::nullopt;
-  }
-  if (kind != NameClass::ModuleSignal && kind != NameClass::Local)
-    return std::nullopt;
-  const DataTypeSyntax* type = kind == NameClass::Local
-                                   ? context.scope.localType(name)
-                                   : context.scope.signalType(name);
-  if (!type)
-    return std::nullopt;
-  return packedTypeShape(*type, context.scope, context.diagnostics);
-}
+                                                        EvalContext& context);
 
 /// Width of a chained packed select such as `a[i][j]` or `a[i][j:0]`.
 ///
@@ -595,6 +962,70 @@ const IbTypeInfo* lookupTypeInfo(std::string_view name, std::string_view package
     return nullptr;
   return package.empty() ? lookup->findType(name, {})
                          : lookup->findType(name, package);
+}
+
+/// Packed shape of the base of an element-select chain. Declared module
+/// signals and locals come from their type and unpacked dimensions; an
+/// undeclared base uses the shape inferred from all of its select chains.
+std::optional<std::vector<WidthExpr>> shapeOfSelectBase(std::string_view name,
+                                                        EvalContext& context) {
+  const NameClass kind = context.scope.resolve(name);
+  if (kind == NameClass::Unknown) {
+    if (const auto* lookup = context.scope.widthLookup()) {
+      if (const auto* shape = lookup->findSignalShape(name))
+        return *shape;
+    }
+    return std::nullopt;
+  }
+  if (kind != NameClass::ModuleSignal && kind != NameClass::Local)
+    return std::nullopt;
+
+  // Generate and procedural scopes may see declarations from an enclosing
+  // scope; find the declaration that lexically owns @a name.
+  const DataTypeSyntax* type = nullptr;
+  size_t unpackedDims = 0;
+  for (const Scope* current = &context.scope; current;
+       current = current->parent()) {
+    if (current->hasLocal(name)) {
+      type = current->localType(name);
+      unpackedDims = current->localUnpackedDims(name);
+      break;
+    }
+    if (current->hasSignal(name)) {
+      type = current->signalType(name);
+      unpackedDims = current->signalUnpackedDims(name);
+      break;
+    }
+  }
+  if (!type)
+    return std::nullopt;
+
+  std::optional<std::vector<WidthExpr>> shape =
+      packedTypeShape(*type, context.scope, context.diagnostics);
+  if (!shape && type->kind == SyntaxKind::NamedType) {
+    // A bare named type carries its typedef width; packedTypeShape returns
+    // nullopt because it only handles named types with packed selectors.
+    const std::optional<NamedTypeRef> ref = namedTypeRefOf(*type);
+    if (ref && ref->selectorCount == 0) {
+      const IbTypeInfo* info = lookupTypeInfo(ref->name, ref->package, context);
+      if (info && !info->widthUnknown && info->width > 0 && !info->unpacked)
+        shape = std::vector<WidthExpr>{WidthExpr::constant(info->width)};
+    }
+  }
+  if (!shape)
+    return std::nullopt;
+  if (unpackedDims == 0)
+    return shape;
+
+  // Unpacked dimensions come before any packed dimensions in the select
+  // order. Their widths stay symbolic; the element width after the last
+  // unpacked select still resolves.
+  std::vector<WidthExpr> expanded;
+  expanded.reserve(unpackedDims + shape->size());
+  for (size_t i = 0; i < unpackedDims; ++i)
+    expanded.push_back(WidthExpr::unknown());
+  expanded.insert(expanded.end(), shape->begin(), shape->end());
+  return expanded;
 }
 
 /// `package::name` reference split into its parts.
@@ -1037,15 +1468,7 @@ WidthExpr assignmentPatternWidth(const AssignmentPatternExpressionSyntax& expr,
   return WidthExpr::unknown();
 }
 
-WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
-  if (context.depth > MaxEvalDepth)
-    return WidthExpr::unknown();
-  ++context.depth;
-  struct Guard {
-    int& depth;
-    ~Guard() { --depth; }
-  } guard{context.depth};
-
+WidthExpr evalImplLocal(const ExpressionSyntax& expr, EvalContext& context) {
   if (expr.kind == SyntaxKind::IdentifierSelectName) {
     return WidthExpr::unknown();
   }
@@ -1078,6 +1501,42 @@ WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
     if (auto kind = valueBinaryKind(expr.kind)) {
       return WidthExpr::binary(*kind, evalImpl(*binary.left, context),
                                evalImpl(*binary.right, context));
+    }
+    if (isFoldableCompareOrLogicalKind(expr.kind)) {
+      const WidthExpr left = evalImpl(*binary.left, context);
+      const WidthExpr right = evalImpl(*binary.right, context);
+      if (!left.isConstant() || !right.isConstant())
+        return WidthExpr::unknown();
+      bool result = false;
+      switch (expr.kind) {
+        case SyntaxKind::EqualityExpression:
+          result = left.value == right.value;
+          break;
+        case SyntaxKind::InequalityExpression:
+          result = left.value != right.value;
+          break;
+        case SyntaxKind::LessThanExpression:
+          result = left.value < right.value;
+          break;
+        case SyntaxKind::LessThanEqualExpression:
+          result = left.value <= right.value;
+          break;
+        case SyntaxKind::GreaterThanExpression:
+          result = left.value > right.value;
+          break;
+        case SyntaxKind::GreaterThanEqualExpression:
+          result = left.value >= right.value;
+          break;
+        case SyntaxKind::LogicalAndExpression:
+          result = left.value != 0 && right.value != 0;
+          break;
+        case SyntaxKind::LogicalOrExpression:
+          result = left.value != 0 || right.value != 0;
+          break;
+        default:
+          return WidthExpr::unknown();
+      }
+      return WidthExpr::constant(result ? 1 : 0);
     }
     return WidthExpr::unknown();
   }
@@ -1119,6 +1578,55 @@ WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
       return operand.isConstant() ? WidthExpr::constant(~operand.value)
                                   : WidthExpr::unknown();
     }
+    case SyntaxKind::UnaryLogicalNotExpression: {
+      const WidthExpr operand = evalUnary(
+          *expr.as<PrefixUnaryExpressionSyntax>().operand, context);
+      if (!operand.isConstant())
+        return WidthExpr::unknown();
+      return WidthExpr::constant(operand.value == 0 ? 1 : 0);
+    }
+    case SyntaxKind::UnaryBitwiseAndExpression:
+    case SyntaxKind::UnaryBitwiseNandExpression:
+    case SyntaxKind::UnaryBitwiseOrExpression:
+    case SyntaxKind::UnaryBitwiseNorExpression:
+    case SyntaxKind::UnaryBitwiseXorExpression:
+    case SyntaxKind::UnaryBitwiseXnorExpression: {
+      const auto& unary = expr.as<PrefixUnaryExpressionSyntax>();
+      const WidthExpr operand = evalUnary(*unary.operand, context);
+      if (!operand.isConstant())
+        return WidthExpr::unknown();
+      const std::optional<int64_t> width =
+          reductionOperandWidth(*unary.operand, context.scope);
+      if (!width)
+        return WidthExpr::unknown();
+      const uint64_t mask =
+          *width >= 64 ? ~uint64_t{0} : (uint64_t{1} << *width) - 1;
+      const uint64_t bits = static_cast<uint64_t>(operand.value) & mask;
+      bool result = false;
+      switch (expr.kind) {
+        case SyntaxKind::UnaryBitwiseAndExpression:
+          result = bits == mask;
+          break;
+        case SyntaxKind::UnaryBitwiseNandExpression:
+          result = bits != mask;
+          break;
+        case SyntaxKind::UnaryBitwiseOrExpression:
+          result = bits != 0;
+          break;
+        case SyntaxKind::UnaryBitwiseNorExpression:
+          result = bits == 0;
+          break;
+        case SyntaxKind::UnaryBitwiseXorExpression:
+          result = oddParity(bits);
+          break;
+        case SyntaxKind::UnaryBitwiseXnorExpression:
+          result = !oddParity(bits);
+          break;
+        default:
+          return WidthExpr::unknown();
+      }
+      return WidthExpr::constant(result ? 1 : 0);
+    }
     case SyntaxKind::ConditionalExpression: {
       auto& conditional = expr.as<ConditionalExpressionSyntax>();
       const ExpressionSyntax* predicate = nullptr;
@@ -1149,7 +1657,27 @@ WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
           return WidthExpr::constant(clog2Value(value.value));
         if (value.isUnknown())
           return WidthExpr::unknown();
+        if (const auto folded = evaluateConstantExpression(expr, context))
+          return WidthExpr::constant(*folded);
         return WidthExpr::function("$clog2", {std::move(value)});
+      }
+      if (!invocation.arguments)
+        return WidthExpr::unknown();
+      for (const auto* argument : invocation.arguments->parameters) {
+        if (!argument)
+          return WidthExpr::unknown();
+        const ExpressionSyntax* expression = argumentExpression(*argument);
+        if (!expression)
+          return WidthExpr::unknown();
+        const WidthExpr value = evalImpl(*expression, context);
+        if (!value.isConstant())
+          return WidthExpr::unknown();
+      }
+      if (!name.empty() && name.front() == '$')
+        return WidthExpr::unknown();
+      if (const auto* lookup = context.scope.widthLookup()) {
+        if (const auto value = lookup->evaluateConstantCall(expr))
+          return WidthExpr::constant(*value);
       }
       return WidthExpr::unknown();
     }
@@ -1163,6 +1691,42 @@ WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
     default:
       return WidthExpr::unknown();
   }
+}
+
+WidthExpr evalImpl(const ExpressionSyntax& expr, EvalContext& context) {
+  if (context.depth > MaxEvalDepth) {
+    if (const auto value = evaluateConstantExpression(expr, context))
+      return WidthExpr::constant(*value);
+    return WidthExpr::unknown();
+  }
+  ++context.depth;
+  struct Guard {
+    int& depth;
+    ~Guard() { --depth; }
+  } guard{context.depth};
+
+  WidthExpr result = evalImplLocal(expr, context);
+  if (!result.isUnknown())
+    return result;
+  if (const auto value = evaluateConstantExpression(expr, context))
+    return WidthExpr::constant(*value);
+  if (const std::string_view name = systemCallName(expr); !name.empty()) {
+    const Scope::WidthLookup* lookup = context.scope.widthLookup();
+    const bool knownConstant = isKnownConstantSystemFunction(name);
+    // Known constant system functions stay behind the oracle-eligibility gate:
+    // a call whose argument the oracle cannot model (a signal, a member select)
+    // is ordinary unresolved width, not an inherently non-constant system
+    // call. Inherently non-constant system calls ($display, $finish, ...) warn
+    // even when their argument is a parameter/member select the oracle cannot
+    // model, and even when the argument depends on an overridable parameter.
+    const bool eligible =
+        !knownConstant || constantOracleEligible(expr, context.scope);
+    const bool suppressedOverride =
+        knownConstant && lookup && lookup->expressionDependsOnOverride(expr);
+    if (eligible && !suppressedOverride)
+      addConstantCallWarning(context.diagnostics, expr, name);
+  }
+  return result;
 }
 
 WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
@@ -1182,8 +1746,17 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
     if (isAssignmentKind(expr.kind))
       return widthImpl(*binary.right, context);
     if (isArithmeticKind(expr.kind) || isBitwiseKind(expr.kind)) {
-      return WidthExpr::max(widthImpl(*binary.left, context),
-                            widthImpl(*binary.right, context));
+      WidthExpr left = widthImpl(*binary.left, context);
+      WidthExpr right = widthImpl(*binary.right, context);
+      if (context.assignmentRhs) {
+        const bool leftUnsized = isUnsizedLiteralWidth(*binary.left);
+        const bool rightUnsized = isUnsizedLiteralWidth(*binary.right);
+        if (leftUnsized && !rightUnsized)
+          return right;
+        if (rightUnsized && !leftUnsized)
+          return left;
+      }
+      return WidthExpr::max(std::move(left), std::move(right));
     }
     if (isShiftKind(expr.kind))
       return widthImpl(*binary.left, context);
@@ -1317,8 +1890,17 @@ WidthExpr widthImpl(const ExpressionSyntax& expr, EvalContext& context) {
       return widthImpl(*expr.as<PostfixUnaryExpressionSyntax>().operand, context);
     case SyntaxKind::ConditionalExpression: {
       auto& conditional = expr.as<ConditionalExpressionSyntax>();
-      return WidthExpr::max(widthImpl(*conditional.left, context),
-                            widthImpl(*conditional.right, context));
+      WidthExpr left = widthImpl(*conditional.left, context);
+      WidthExpr right = widthImpl(*conditional.right, context);
+      if (context.assignmentRhs) {
+        const bool leftUnsized = isUnsizedLiteralWidth(*conditional.left);
+        const bool rightUnsized = isUnsizedLiteralWidth(*conditional.right);
+        if (leftUnsized && !rightUnsized)
+          return right;
+        if (rightUnsized && !leftUnsized)
+          return left;
+      }
+      return WidthExpr::max(std::move(left), std::move(right));
     }
     case SyntaxKind::InvocationExpression: {
       auto& invocation = expr.as<InvocationExpressionSyntax>();
@@ -1499,6 +2081,34 @@ WidthExpr WidthExpr::max(WidthExpr left, WidthExpr right) {
   return result;
 }
 
+namespace {
+
+/// Simplifies one decrement-times-add form produced when a genvar's symbolic
+/// spelling is substituted into the last loop iteration:
+/// `(X - 1) * Y + Y` and its commutative forms become `X * Y`.
+std::optional<WidthExpr> simplifyDecrementMulAdd(const WidthExpr& mulCandidate,
+                                                const WidthExpr& addend) {
+  if (mulCandidate.kind != WidthExpr::Kind::Mul ||
+      mulCandidate.args.size() != 2)
+    return std::nullopt;
+  const auto tryMatch = [&](const WidthExpr& base, const WidthExpr& factor)
+      -> std::optional<WidthExpr> {
+    if (base.kind == WidthExpr::Kind::Sub && base.args.size() == 2 &&
+        base.args[1].isConstant() && base.args[1].value == 1 &&
+        factor == addend) {
+      return WidthExpr::mul(base.args[0], factor);
+    }
+    return std::nullopt;
+  };
+  if (auto result = tryMatch(mulCandidate.args[0], mulCandidate.args[1]))
+    return result;
+  if (auto result = tryMatch(mulCandidate.args[1], mulCandidate.args[0]))
+    return result;
+  return std::nullopt;
+}
+
+} // namespace
+
 WidthExpr WidthExpr::binary(Kind kind, WidthExpr left, WidthExpr right) {
   if (left.isUnknown() || right.isUnknown())
     return unknown();
@@ -1542,6 +2152,10 @@ WidthExpr WidthExpr::binary(Kind kind, WidthExpr left, WidthExpr right) {
         return left;
       if (right.isConstant() && right.value < 0)
         return binary(Kind::Sub, std::move(left), constant(-right.value));
+      if (auto simplified = simplifyDecrementMulAdd(left, right))
+        return std::move(*simplified);
+      if (auto simplified = simplifyDecrementMulAdd(right, left))
+        return std::move(*simplified);
       // (x + c1) + c2 -> x + (c1 + c2); (x - c1) + c2 -> x + (c2 - c1)
       if (right.isConstant() && left.kind == Kind::Add &&
           left.args.size() == 2 && left.args[1].isConstant()) {
@@ -1614,6 +2228,16 @@ bool WidthExpr::containsMax() const {
   return false;
 }
 
+bool WidthExpr::containsUnknown() const {
+  if (kind == Kind::Unknown)
+    return true;
+  for (const auto& arg : args) {
+    if (arg.containsUnknown())
+      return true;
+  }
+  return false;
+}
+
 std::optional<int64_t> WidthExpr::constantValue() const {
   switch (kind) {
     case Kind::Constant:
@@ -1676,7 +2300,8 @@ int precedence(WidthExpr::Kind kind) {
   }
 }
 
-std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight) {
+std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight,
+                       bool ternaryMax = false) {
   switch (expr.kind) {
     case WidthExpr::Kind::Unknown:
       return "?";
@@ -1685,11 +2310,25 @@ std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight
     case WidthExpr::Kind::Symbol:
       return expr.name;
     case WidthExpr::Kind::Max: {
+      if (ternaryMax) {
+        // A symbolic max emitted into a range must be a legal constant
+        // expression: fold the operands left-to-right into nested conditionals,
+        // e.g. max(a, b) -> ((a > b) ? a : b).
+        if (expr.args.empty())
+          return "?";
+        std::string result = printWidth(expr.args[0], 0, false, true);
+        for (size_t i = 1; i < expr.args.size(); ++i) {
+          const std::string next = printWidth(expr.args[i], 0, false, true);
+          result = "((" + result + " > " + next + ") ? " + result + " : " +
+                   next + ")";
+        }
+        return result;
+      }
       std::string result = "max(";
       for (size_t i = 0; i < expr.args.size(); ++i) {
         if (i)
           result += ", ";
-        result += printWidth(expr.args[i], 0, false);
+        result += printWidth(expr.args[i], 0, false, ternaryMax);
       }
       result += ")";
       return result;
@@ -1699,7 +2338,7 @@ std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight
       for (size_t i = 0; i < expr.args.size(); ++i) {
         if (i)
           result += ", ";
-        result += printWidth(expr.args[i], 0, false);
+        result += printWidth(expr.args[i], 0, false, ternaryMax);
       }
       result += ")";
       return result;
@@ -1735,9 +2374,9 @@ std::string printWidth(const WidthExpr& expr, int parentPrecedence, bool isRight
       }
       const int prec = precedence(expr.kind);
       std::string left =
-          printWidth(expr.args[0], prec, false);
+          printWidth(expr.args[0], prec, false, ternaryMax);
       std::string right =
-          printWidth(expr.args[1], prec, true);
+          printWidth(expr.args[1], prec, true, ternaryMax);
       std::string result = left + " " + op + " " + right;
       if (prec < parentPrecedence || (prec == parentPrecedence && isRight &&
                                       expr.kind != WidthExpr::Kind::Power))
@@ -1778,6 +2417,18 @@ WidthExpr inferWidth(const ExpressionSyntax& expr, const Scope& scope,
                      std::vector<Diagnostic>& diagnostics,
                      const WidthExpr* targetWidth) {
   EvalContext context{scope, &diagnostics};
+  return widthWithTarget(expr, context, targetWidth);
+}
+
+WidthExpr inferAssignmentWidth(const ExpressionSyntax& expr, const Scope& scope) {
+  EvalContext context{scope, nullptr, 0, true};
+  return widthWithTarget(expr, context, nullptr);
+}
+
+WidthExpr inferAssignmentWidth(const ExpressionSyntax& expr, const Scope& scope,
+                               std::vector<Diagnostic>& diagnostics,
+                               const WidthExpr* targetWidth) {
+  EvalContext context{scope, &diagnostics, 0, true};
   return widthWithTarget(expr, context, targetWidth);
 }
 
@@ -2232,14 +2883,12 @@ std::string declaredRangeText(const DataTypeSyntax& type, const Scope& scope) {
 }
 
 std::string widthRangeText(const WidthExpr& widthBits) {
-  if (widthBits.isUnknown())
-    return {};
-  if (widthBits.containsMax())
+  if (widthBits.isUnknown() || widthBits.containsUnknown())
     return {};
   if (widthBits.isConstant() && widthBits.value == 1)
     return {};
   WidthExpr msb = WidthExpr::sub(widthBits, WidthExpr::constant(1));
-  return msb.toString() + ":0";
+  return printWidth(msb, 0, false, true) + ":0";
 }
 
 namespace {
@@ -2823,13 +3472,14 @@ bool referencesParam(const WidthExpr& value, const ParamEnv& params) {
 
 namespace {
 
-void flattenMaxOperands(WidthExpr value, std::vector<WidthExpr>& operands) {
+void flattenMaxOperands(const WidthExpr& value,
+                        std::vector<WidthExpr>& operands) {
   if (value.kind == WidthExpr::Kind::Max) {
-    for (auto& arg : value.args)
-      flattenMaxOperands(std::move(arg), operands);
+    for (const auto& arg : value.args)
+      flattenMaxOperands(arg, operands);
     return;
   }
-  operands.push_back(std::move(value));
+  operands.push_back(value);
 }
 
 WidthExpr reduceMaxValue(const WidthExpr& value, const ParamEnv& params) {
@@ -2858,28 +3508,242 @@ WidthExpr reduceMaxValue(const WidthExpr& value, const ParamEnv& params) {
   }
 
   std::vector<WidthExpr> operands;
-  for (auto& arg : result.args)
-    flattenMaxOperands(std::move(arg), operands);
+  for (const auto& arg : result.args)
+    flattenMaxOperands(arg, operands);
   const WidthExpr* best = nullptr;
   int64_t bestValue = 0;
+  bool bestDependent = false;
   for (const auto& operand : operands) {
     const std::optional<int64_t> value =
         params.substitute(operand).constantValue();
     if (!value)
       return result;
-    if (!best || *value > bestValue ||
-        (*value == bestValue && referencesParam(operand, params))) {
+    const bool dependent = params.dependsOnOverride(operand);
+    if (!best) {
       best = &operand;
       bestValue = *value;
+      bestDependent = dependent;
+      continue;
+    }
+    // An override-dependent candidate must not be replaced by a concrete one:
+    // the override can make the parameterized branch wider (or narrower), so
+    // keep the parameterized spelling instead of a default-derived constant.
+    if (dependent != bestDependent) {
+      if (dependent) {
+        best = &operand;
+        bestValue = *value;
+        bestDependent = dependent;
+      }
+      continue;
+    }
+    if (dependent) {
+      // Two distinct override-dependent candidates cannot be ranked by their
+      // default-folded values; keep the original symbolic max.
+      if (operand != *best)
+        return result;
+      continue;
+    }
+    if (*value > bestValue) {
+      best = &operand;
+      bestValue = *value;
+      bestDependent = dependent;
+    }
+    else if (*value == bestValue && referencesParam(operand, params)) {
+      best = &operand;
+      bestValue = *value;
+      bestDependent = dependent;
     }
   }
   return best ? *best : result;
 }
 
+/// Spells @a value using the symbolic spellings recorded in @a env, selecting
+/// the widest Max operand with the same policy as reduceMaxValue(). Returns
+/// nullopt when a symbol has no spelling (fail closed).
+std::optional<WidthExpr> spellExprForEnv(const WidthExpr& value,
+                                         const ParamEnv& env, int depth) {
+  constexpr int MaxSpellDepth = 32;
+  if (depth > MaxSpellDepth)
+    return std::nullopt;
+  if (value.kind == WidthExpr::Kind::Constant ||
+      value.kind == WidthExpr::Kind::Unknown)
+    return value;
+  if (value.kind == WidthExpr::Kind::Symbol) {
+    const WidthExpr* spelling = env.findSpelling(value.name);
+    if (!spelling)
+      return std::nullopt;
+    if (*spelling == value)
+      return value;
+    return spellExprForEnv(*spelling, env, depth + 1);
+  }
+  if (value.kind == WidthExpr::Kind::Max) {
+    std::vector<WidthExpr> operands;
+    flattenMaxOperands(value, operands);
+    // When two distinct override-dependent operands cannot be ranked, keep the
+    // canonical max over every spelled operand instead of failing closed. This
+    // replaces a genvar with its iteration spelling while parameters stay
+    // symbolic, so the emitted ternary range is legal at module scope.
+    const auto spellAllOperands = [&]() -> std::optional<WidthExpr> {
+      std::optional<WidthExpr> spelled;
+      for (const auto& operand : operands) {
+        std::optional<WidthExpr> item = spellExprForEnv(operand, env, depth + 1);
+        if (!item)
+          return std::nullopt;
+        if (!spelled)
+          spelled = std::move(*item);
+        else
+          spelled = WidthExpr::max(std::move(*spelled), std::move(*item));
+      }
+      return spelled;
+    };
+    const WidthExpr* best = nullptr;
+    int64_t bestValue = 0;
+    bool bestDependent = false;
+    for (const auto& operand : operands) {
+      const std::optional<int64_t> numeric =
+          env.substitute(operand).constantValue();
+      if (!numeric)
+        return std::nullopt;
+      const bool dependent = env.dependsOnOverride(operand);
+      if (!best) {
+        best = &operand;
+        bestValue = *numeric;
+        bestDependent = dependent;
+        continue;
+      }
+      // Keep the override-dependent operand over a concrete default, matching
+      // reduceMaxValue() and joinWidth().
+      if (dependent != bestDependent) {
+        if (dependent) {
+          best = &operand;
+          bestValue = *numeric;
+          bestDependent = dependent;
+        }
+        continue;
+      }
+      if (dependent) {
+        // Two distinct override-dependent candidates cannot be ranked by their
+        // default-folded values; keep the canonical max of their symbolic
+        // spellings instead of selecting a default-derived winner.
+        if (operand != *best)
+          return spellAllOperands();
+        continue;
+      }
+      if (*numeric > bestValue) {
+        best = &operand;
+        bestValue = *numeric;
+        bestDependent = dependent;
+      }
+      else if (*numeric == bestValue && referencesParam(operand, env)) {
+        best = &operand;
+        bestValue = *numeric;
+        bestDependent = dependent;
+      }
+    }
+    if (!best)
+      return std::nullopt;
+    return spellExprForEnv(*best, env, depth + 1);
+  }
+  if (value.args.empty())
+    return value;
+  std::vector<WidthExpr> args;
+  args.reserve(value.args.size());
+  for (const auto& arg : value.args) {
+    std::optional<WidthExpr> spelled = spellExprForEnv(arg, env, depth + 1);
+    if (!spelled)
+      return std::nullopt;
+    args.push_back(std::move(*spelled));
+  }
+  switch (value.kind) {
+    case WidthExpr::Kind::Add:
+    case WidthExpr::Kind::Sub:
+    case WidthExpr::Kind::Mul:
+    case WidthExpr::Kind::Div:
+    case WidthExpr::Kind::Mod:
+    case WidthExpr::Kind::Power:
+      if (args.size() == 2)
+        return WidthExpr::binary(value.kind, std::move(args[0]),
+                                 std::move(args[1]));
+      break;
+    case WidthExpr::Kind::Function:
+      return WidthExpr::function(value.name, std::move(args));
+    default:
+      break;
+  }
+  WidthExpr result = value;
+  result.args = std::move(args);
+  return result;
+}
+
 } // namespace
 
-WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params) {
-  return reduceMaxValue(value, params);
+namespace {
+
+/// Width placeholder for a genvar-bearing expression that has no spelling.
+///
+/// `WidthExpr::max` treats Unknown as the bottom element and drops it, so the
+/// poison node is built explicitly: the result still carries the symbolic
+/// width for diagnostics, contains an Unknown so `widthRangeText` returns an
+/// empty range, and can never be emitted with a genvar name.
+WidthExpr unresolvedGenvarWidth(const WidthExpr& reduced) {
+  if (reduced.isUnknown() || reduced.containsUnknown())
+    return reduced;
+  WidthExpr result;
+  result.kind = WidthExpr::Kind::Max;
+  result.args.push_back(reduced);
+  result.args.push_back(WidthExpr::unknown());
+  return result;
+}
+
+} // namespace
+
+WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params,
+                              const GenvarEnvs* genvarEnvs) {
+  const WidthExpr reduced = reduceMaxValue(value, params);
+  bool hasGenvar = params.dependsOnGenvar(reduced);
+  if (!hasGenvar && genvarEnvs) {
+    for (const ParamEnv& env : *genvarEnvs) {
+      if (env.dependsOnGenvar(reduced)) {
+        hasGenvar = true;
+        break;
+      }
+    }
+  }
+  const auto failClosed = [&]() {
+    return hasGenvar ? unresolvedGenvarWidth(reduced) : reduced;
+  };
+  if (!reduced.containsMax() && !hasGenvar)
+    return reduced;
+  if (!genvarEnvs || genvarEnvs->empty())
+    return failClosed();
+
+  std::optional<int64_t> best;
+  const ParamEnv* bestEnv = nullptr;
+  for (const ParamEnv& env : *genvarEnvs) {
+    // Substitute the iteration's genvar and parameter bindings before
+    // reducing: reduceMaxValue keeps the unsubstituted spelling on ties, so a
+    // single iteration would otherwise never yield a constant.
+    const WidthExpr candidate = reduceMaxValue(env.substitute(value), env);
+    const std::optional<int64_t> bits = candidate.constantValue();
+    if (!bits)
+      return failClosed();
+    if (!best || *bits > *best) {
+      best = *bits;
+      bestEnv = &env;
+    }
+  }
+  if (!bestEnv)
+    return failClosed();
+  // Keep the selected iteration's symbolic spelling instead of freezing a
+  // default-derived constant. A spelled max still reaches widthRangeText as a
+  // constant ternary; only unknown nodes have no range representation. If no
+  // spelling can be formed (an unbound or unsupported loop header, or a
+  // genvar with no iteration environments), fail closed with an unknown node:
+  // a width range must never contain a genvar name.
+  if (std::optional<WidthExpr> spelled = spellExprForEnv(value, *bestEnv, 0);
+      spelled && !spelled->containsUnknown() && !spelled->isUnknown())
+    return std::move(*spelled);
+  return failClosed();
 }
 
 } // namespace mhdlc::infer

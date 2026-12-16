@@ -101,7 +101,8 @@ struct GeneratePlan {
 /// `mhdl::infer.generate-too-many-iterations` and yields no values. Zero-trip
 /// loops yield no values and no diagnostic.
 GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
-                          std::vector<Diagnostic>& diagnostics);
+                          std::vector<Diagnostic>& diagnostics,
+                          const ParamEnv* foldedParams = nullptr);
 
 /// One member of an active generate construct that task A3 cannot lower.
 struct GenerateGap {

@@ -1125,9 +1125,10 @@ std::string lowerModule(const slang::syntax::MetaHDLModuleSyntax& unit,
           throw LowerError(Diagnostic{
               "mhdl::lower.instance-array",
               "instance array '" + instanceNames[*index] +
-                  "' uses MetaHDL connection rules or implicit defaults; "
-                  "expand it into scalar instances or use explicit "
-                  ".port(actual) connections",
+                  "' uses non-explicit connection forms (rules, ordered, "
+                  "implicit named, wildcard, or omitted ports); expand it "
+                  "into scalar instances or use explicit .port(actual) "
+                  "connections",
               member->getFirstToken().location()});
         }
       }

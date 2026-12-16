@@ -12,3 +12,7 @@ __pycache__/
 /docs/user_manual/org/metahdl_doc.pdf
 /docs/user_manual/org/metahdl_doc.tex.bak
 /docs/user_manual/org/notes
+
+# Planning and design artifacts are kept local, not in the repository
+/docs/plans/
+/docs/specs/

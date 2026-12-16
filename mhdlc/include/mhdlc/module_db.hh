@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -74,6 +75,13 @@ struct IbTypeInfo {
   /// unpacked struct/union (invalid SystemVerilog; consumers fail closed).
   bool packedSelectorsOnUnpacked = false;
 };
+
+/// Package-scoped typedef metadata from one MetaHDL compilation unit, keyed by
+/// package name then typedef name. Types stay package-keyed so callers decide
+/// whether an import makes them visible; they are never merged into the global
+/// unqualified ModuleDB table.
+using PackageTypes =
+    std::map<std::string, std::map<std::string, IbTypeInfo>>;
 
 struct ParamInfo {
   std::string name;
@@ -169,6 +177,9 @@ struct PortInfo {
   /// True when the port declaration applied packed dimensions/selectors to an
   /// unpacked struct/union type (invalid SystemVerilog; fail closed).
   bool packedSelectorsOnUnpacked = false;
+  /// True when the port declaration provides a default actual value
+  /// (`input logic [7:0] b = 8'hA5`).
+  bool hasDefaultValue = false;
   /// Unpacked/declarator range inner text after the port name, without the
   /// outer brackets: `P_TLPEL_COUNT_PER_Q-1:0`, `N:0`. Multiple simple
   /// dimensions are joined by `][` (`3:0][7:0`), the same convention as
@@ -226,6 +237,17 @@ public:
   /// merged from module interfaces. No module entry is created.
   void addInterfaces(const std::vector<IbInterfaceInfo>& interfaces);
 
+  /// Records package names parsed from SystemVerilog sources.
+  void addPackages(const std::vector<std::string>& packages);
+
+  /// Merges package-scoped typedefs parsed from a source that may contain no
+  /// module (a package-only SystemVerilog file). Conflicting definitions make
+  /// the type ambiguous, matching metadata merged from module interfaces.
+  void addTypes(const std::vector<IbTypeInfo>& types);
+
+  /// True when @a package was parsed from a loaded SystemVerilog source.
+  bool hasPackage(std::string_view package) const;
+
   /// Looks up typedef / interface metadata merged from every module whose
   /// interface was parsed or added so far.
   const IbTypeInfo* findType(std::string_view name) const;
@@ -238,6 +260,7 @@ public:
 
 private:
   void mergeMetadata(const ModuleInterface& iface);
+  void mergeType(const IbTypeInfo& type);
   void mergeInterface(const IbInterfaceInfo& ifaceDef);
 
   class InputResolver& resolver_;
@@ -251,6 +274,7 @@ private:
   std::unordered_set<std::string> ambiguousQualifiedTypes_;
   std::unordered_map<std::string, IbInterfaceInfo> interfaces_;
   std::unordered_set<std::string> ambiguousInterfaces_;
+  std::unordered_set<std::string> packages_;
   size_t parseCount_ = 0;
 };
 

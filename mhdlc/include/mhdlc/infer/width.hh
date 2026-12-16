@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -67,9 +68,14 @@ struct WidthExpr {
   /// or unknown expressions.
   std::optional<int64_t> constantValue() const;
 
-  /// True when the expression contains a Max join. Such a width has no
-  /// SystemVerilog range representation, so it must never reach port text.
+  /// True when the expression contains a Max join. A symbolic max can be
+  /// emitted as a constant ternary range, so this only describes the tree.
   bool containsMax() const;
+
+  /// True when the expression contains an Unknown node anywhere in the tree.
+  /// Such a width has no SystemVerilog range representation and must never
+  /// reach port text.
+  bool containsUnknown() const;
 
   /// Deterministic canonical text (spaces around binary operators, minimal
   /// parentheses).
@@ -81,13 +87,18 @@ struct WidthExpr {
 struct ResolvedInstance;
 class ParamEnv;
 
+/// One concrete iteration environment per generate-loop iteration, used to
+/// fold widths containing genvar references.
+using GenvarEnvs = std::vector<ParamEnv>;
+
 /// Joins two width candidates into the least upper bound of the inference
 /// lattice. Unknown is the bottom element; two distinct constants join to the
 /// larger one; symbolic values dominate concrete ones, and two distinct
 /// symbolic values join to a canonical `max`. Joining an already joined width
 /// is a structural no-op, so a fixed point terminates.
 WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
-                    const ParamEnv* params = nullptr);
+                    const ParamEnv* params = nullptr,
+                    const GenvarEnvs* genvarEnvs = nullptr);
 
 /// True when @a value references a name bound by @a params.
 bool referencesParam(const WidthExpr& value, const ParamEnv& params);
@@ -95,8 +106,11 @@ bool referencesParam(const WidthExpr& value, const ParamEnv& params);
 /// Replaces every Max node whose operands have numeric values under @a params
 /// with the operand carrying the largest value. Ties prefer the operand that
 /// references a bound parameter, preserving auto-parameterization. Max nodes
-/// that cannot be evaluated stay in place.
-WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params);
+/// that cannot be evaluated stay in place. When @a genvarEnvs is non-empty,
+/// each environment supplies one concrete generate-loop iteration, so a Max
+/// containing genvars folds to the widest iteration value.
+WidthExpr reduceMaxWithParams(const WidthExpr& value, const ParamEnv& params,
+                              const GenvarEnvs* genvarEnvs = nullptr);
 
 /// One width constraint contributed by an assignment or an instance port.
 ///
@@ -170,7 +184,10 @@ WidthExpr declarationWidth(const DeclIR& decl, const Scope& scope,
 std::vector<WidthConstraint> instanceWidthConstraints(
     const std::vector<ResolvedInstance>& instances,
     const std::vector<ParamEnv>& instanceEnvs, const Scope& scope,
-    std::vector<Diagnostic>& diagnostics);
+    std::vector<Diagnostic>& diagnostics,
+    const std::function<std::optional<int64_t>(
+        const slang::syntax::ExpressionSyntax&, const ParamEnv&)>&
+        constantCallEvaluator = {});
 
 /// Evaluates @a expr as a symbolic integer value.
 ///
@@ -189,6 +206,19 @@ WidthExpr inferWidth(const slang::syntax::ExpressionSyntax& expr, const Scope& s
 WidthExpr inferWidth(const slang::syntax::ExpressionSyntax& expr, const Scope& scope,
                      std::vector<Diagnostic>& diagnostics,
                      const WidthExpr* targetWidth);
+
+/// Width of an assignment right-hand side.
+///
+/// Context-determined operators (`+`, bitwise `&|^`, `?:`) let the other
+/// operand supply the width, so an unsized literal does not inject its default
+/// 32-bit candidate when another operand is present. An expression made only
+/// of unsized literals keeps the legacy 32-bit width.
+WidthExpr inferAssignmentWidth(const slang::syntax::ExpressionSyntax& expr,
+                               const Scope& scope);
+WidthExpr inferAssignmentWidth(const slang::syntax::ExpressionSyntax& expr,
+                               const Scope& scope,
+                               std::vector<Diagnostic>& diagnostics,
+                               const WidthExpr* targetWidth = nullptr);
 
 /// Bit width of a packed dimension (e.g. `[W-1:0]` -> W, `[7 -: 4]` -> 4).
 WidthExpr dimensionWidth(const slang::syntax::VariableDimensionSyntax& dimension,
@@ -285,7 +315,9 @@ std::string inlineTypeIdentity(const slang::syntax::SyntaxNode& node);
 bool isUnsupportedDeclType(const slang::syntax::DataTypeSyntax& type);
 
 /// Canonical range text (without brackets) for a width in bits: 8 -> "7:0",
-/// 1 -> "" (scalar), a symbolic W -> "W - 1:0". Unknown -> empty.
+/// 1 -> "" (scalar), a symbolic W -> "W - 1:0". A symbolic max is spelled as a
+/// constant ternary such as `((P > Q) ? P : Q) - 1:0`. Unknown or a tree
+/// containing an unknown node -> empty.
 std::string widthRangeText(const WidthExpr& widthBits);
 
 /// Bit width of a declaration's packed dimension list, e.g. `[2:0]` -> 3 and

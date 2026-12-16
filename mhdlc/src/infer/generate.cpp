@@ -1,6 +1,7 @@
 #include "mhdlc/infer/generate.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -19,6 +20,7 @@
 #include "mhdlc/infer/params.hh"
 #include "mhdlc/infer/width.hh"
 #include "slang/syntax/AllSyntax.h"
+#include "slang/syntax/SyntaxPrinter.h"
 
 namespace mhdlc::infer {
 GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
@@ -217,6 +219,12 @@ public:
     return lookup ? lookup->findType(name, package) : nullptr;
   }
 
+  std::optional<int64_t> evaluateConstantCall(
+      const ExpressionSyntax& expr) const override {
+    const Scope::WidthLookup* lookup = scope_.widthLookup();
+    return lookup ? lookup->evaluateConstantCall(expr) : std::nullopt;
+  }
+
 private:
   const Scope& scope_;
   const ParamEnv* foldedParams_ = nullptr;
@@ -231,8 +239,10 @@ class GenerateWidthLookup final : public Scope::WidthLookup {
 public:
   GenerateWidthLookup(const std::map<std::string, WidthExpr>& widths,
                       const std::map<std::string, WidthExpr>& params,
-                      const Scope::WidthLookup* parent) :
-      widths_(widths), params_(params), parent_(parent) {}
+                      const Scope::WidthLookup* parent,
+                      const std::vector<ParamEnv>* genvarEnvs) :
+      widths_(widths), params_(params), parent_(parent),
+      genvarEnvs_(genvarEnvs) {}
 
   const WidthExpr* findSignalWidth(std::string_view name) const override {
     auto it = widths_.find(std::string(name));
@@ -272,10 +282,25 @@ public:
     return parent_ ? parent_->findInterfaceDefinition(type) : nullptr;
   }
 
+  std::optional<int64_t> evaluateConstantCall(
+      const ExpressionSyntax& expr) const override {
+    return parent_ ? parent_->evaluateConstantCall(expr) : std::nullopt;
+  }
+
+  bool expressionDependsOnOverride(
+      const ExpressionSyntax& expr) const override {
+    return parent_ && parent_->expressionDependsOnOverride(expr);
+  }
+
+  const std::vector<ParamEnv>* findGenvarEnvironments() const override {
+    return genvarEnvs_;
+  }
+
 private:
   const std::map<std::string, WidthExpr>& widths_;
   const std::map<std::string, WidthExpr>& params_;
   const Scope::WidthLookup* parent_ = nullptr;
+  const std::vector<ParamEnv>* genvarEnvs_ = nullptr;
 };
 
 bool proceduralBlockKind(BlockIR::Kind kind) {
@@ -343,23 +368,74 @@ std::string lvalueBaseName(const ExpressionSyntax& expr) {
   }
 }
 
+std::string generateConstructText(GenerateKind kind) {
+  switch (kind) {
+    case GenerateKind::If:
+      return "if generate";
+    case GenerateKind::Case:
+      return "case generate";
+    case GenerateKind::Loop:
+      return "for generate";
+    case GenerateKind::Region:
+      break;
+  }
+  return "generate";
+}
+
+std::string expressionSourceText(const ExpressionSyntax& expr) {
+  slang::syntax::SyntaxPrinter printer;
+  printer.setIncludeComments(false);
+  printer.setSquashNewlines(false);
+  printer.printExcludingLeadingComments(expr);
+  const std::string text = printer.str();
+  // Diagnostic messages are classified per log line, so the expression text
+  // must stay on one line: collapse every whitespace run to a single space and
+  // trim the ends.
+  std::string result;
+  result.reserve(text.size());
+  bool pendingSpace = false;
+  for (const char ch : text) {
+    if (std::isspace(static_cast<unsigned char>(ch))) {
+      pendingSpace = !result.empty();
+      continue;
+    }
+    if (pendingSpace) {
+      result += ' ';
+      pendingSpace = false;
+    }
+    result += ch;
+  }
+  return result;
+}
+
 /// A generated loop is emitted verbatim with its own block scope. Local names
 /// keep their source spelling, so no `_<genvar>` naming convention is checked
 /// or enforced here.
 void reportUnresolvedBound(const GenerateNodeIR& node, const ExpressionSyntax* expr,
                            std::string_view what,
-                           std::vector<Diagnostic>& diagnostics) {
+                           std::vector<Diagnostic>& diagnostics,
+                           const WidthExpr* evaluated = nullptr) {
   const slang::SourceLocation location =
       expr ? expr->getFirstToken().location()
            : (node.syntax ? node.syntax->getFirstToken().location()
                           : slang::SourceLocation());
+  std::string message = generateConstructText(node.kind);
+  if (!node.genvarName.empty())
+    message += " genvar '" + node.genvarName + "'";
+  std::string source = expr ? expressionSourceText(*expr) : std::string();
+  if (source.empty())
+    source = "<missing>";
+  const std::string evaluatedText =
+      evaluated && !evaluated->isUnknown() ? evaluated->toString() : "unknown";
+  message += ": " + std::string(what) + " '" + source +
+             "' is unresolved (evaluated: " + evaluatedText + "); expected ";
+  if (evaluated && evaluated->isConstant())
+    message += "a non-zero constant integer expression";
+  else
+    message += "a constant integer expression";
+  message += "; the generate construct cannot be inferred";
   diagnostics.push_back(Diagnostic::error(
-      "mhdl::infer.generate-bounds-unresolved",
-      "generate loop genvar '" + node.genvarName + "' has a " +
-          std::string(what) +
-          " that is not a constant integer expression; the loop cannot be "
-          "inferred",
-      location));
+      "mhdl::infer.generate-bounds-unresolved", std::move(message), location));
 }
 
 /// Solves the local width table of one iteration over the constraints it
@@ -368,7 +444,13 @@ void reportUnresolvedBound(const GenerateNodeIR& node, const ExpressionSyntax* e
 /// local width table.
 void solveLocalWidths(GenerateIterationScope& state,
                       const std::vector<WidthConstraint>& constraints, size_t begin,
-                      size_t end, std::vector<Diagnostic>& diagnostics) {
+                      size_t end, const ParamEnv& joinParams,
+                      std::vector<Diagnostic>& diagnostics) {
+  // Local declarations are emitted inside the generate loop, so a genvar in a
+  // local width stays in scope and must retain its symbolic spelling. The
+  // genvar-free guard applies to module-level ranges joined outside the loop.
+  ParamEnv localJoinParams = joinParams;
+  localJoinParams.clearGenvars();
   std::set<std::string> reportedConflicts;
   std::vector<Diagnostic> roundDiagnostics;
   for (int round = 0; round < 16; ++round) {
@@ -398,7 +480,8 @@ void solveLocalWidths(GenerateIterationScope& state,
             }
           }
         }
-        return inferWidth(*constraint.rhs, scope, roundDiagnostics, targetWidth);
+        return inferAssignmentWidth(*constraint.rhs, scope, roundDiagnostics,
+                                    targetWidth);
       }();
       if (rhs.isUnknown())
         continue;
@@ -436,7 +519,7 @@ void solveLocalWidths(GenerateIterationScope& state,
           }
           continue;
         }
-        WidthExpr joined = joinWidth(it->second, rhs);
+        WidthExpr joined = joinWidth(it->second, rhs, &localJoinParams);
         if (!(joined == it->second)) {
           it->second = std::move(joined);
           changed = true;
@@ -569,9 +652,178 @@ std::pair<size_t, size_t> generateConstructOrderRange(
 
 void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    const Scope& parentScope, const ParamEnv& parentParams,
+                   const ParamEnv& parentConstantParams,
                    GenerateInferenceContext& context,
                    std::vector<InferredGenerate>& out, bool forced,
                    size_t constructOrder, size_t constructEnd);
+
+/// Derives the symbolic spelling of one constant-loop iteration's genvar.
+///
+/// For the standard `for (gv = start; gv < N; gv = gv + step)` loop the last
+/// iteration spells as `N - 1` so a width such as `gv * W + W` keeps its
+/// parameterization (`N * W`) instead of freezing the default count. Returns
+/// nullopt when the header cannot be spelled safely; callers fail closed.
+std::optional<WidthExpr> deriveGenvarSpelling(
+    const GenerateNodeIR& node, const Scope& parentScope,
+    size_t iterationIndex, size_t iterationCount, int64_t iterationValue) {
+  if (node.kind != GenerateKind::Loop || !node.initExpr || !node.stopExpr ||
+      !node.stepExpr || iterationCount == 0 ||
+      iterationIndex >= iterationCount)
+    return std::nullopt;
+  auto strip = [](const ExpressionSyntax& expr) -> const ExpressionSyntax& {
+    const ExpressionSyntax* current = &expr;
+    while (current->kind == SyntaxKind::ParenthesizedExpression)
+      current = current->as<ParenthesizedExpressionSyntax>().expression;
+    return *current;
+  };
+  const auto isGenvar = [&](const ExpressionSyntax& expr) {
+    const ExpressionSyntax& stripped = strip(expr);
+    return stripped.kind == SyntaxKind::IdentifierName &&
+           stripped.as<IdentifierNameSyntax>().identifier.valueText() ==
+               node.genvarName;
+  };
+  Scope symbolicScope(&parentScope);
+  const auto evaluate = [&](const ExpressionSyntax& expr) {
+    return evalConstant(expr, symbolicScope);
+  };
+
+  const WidthExpr init = evaluate(*node.initExpr);
+  if (init.isUnknown())
+    return std::nullopt;
+
+  const ExpressionSyntax& condition = strip(*node.stopExpr);
+  if (!BinaryExpressionSyntax::isKind(condition.kind))
+    return std::nullopt;
+  const auto& compare = condition.as<BinaryExpressionSyntax>();
+  const bool leftGenvar = isGenvar(*compare.left);
+  const bool rightGenvar = isGenvar(*compare.right);
+  if (leftGenvar == rightGenvar)
+    return std::nullopt;
+  const ExpressionSyntax& boundExpr =
+      leftGenvar ? *compare.right : *compare.left;
+  const WidthExpr bound = evaluate(boundExpr);
+  if (bound.isUnknown())
+    return std::nullopt;
+
+  enum class Op { Lt, Le, Gt, Ge, Ne, Other };
+  Op op = Op::Other;
+  auto decode = [&](SyntaxKind kind, bool flip) -> Op {
+    switch (kind) {
+      case SyntaxKind::LessThanExpression:
+        return flip ? Op::Gt : Op::Lt;
+      case SyntaxKind::LessThanEqualExpression:
+        return flip ? Op::Ge : Op::Le;
+      case SyntaxKind::GreaterThanExpression:
+        return flip ? Op::Lt : Op::Gt;
+      case SyntaxKind::GreaterThanEqualExpression:
+        return flip ? Op::Le : Op::Ge;
+      case SyntaxKind::InequalityExpression:
+        return Op::Ne;
+      default:
+        return Op::Other;
+    }
+  };
+  op = decode(condition.kind, !leftGenvar);
+
+  std::optional<int64_t> stride;
+  const ExpressionSyntax& step = strip(*node.stepExpr);
+  switch (step.kind) {
+    case SyntaxKind::PostincrementExpression:
+    case SyntaxKind::PostdecrementExpression: {
+      auto& postfix = step.as<PostfixUnaryExpressionSyntax>();
+      if (!isGenvar(*postfix.operand))
+        return std::nullopt;
+      stride = step.kind == SyntaxKind::PostincrementExpression ? 1 : -1;
+      break;
+    }
+    case SyntaxKind::UnaryPreincrementExpression:
+    case SyntaxKind::UnaryPredecrementExpression: {
+      auto& prefix = step.as<PrefixUnaryExpressionSyntax>();
+      if (!isGenvar(*prefix.operand))
+        return std::nullopt;
+      stride =
+          step.kind == SyntaxKind::UnaryPreincrementExpression ? 1 : -1;
+      break;
+    }
+    case SyntaxKind::AddAssignmentExpression:
+    case SyntaxKind::SubtractAssignmentExpression: {
+      auto& binary = step.as<BinaryExpressionSyntax>();
+      if (!isGenvar(*binary.left))
+        return std::nullopt;
+      const WidthExpr amount = evaluate(*binary.right);
+      if (!amount.isConstant())
+        return std::nullopt;
+      stride = step.kind == SyntaxKind::AddAssignmentExpression
+                   ? amount.value
+                   : -amount.value;
+      break;
+    }
+    case SyntaxKind::AssignmentExpression: {
+      auto& assignment = step.as<BinaryExpressionSyntax>();
+      if (!isGenvar(*assignment.left))
+        return std::nullopt;
+      const ExpressionSyntax& rhs = strip(*assignment.right);
+      if (rhs.kind != SyntaxKind::AddExpression &&
+          rhs.kind != SyntaxKind::SubtractExpression)
+        return std::nullopt;
+      const auto& binary = rhs.as<BinaryExpressionSyntax>();
+      const bool left = isGenvar(*binary.left);
+      const bool right = isGenvar(*binary.right);
+      if (left == right)
+        return std::nullopt;
+      if (!left && rhs.kind == SyntaxKind::SubtractExpression)
+        return std::nullopt;
+      const ExpressionSyntax& amountExpr = left ? *binary.right : *binary.left;
+      const WidthExpr amount = evaluate(amountExpr);
+      if (!amount.isConstant())
+        return std::nullopt;
+      stride = (rhs.kind == SyntaxKind::AddExpression ? 1 : -1) * amount.value;
+      break;
+    }
+    default:
+      return std::nullopt;
+  }
+  if (!stride || *stride == 0)
+    return std::nullopt;
+
+  // A fully constant header needs no parameterization: this iteration's
+  // concrete value is its spelling.
+  if (init.isConstant() && bound.isConstant())
+    return WidthExpr::constant(iterationValue);
+
+  const bool lastIteration = iterationIndex + 1 == iterationCount;
+  if (lastIteration && !bound.isConstant()) {
+    const WidthExpr one = WidthExpr::constant(1);
+    const bool ascending = *stride == 1;
+    const bool descending = *stride == -1;
+    if (op == Op::Ne) {
+      // `gv != bound` stops when the iteration reaches the bound exactly, so
+      // the last iteration is `bound - stride`. A parameterized stride is
+      // rejected above (evaluate() is not constant), keeping this concrete.
+      return *stride > 0
+                 ? WidthExpr::sub(bound, WidthExpr::constant(*stride))
+                 : WidthExpr::add(bound, WidthExpr::constant(-*stride));
+    }
+    if (ascending && op == Op::Lt)
+      return WidthExpr::sub(bound, one);
+    if (ascending && op == Op::Le)
+      return bound;
+    if (descending && op == Op::Gt)
+      return WidthExpr::add(bound, one);
+    if (descending && op == Op::Ge)
+      return bound;
+    return std::nullopt;
+  }
+
+  // Other iterations are `start + k * step`. The loop bound is symbolic for a
+  // parameterized loop, so the final iteration above must come from the bound.
+  if (lastIteration && bound.isConstant())
+    return WidthExpr::constant(iterationValue);
+  const WidthExpr offset = WidthExpr::mul(
+      WidthExpr::constant(static_cast<int64_t>(iterationIndex)),
+      WidthExpr::constant(*stride));
+  return WidthExpr::add(init, offset);
+}
 
 /// Builds and infers one loop iteration or one selected if/case branch.
 ///
@@ -583,6 +835,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
                 size_t iteration, int64_t value, const WidthExpr& genvarValue,
                 const GenerateSubst& subst, bool bindGenvar,
                 const Scope& parentScope, const ParamEnv& parentParams,
+                const ParamEnv& parentConstantParams,
                 GenerateInferenceContext& context,
                 std::vector<InferredGenerate>& out,
                 size_t constructOrder, size_t constructEnd) {
@@ -599,12 +852,15 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     state->paramValues[node.genvarName] = genvarValue;
   }
   state->lookup = std::make_unique<GenerateWidthLookup>(
-      state->widths, state->paramValues, parentScope.widthLookup());
+      state->widths, state->paramValues, parentScope.widthLookup(),
+      &state->genvarEnvs);
   state->scope->setWidthLookup(state->lookup.get());
 
   ParamEnv localParams = parentParams;
-  if (bindGenvar)
+  if (bindGenvar) {
     localParams.bind(node.genvarName, genvarValue);
+    localParams.markGenvar(node.genvarName);
+  }
 
   // Local parameters are constants visible in this iteration only.
   for (const ParamIR& param : branch.params) {
@@ -615,6 +871,139 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
       paramValue = evalConstant(*param.defaultValue, *state->scope);
     state->paramValues[param.name] = paramValue;
     localParams.bind(param.name, paramValue);
+  }
+
+  // Width joins compare folded module parameter defaults plus the iteration's
+  // genvar/localparam bindings. The symbolic spelling above is still what gets
+  // emitted, so a parameterized width survives a generate loop.
+  ParamEnv joinParams = parentConstantParams;
+  for (const auto& [name, value] : state->paramValues)
+    joinParams.bind(name, value);
+  if (bindGenvar)
+    joinParams.markGenvar(node.genvarName);
+
+  // One environment per concrete iteration of this loop, composed with every
+  // enclosing loop's environments. A width join then evaluates genvar-bearing
+  // Max expressions under each iteration and keeps the widest value. The
+  // lookup holds a pointer to this vector, so fill it in place. Exceeding the
+  // iteration cap leaves it empty so the width stays symbolic instead of
+  // expanding combinatorially.
+  {
+    std::vector<int64_t> iterations;
+    if (bindGenvar && node.kind == GenerateKind::Loop &&
+        plan.mode == GeneratePlan::Mode::ConstLoop && !plan.values.empty()) {
+      iterations = plan.values;
+    }
+    else if (bindGenvar && node.kind == GenerateKind::Loop) {
+      std::vector<Diagnostic> scratch;
+      GeneratePlan folded = planGenerateImpl(node, parentScope, scratch,
+                                             &context.constantParams);
+      if (folded.mode == GeneratePlan::Mode::ConstLoop && !folded.symbolic)
+        iterations = std::move(folded.values);
+    }
+
+    const std::vector<ParamEnv>* parentGenvarEnvs = nullptr;
+    if (const auto* parentLookup = parentScope.widthLookup())
+      parentGenvarEnvs = parentLookup->findGenvarEnvironments();
+
+    const auto applyScopeSpellings =
+        [&](ParamEnv& env, const std::optional<WidthExpr>& genvarSpelling) {
+          for (const auto& [name, spelling] : context.constantParams.spellings())
+            env.bindSpelling(name, spelling);
+          if (bindGenvar) {
+            if (genvarSpelling)
+              env.bindSpelling(node.genvarName, *genvarSpelling);
+            env.markGenvar(node.genvarName);
+          }
+          for (const ParamIR& param : branch.params) {
+            const auto it = state->paramValues.find(param.name);
+            if (it != state->paramValues.end() && !it->second.isUnknown())
+              env.bindSpelling(param.name, it->second);
+          }
+        };
+
+    bool exceeded = false;
+    if (iterations.empty()) {
+      // A non-loop scope or a symbolic loop inside an enclosing concrete loop
+      // inherits every parent iteration environment, so widths depending on an
+      // outer genvar can still be folded. Bounded by the iteration cap; an
+      // overflow clears the table so inference fails closed symbolically.
+      if (parentGenvarEnvs) {
+        for (const ParamEnv& parentEnv : *parentGenvarEnvs) {
+          if (state->genvarEnvs.size() >= kMaxGenerateIterations) {
+            exceeded = true;
+            break;
+          }
+          ParamEnv env = parentEnv;
+          for (const ParamIR& param : branch.params) {
+            if (!param.defaultValue)
+              continue;
+            const std::optional<int64_t> value =
+                evaluateInterfaceIndexConstant(*param.defaultValue,
+                                               *state->scope, env);
+            if (value)
+              env.bind(param.name, WidthExpr::constant(*value));
+          }
+          applyScopeSpellings(env, std::nullopt);
+          state->genvarEnvs.push_back(std::move(env));
+        }
+      }
+    }
+    else {
+      for (size_t index = 0; index < iterations.size(); ++index) {
+        const int64_t iterationValue = iterations[index];
+        const std::optional<WidthExpr> genvarSpelling = deriveGenvarSpelling(
+            node, parentScope, index, iterations.size(), iterationValue);
+        if (parentGenvarEnvs && !parentGenvarEnvs->empty()) {
+          ParamEnv base = context.constantParams;
+          base.bind(node.genvarName, WidthExpr::constant(iterationValue));
+          base.markGenvar(node.genvarName);
+          for (const ParamEnv& parentEnv : *parentGenvarEnvs) {
+            if (state->genvarEnvs.size() >= kMaxGenerateIterations) {
+              exceeded = true;
+              break;
+            }
+            ParamEnv combined = parentEnv;
+            for (const auto& [name, value] : base.values())
+              combined.bind(name, value);
+            for (const ParamIR& param : branch.params) {
+              if (!param.defaultValue)
+                continue;
+              const std::optional<int64_t> value =
+                  evaluateInterfaceIndexConstant(*param.defaultValue,
+                                                 *state->scope, combined);
+              if (value)
+                combined.bind(param.name, WidthExpr::constant(*value));
+            }
+            applyScopeSpellings(combined, genvarSpelling);
+            state->genvarEnvs.push_back(std::move(combined));
+          }
+          if (exceeded)
+            break;
+        }
+        else {
+          if (state->genvarEnvs.size() >= kMaxGenerateIterations) {
+            exceeded = true;
+            break;
+          }
+          ParamEnv env = context.constantParams;
+          env.bind(node.genvarName, WidthExpr::constant(iterationValue));
+          for (const ParamIR& param : branch.params) {
+            if (!param.defaultValue)
+              continue;
+            const std::optional<int64_t> value =
+                evaluateInterfaceIndexConstant(*param.defaultValue,
+                                               *state->scope, env);
+            if (value)
+              env.bind(param.name, WidthExpr::constant(*value));
+          }
+          applyScopeSpellings(env, genvarSpelling);
+          state->genvarEnvs.push_back(std::move(env));
+        }
+      }
+    }
+    if (exceeded)
+      state->genvarEnvs.clear();
   }
 
   // Local declarations are signals of this iteration, never module ports.
@@ -765,8 +1154,9 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   instanceEnvs.reserve(resolved.size());
   for (const ResolvedInstance& instance : resolved) {
     if (instance.interface && instance.instance) {
-      instanceEnvs.push_back(buildInstanceEnv(*instance.interface, *instance.instance,
-                                              localParams, context.diagnostics));
+      instanceEnvs.push_back(buildInstanceEnv(
+          *instance.interface, *instance.instance, localParams,
+          context.diagnostics, context.constantCallEvaluator));
     }
     else {
       instanceEnvs.emplace_back();
@@ -822,6 +1212,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     for (const int64_t iterationValue : iterations) {
       ParamEnv env = context.constantParams;
       env.bind(node.genvarName, WidthExpr::constant(iterationValue));
+      env.markGenvar(node.genvarName);
       for (const ParamIR& param : branch.params) {
         if (!param.defaultValue)
           continue;
@@ -893,12 +1284,14 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
 
   {
     std::vector<WidthConstraint> instanceConstraints = instanceWidthConstraints(
-        resolved, instanceEnvs, localScope, context.diagnostics);
+        resolved, instanceEnvs, localScope, context.diagnostics,
+        context.constantCallEvaluator);
     for (auto& constraint : instanceConstraints)
       context.constraints.push_back(std::move(constraint));
   }
 
-  const TypeResult types = inferNetTypes(local.decls, resolved);
+  const TypeResult types =
+      inferNetTypes(local.decls, resolved, &context.module.decls);
   appendDiagnostics(context.diagnostics, types.diagnostics);
 
   // FSM blocks of this iteration create state registers, state constants and
@@ -948,7 +1341,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   const size_t constraintEnd = context.constraints.size();
 
   solveLocalWidths(*state, context.constraints, constraintBegin, constraintEnd,
-                   context.diagnostics);
+                   joinParams, context.diagnostics);
   // A local net with no width evidence keeps the legacy 1-bit default, exactly
   // like a module-level untyped nonport. Explicit declarations keep their
   // (possibly unresolved) declared width.
@@ -1045,7 +1438,10 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
       const void* site =
           index < graphNode.driverSites.size() ? graphNode.driverSites[index]
                                                : nullptr;
-      context.graph.addDriver(name, graphNode.drivers[index], site);
+      context.graph.addDriver(
+          name, graphNode.drivers[index], site,
+          index < graphNode.driverBits.size() ? graphNode.driverBits[index]
+                                              : std::vector<BitInterval>{});
     }
     for (const auto& sink : graphNode.sinks)
       context.graph.addSink(name, sink);
@@ -1194,8 +1590,9 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   // compose with this genvar and their bounds may use it.
   for (const GenerateMemberIR& member : branch.members) {
     if (member.node)
-      walkConstruct(*member.node, subst, localScope, localParams, context, out,
-                    /* forced */ true, constructOrder, constructEnd);
+      walkConstruct(*member.node, subst, localScope, localParams, joinParams,
+                    context, out, /* forced */ true, constructOrder,
+                    constructEnd);
   }
 }
 
@@ -1242,6 +1639,7 @@ void checkSymbolicBranchConsistency(
 
 void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    const Scope& parentScope, const ParamEnv& parentParams,
+                   const ParamEnv& parentConstantParams,
                    GenerateInferenceContext& context,
                    std::vector<InferredGenerate>& out, bool forced,
                    size_t constructOrder, size_t constructEnd) {
@@ -1256,8 +1654,8 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
         for (const GenerateMemberIR& member : branch.scope.members) {
           if (member.node)
             walkConstruct(*member.node, parentSubst, parentScope, parentParams,
-                          context, out, /* forced */ true, constructOrder,
-                          constructEnd);
+                          parentConstantParams, context, out,
+                          /* forced */ true, constructOrder, constructEnd);
         }
       }
       return;
@@ -1302,8 +1700,9 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
       inferScope(context.module, node, node.branches.front().scope, plan,
                  /* iteration */ 0, /* value */ 0,
                  WidthExpr::symbol(node.genvarName), subst,
-                 /* bindGenvar */ true, parentScope, parentParams, context,
-                 out, constructOrder, constructEnd);
+                 /* bindGenvar */ true, parentScope, parentParams,
+                 parentConstantParams, context, out, constructOrder,
+                 constructEnd);
       context.loopRepeats = savedRepeats;
       context.loopRepeatsExact = savedExact;
       return;
@@ -1311,7 +1710,8 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
     case GenerateKind::If:
     case GenerateKind::Case: {
       const GeneratePlan plan =
-          planGenerate(node, parentScope, context.diagnostics);
+          planGenerate(node, parentScope, context.diagnostics,
+                       &context.constantParams);
       if (plan.symbolic) {
         node.planned = true;
         node.symbolic = true;
@@ -1327,8 +1727,9 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
           inferScope(context.module, node, node.branches[index].scope,
                      branchPlan, /* iteration */ 0, /* value */ 0,
                      WidthExpr::unknown(), parentSubst,
-                     /* bindGenvar */ false, parentScope, parentParams, context,
-                     out, constructOrder, constructEnd);
+                     /* bindGenvar */ false, parentScope, parentParams,
+                     parentConstantParams, context, out, constructOrder,
+                     constructEnd);
         }
         context.loopRepeatsExact = savedExact;
         checkSymbolicBranchConsistency(node, out, begin, context.diagnostics);
@@ -1344,7 +1745,8 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
       inferScope(context.module, node, node.branches[plan.branch].scope, plan,
                  /* iteration */ 0, /* value */ 0, WidthExpr::unknown(),
                  parentSubst, /* bindGenvar */ false, parentScope, parentParams,
-                 context, out, constructOrder, constructEnd);
+                 parentConstantParams, context, out, constructOrder,
+                 constructEnd);
       return;
     }
   }
@@ -1511,15 +1913,31 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
                             diagnostics);
       return plan;
     }
-    PlanLookup lookup(scope, foldedParams);
-    Scope evaluator(&scope);
-    evaluator.setWidthLookup(&lookup);
-    const WidthExpr condition = evalConstant(*node.condition, evaluator);
+    // Keep a bare overridable parameter symbolic so the construct still emits
+    // with both branches; only fall back to the folded module defaults when
+    // the symbolic evaluation cannot produce a value (for example
+    // `PARAM == 1` or a localparam derived from a parameter default).
+    PlanLookup symbolicLookup(scope);
+    Scope symbolicEvaluator(&scope);
+    symbolicEvaluator.setWidthLookup(&symbolicLookup);
+    PlanLookup foldedLookup(scope, foldedParams);
+    Scope foldedEvaluator(&scope);
+    foldedEvaluator.setWidthLookup(&foldedLookup);
+    auto evaluate = [&](const ExpressionSyntax& expr) {
+      WidthExpr value = evalConstant(expr, symbolicEvaluator);
+      if (value.isUnknown() && foldedParams) {
+        WidthExpr folded = evalConstant(expr, foldedEvaluator);
+        if (!folded.isUnknown())
+          value = std::move(folded);
+      }
+      return value;
+    };
+    const WidthExpr condition = evaluate(*node.condition);
     if (condition.isUnknown()) {
       reportUnresolvedBound(node, node.condition,
                             node.kind == GenerateKind::If ? "if condition"
                                                           : "case selector",
-                            diagnostics);
+                            diagnostics, &condition);
       return plan;
     }
     if (!condition.isConstant()) {
@@ -1554,7 +1972,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
            item->as<StandardCaseItemSyntax>().expressions) {
         if (!expr)
           continue;
-        const WidthExpr value = evalConstant(*expr, evaluator);
+        const WidthExpr value = evaluate(*expr);
         if (value.isConstant()) {
           if (value.value == condition.value) {
             matched = true;
@@ -1562,7 +1980,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
           }
         }
         else if (value.isUnknown()) {
-          reportUnresolvedBound(node, expr, "case item", diagnostics);
+          reportUnresolvedBound(node, expr, "case item", diagnostics, &value);
           return plan;
         }
         else {
@@ -1610,8 +2028,9 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
     return evalConstant(expr, evaluator);
   };
 
-  auto fail = [&](const ExpressionSyntax* expr, std::string_view what) {
-    reportUnresolvedBound(node, expr, what, diagnostics);
+  auto fail = [&](const ExpressionSyntax* expr, std::string_view what,
+                  const WidthExpr* evaluated = nullptr) {
+    reportUnresolvedBound(node, expr, what, diagnostics, evaluated);
     plan.mode = GeneratePlan::Mode::SymLoop;
     plan.values.clear();
   };
@@ -1625,7 +2044,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
   const WidthExpr init = evaluate(*node.initExpr);
   if (!init.isConstant()) {
     if (init.isUnknown())
-      fail(node.initExpr, "start value");
+      fail(node.initExpr, "start value", &init);
     else
       symbolic();
     return plan;
@@ -1651,7 +2070,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
           condition.bound = bound.value;
         }
         else if (bound.isUnknown()) {
-          fail(&boundExpr, "bound");
+          fail(&boundExpr, "stop condition", &bound);
           return plan;
         }
         else {
@@ -1685,7 +2104,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
                                           : LoopCondition::Kind::AlwaysFalse;
       }
       else if (value.isUnknown()) {
-        fail(&conditionExpr, "stop condition");
+        fail(&conditionExpr, "stop condition", &value);
         return plan;
       }
       else {
@@ -1701,7 +2120,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
                                         : LoopCondition::Kind::AlwaysFalse;
     }
     else if (value.isUnknown()) {
-      fail(&conditionExpr, "stop condition");
+      fail(&conditionExpr, "stop condition", &value);
       return plan;
     }
     else {
@@ -1712,6 +2131,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
 
   // Step expression: `k++`, `k--`, `k += c`, `k -= c`, `k = k + c`, `k = k - c`.
   int64_t stride = 0;
+  std::optional<WidthExpr> stepEvaluated;
   auto parseDelta = [&](const ExpressionSyntax& raw) -> DeltaStatus {
     const ExpressionSyntax& expr = stripParens(raw);
     if (expr.kind == SyntaxKind::AddExpression ||
@@ -1737,6 +2157,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
           stride = sign * amount.value;
           return DeltaStatus::Ok;
         }
+        stepEvaluated = amount;
         return amount.isUnknown() ? DeltaStatus::Unresolved
                                   : DeltaStatus::Symbolic;
       }
@@ -1786,6 +2207,7 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
         stepStatus = DeltaStatus::Ok;
       }
       else {
+        stepEvaluated = amount;
         stepStatus =
             amount.isUnknown() ? DeltaStatus::Unresolved : DeltaStatus::Symbolic;
       }
@@ -1809,11 +2231,13 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
     return plan;
   }
   if (stepStatus != DeltaStatus::Ok) {
-    fail(node.stepExpr, "step");
+    fail(node.stepExpr, "step",
+         stepEvaluated ? &*stepEvaluated : nullptr);
     return plan;
   }
   if (stride == 0) {
-    fail(node.stepExpr, "zero step");
+    const WidthExpr zeroStep = WidthExpr::constant(stride);
+    fail(node.stepExpr, "step", &zeroStep);
     return plan;
   }
 
@@ -1839,8 +2263,9 @@ GeneratePlan planGenerateImpl(const GenerateNodeIR& node, const Scope& scope,
 }
 
 GeneratePlan planGenerate(const GenerateNodeIR& node, const Scope& scope,
-                          std::vector<Diagnostic>& diagnostics) {
-  return planGenerateImpl(node, scope, diagnostics, nullptr);
+                          std::vector<Diagnostic>& diagnostics,
+                          const ParamEnv* foldedParams) {
+  return planGenerateImpl(node, scope, diagnostics, foldedParams);
 }
 
 namespace {
@@ -1973,11 +2398,13 @@ void collectPassThroughScopeLocals(const GenerateScopeIR& scope,
 
 PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
                                             const Scope& moduleScope,
-                                            std::vector<Diagnostic>& scratch);
+                                            std::vector<Diagnostic>& scratch,
+                                            const ParamEnv* foldedParams);
 
 PassThroughDriverMap analyzePassThroughScope(const GenerateScopeIR& scope,
                                              const Scope& moduleScope,
-                                             std::vector<Diagnostic>& scratch) {
+                                             std::vector<Diagnostic>& scratch,
+                                             const ParamEnv* foldedParams) {
   PassThroughDriverMap drivers;
   for (const auto& member : scope.members) {
     if (member.syntax) {
@@ -2030,21 +2457,24 @@ PassThroughDriverMap analyzePassThroughScope(const GenerateScopeIR& scope,
     if (member.node)
       sumPassThroughDrivers(
           drivers,
-          analyzePassThroughNode(*member.node, moduleScope, scratch));
+          analyzePassThroughNode(*member.node, moduleScope, scratch,
+                                 foldedParams));
   }
   return drivers;
 }
 
 PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
                                             const Scope& moduleScope,
-                                            std::vector<Diagnostic>& scratch) {
+                                            std::vector<Diagnostic>& scratch,
+                                            const ParamEnv* foldedParams) {
   PassThroughDriverMap drivers;
   switch (node.kind) {
     case GenerateKind::Region:
       for (const auto& branch : node.branches)
         sumPassThroughDrivers(
             drivers,
-            analyzePassThroughScope(branch.scope, moduleScope, scratch));
+            analyzePassThroughScope(branch.scope, moduleScope, scratch,
+                                    foldedParams));
       return drivers;
     case GenerateKind::Loop: {
       // A symbolic or unresolved bound cannot state an iteration count; stay
@@ -2055,7 +2485,7 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
           plan.values.empty() || node.branches.empty())
         return drivers;
       PassThroughDriverMap body = analyzePassThroughScope(
-          node.branches.front().scope, moduleScope, scratch);
+          node.branches.front().scope, moduleScope, scratch, foldedParams);
       // Names declared inside the loop are per-iteration storage, not one
       // shared outer net.
       std::set<std::string> locals;
@@ -2073,12 +2503,13 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
     }
     case GenerateKind::If:
     case GenerateKind::Case: {
-      GeneratePlan plan = planGenerate(node, moduleScope, scratch);
+      GeneratePlan plan =
+          planGenerate(node, moduleScope, scratch, foldedParams);
       if (plan.mode == GeneratePlan::Mode::SelectedIf ||
           plan.mode == GeneratePlan::Mode::SelectedCase) {
         if (plan.branch < node.branches.size())
           return analyzePassThroughScope(node.branches[plan.branch].scope,
-                                         moduleScope, scratch);
+                                         moduleScope, scratch, foldedParams);
         return drivers;
       }
       if (!plan.symbolic)
@@ -2088,7 +2519,8 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
       for (const auto& branch : node.branches)
         maxPassThroughDrivers(
             drivers,
-            analyzePassThroughScope(branch.scope, moduleScope, scratch));
+            analyzePassThroughScope(branch.scope, moduleScope, scratch,
+                                    foldedParams));
       return drivers;
     }
   }
@@ -2097,7 +2529,8 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
 
 void lintPassThroughGenerateLoops(const GenerateNodeIR& node,
                                   const Scope& moduleScope,
-                                  std::vector<Diagnostic>& diagnostics) {
+                                  std::vector<Diagnostic>& diagnostics,
+                                  const ParamEnv* foldedParams) {
   if (node.containsMetaHDL)
     return; // active inference owns every construct in this subtree
   if (node.kind == GenerateKind::Loop) {
@@ -2105,7 +2538,7 @@ void lintPassThroughGenerateLoops(const GenerateNodeIR& node,
       return;
     std::vector<Diagnostic> scratch;
     PassThroughDriverMap drivers =
-        analyzePassThroughNode(node, moduleScope, scratch);
+        analyzePassThroughNode(node, moduleScope, scratch, foldedParams);
     std::set<std::string> locals;
     collectPassThroughScopeLocals(node.branches.front().scope, locals);
     if (!node.genvarName.empty())
@@ -2129,7 +2562,8 @@ void lintPassThroughGenerateLoops(const GenerateNodeIR& node,
   for (const auto& branch : node.branches) {
     for (const auto& member : branch.scope.members) {
       if (member.node)
-        lintPassThroughGenerateLoops(*member.node, moduleScope, diagnostics);
+        lintPassThroughGenerateLoops(*member.node, moduleScope, diagnostics,
+                                     foldedParams);
     }
   }
 }
@@ -2144,13 +2578,15 @@ std::vector<InferredGenerate> inferGenerateLoops(
       continue;
     const auto [orderBegin, orderEnd] =
         generateConstructOrderRange(ir, *member.node);
-    walkConstruct(*member.node, GenerateSubst(), *ir.moduleScope, context.params,
-                  context, result, /* forced */ false, orderBegin, orderEnd);
+    walkConstruct(*member.node, GenerateSubst(), *ir.moduleScope,
+                  context.params, context.constantParams, context, result,
+                  /* forced */ false, orderBegin, orderEnd);
   }
   for (const GenerateMemberIR& member : ir.body) {
     if (member.node)
       lintPassThroughGenerateLoops(*member.node, *ir.moduleScope,
-                                   context.diagnostics);
+                                   context.diagnostics,
+                                   &context.constantParams);
   }
   return result;
 }
@@ -2390,7 +2826,8 @@ void appendGenerateUnsupported(const GenerateMemberIR& member, std::string_view 
   diagnostics.push_back(Diagnostic::error(
       "mhdl::infer.generate-unsupported",
       "MetaHDL '" + std::string(label) +
-          "' inside a generate region is not supported in M1; deferred to M2",
+          "' is not supported inside a generate region at this location; move it "
+          "outside the generate construct or rewrite it as plain SystemVerilog",
       member.syntax->getFirstToken().location()));
 }
 

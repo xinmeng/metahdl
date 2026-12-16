@@ -24,6 +24,7 @@ class ModuleDB;
 namespace mhdlc::infer {
 
 struct WidthExpr;
+class ParamEnv;
 
 /// Result of resolving a name at a particular point in a module body.
 enum class NameClass {
@@ -249,6 +250,27 @@ struct Scope::WidthLookup {
   /// know it (or knows it ambiguously).
   virtual const IbInterfaceInfo* findInterfaceDefinition(std::string_view type) const {
     (void)type;
+    return nullptr;
+  }
+  /// Value of a constant function call, or nullopt when the call cannot be
+  /// evaluated. The width engine implements this with a slang oracle; the
+  /// default is "unknown".
+  virtual std::optional<int64_t> evaluateConstantCall(
+      const slang::syntax::ExpressionSyntax& expr) const {
+    (void)expr;
+    return std::nullopt;
+  }
+  /// True when @a expr can read an overridable module parameter, directly or
+  /// through a localparam. Such expressions must not fold to a default-derived
+  /// constant, because an instance override could change the result.
+  virtual bool expressionDependsOnOverride(
+      const slang::syntax::ExpressionSyntax& expr) const {
+    (void)expr;
+    return false;
+  }
+  /// Concrete genvar iteration environments of this generate scope. Empty or
+  /// nullptr when the loop bounds are symbolic or the loop is not a loop.
+  virtual const std::vector<ParamEnv>* findGenvarEnvironments() const {
     return nullptr;
   }
 };

@@ -660,13 +660,14 @@ AnnotateMacros = 1 << 5
       `mhdl::infer.unresolved-decl-width` 并在生成 SV 中保留原文（`~/tmp/
       private/pkgvis` 已用 package 先/后两种顺序验证，行为一致）。
 3. [X] 补跨文件 package 支持与测试：driver 按文件列表顺序累积成功编译文件的
-    package 常量表，后续文件通过 `import` 或 `pkg::NAME` 折叠；包在后时保持
-    `mhdl::infer.unresolved-decl-width`，与 IEEE 编译顺序规则一致。导入方
-    package 未 import 时成员不可见、限定引用可解析、同文件 package 仍优先。
-    `.mhdl` 隐式模块把文件级声明都视作模块成员，因此 `$unit` 没有独立的
-    compilation-unit scope 可测，测试覆盖见 `driver/run_test.sh` 的
-    `sep_import/sep_qualified/sep_noimport/sep_late` 与
-    `[infer][params][package]`。测试目录重组后归入 `parameter/`。
+    package 常量表，后续文件通过 `import` 或 `pkg::NAME` 折叠；包在后时
+    `import` 报 `mhdl::infer.unknown-package`（item 8），不带 import 的
+    限定引用仍保持 `mhdl::infer.unresolved-decl-width`，与 IEEE 编译顺序
+    规则一致。导入方 package 未 import 时成员不可见、限定引用可解析、
+    同文件 package 仍优先。`.mhdl` 隐式模块把文件级声明都视作模块成员，
+    因此 `$unit` 没有独立的 compilation-unit scope 可测，测试覆盖见
+    `driver/run_test.sh` 的 `sep_import/sep_qualified/sep_noimport/sep_late`
+    与 `[infer][params][package]`。测试目录重组后归入 `parameter/`。
 4. [ ] 符号上升范围（`[0:W-1]`）的声明宽度：内部宽度目前沿用下降假设
     （`2-W`），仅边界检查使用折叠后的 span；补 max/min 宽度表达式后统一。
 5. [ ] generate pass-through 分支中的 `metahdl` 命令原样泄漏到输出：常量
@@ -676,6 +677,55 @@ AnnotateMacros = 1 << 5
     “Compiler Commands”；考虑在 generate 分析阶段统一拒绝命令。
 6. [ ] compare_wx 已知差异收敛：3 个 `ifdef RTL_ASSERTION_ON` 内 assertion
     代码、1 个 unpacked 数组声明写法（见 `expected_logic.tsv`）。
+7. [X] 实现 IEEE 1800-2017 §23.3.2 全部端口连接语法：
+    ordered、explicit named、implicit named `.name`、wildcard `.*`，并按
+    标准处理混用规则（同一实例内 ordered 与 named 不得混用；三种 named
+    形式可混用；`.*` 至多一次且可与 named/implicit named 混用；`.name`
+    不创建 implicit net、要求同名声明且类型等价；`.*` 对缺省名使用默认
+    值）。目标：修掉 DWC x16 中的 `ExpectedIdentifier` 问题。附加要求：
+    对 `.name` 语法发 warning `implicit named port connection detected`，
+    提示其与漏写信号相似。
+    实施计划：`docs/plans/2026-12-15-x16-width-and-port-connection.md`
+    （Phase B，Task 5–7；Phase C 复跑 x16_strip 并刷新报告）。
+    已完成（2026-12-15）：解析、推断与 lowering 支持 ordered、explicit
+    named、implicit named `.name`、wildcard `.*`；`.name`
+    warning/声明/类型检查、`.*` 默认值与 override、ordered 端口顺序、
+    混用/重复 `.*`/重复端口诊断、instance array fail-closed 均已实现；
+    identical 重复连接降为 warning，conflicting 重复连接报
+    `mhdl::infer.duplicate-port`；`.*` 未匹配 interface port 报
+    `mhdl::infer.unconnected-interface-port` 并保持未连接。Phase C 全量
+    x16_strip 复跑：540 module，compile ok 237 / fail 303，
+    `ExpectedIdentifier` 0；全量 ctest 45/45 通过。用户手册
+    org/tex/pdf 已同步（102 页）。
+8. [X] `.mhdl` 源文件 `import` 语句缺少 package 已解析校验：当前
+    `import pkg::item;` / `import pkg::*;` 遇到未加载的 package 时被静默
+    忽略，后续引用 package 类型才报 `mhdl::infer.unknown-type`（x16_strip
+    的 `pex16_smlh_seq_finder3_slv.mhdl` 导入
+    `pex16_DWC_pcie_core_pkg::ltssm_state_e`，package 实际在未 include 的
+    `.svh` 中）。期望：编译时检查每条 `import` 的 package 是否已解析
+    （同文件/`include` 展开、先前编译的 `.mhdl` 输入、命令行 `.v`/`.sv`
+    输入或已加载的 SV 依赖），未解析则报错并提示用户显式 `include`
+    声明该 package 的文件或在命令行增加该文件；补充 3–5 个变体回归、
+    Verilator 检查、独立 Review 与手册同步。
+    （实施计划：`docs/plans/2026-12-15-mhdl-import-package-validation.md`。）
+    已完成（2026-12-15）：`parseIbFile` 记录顶层 package 名到
+    `IbFileContents::packages`；`ModuleDB::addPackages/hasPackage` 汇总
+    `find`、`mergeMetadata`（`type.package`）与 driver 显式 `.sv`/`.v`
+    输入；`inferModule` 在 `buildModuleIR` 之后递归校验所有
+    `PackageImportDeclarationSyntax`（含 package 体与嵌入式 module 头），
+    同单元（含 `include 展开）、`externalPackages` 与 `ModuleDB` 已知
+    package 通过，否则每个未知 package 每编译单元报一条
+    `mhdl::infer.unknown-package` error（位于首个 import 的 package token，
+    文案提示显式 `include 声明文件或加入命令行），失败不输出。测试：
+    `[ib-parser]`/`[module-db]` 新增 package 收集用例；
+    `[infer][params][package][import]` 覆盖 5 个变体（后置同单元 package、
+    重复 import 去重与首 token 位置、package 体内悬空 import、ModuleDB 包、
+    `externalPackages` 包）；driver 回归 `unknown_pkg`、`import_inc`、
+    `sep_import_first`、`import_sv_pkg`、`import_dep_pkg` 覆盖负例不输出与
+    显式 include/顺序/命令行 `.sv`/加载依赖正例并全部通过 Verilator gate。
+    手册 Packages 补充校验规则，org/tex/pdf 同步（102 页）。定向 ctest
+    12/12、全量 ctest 45/45 通过；独立 Review 通过（无 Critical/Important，
+    minor 已处理）。
 
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
@@ -792,11 +842,32 @@ used identifier 的 `COMPILE_FAIL` 为编译器缺陷；`COMPILE_FAIL` 因缺
    `mhdlc -mb mhdl -ib "$DWC_SRC" -o sv
    mhdl/pex16_serdes_pipe_rx_128b130b_decode.mhdl` 后检查生成 SV 第 32–33
    行。
-2. [ ] `mhdlc` 对 59 个 module 以 SIGSEGV（rc=139）崩溃：35 个日志无
+2. [X] `mhdlc` 对 59 个 module 以 SIGSEGV（rc=139）崩溃：原记录：35 个日志无
    error 诊断，24 个先打印诊断后崩溃（unknown-port 7、missing-module 7、
    generate-bounds-unresolved 7、mda-shape-unresolved 3）。例
    `pex16_DW_sbc`（`log/pex16_DW_sbc.log` 仅 `Segmentation fault: 11`）。
-   期望：不崩溃并给出可操作诊断。
+   根因（2026-12-15）：`mhdlc/src/infer/width.cpp` `reduceMaxValue` 展平
+   Max 操作数时调用 `flattenMaxOperands(std::move(arg), operands)`，把
+   `result.args` 的元素 move 走；一旦遇到无法求值的操作数（如符号参数），
+   后续 `return result` 返回的节点 `kind` 仍为 Max/Add/Sub 等但 `args`
+   已被抽空，`printWidth` 无条件访问 `args[0]/args[1]` 触发 SIGSEGV；
+   59 个崩溃 module 共用该调用栈。修复：`flattenMaxOperands` 改为
+   `const WidthExpr&` 且复制操作数，不再 move 出 `result.args`，
+   `reduceMaxValue` 的所有 `return result` 路径均返回完整节点。回归测试：
+   新增 Catch2 `reduceMaxWithParams keeps non-reducible Max nodes intact`
+   （`[infer][width][max]`，`tests/slang-mhdlc/infer/infer_width_test.cpp`），
+   修复前复现 moved-from 节点 `max(, )` 与 SIGSEGV，修复后稳定输出
+   `max(A, B)` / `max(A - 1, B - 1)` 等规范文本。修复后重编原 59 个崩溃
+   module（同一 runner 编译命令）：rc=139 为 0 个，全部以 rc=1 正常退出并
+   给出诊断（首错分类：unresolved-width 27、mda-shape-unresolved 10、
+   unknown-port 8、generate-bounds-unresolved 7、missing-module 7）。修复后
+   复跑完整 `dwc-x16-strip`（540 module）：rc=139 为 0，编译仍为 ok 219 /
+   fail 321，但全部以诊断退出。验证：
+   `[infer][width]` 76/76、`[infer][params]` 14/14、`[infer][direction]`
+   92/92 用例通过，`ctest -R '^(infer-width|infer-params|infer-direction|infer-generate)$'`
+   4/4 通过；最终全量 `ctest --test-dir build --output-on-failure`
+   45/45 通过（401.39 s，`dwc-x16-strip` 155.79 s，
+   日志 `/tmp/ctest_after_crash_fix.log`）。
 3. [ ] 声明类型文本/宽度推断不一致：`DECL_TYPE_DIFF` 首分类 61 行；
    排除 4 个损坏 module 后，205/215 个编译成功 module 至少有一个 port
    类型差异，共 3478 个 port type diff（PARAM 0）。分类：隐式/wire/reg
@@ -850,6 +921,101 @@ used identifier 的 `COMPILE_FAIL` 为编译器缺陷；`COMPILE_FAIL` 因缺
    `MISSING_DECL_UNUSED`（例 `pex16_DWC_pcie_ctl_bcmmod51` 的
    `parked`、`pex16_DWC_pcie_ctl_bcm55` 的 `granted`）。期望：normalize
    保留 token 边界或在分类时检查原始生成 SV，并补回归。
+9. [ ] 修复 27 个原 SIGSEGV module 现以 `mhdl::infer.unresolved-width`
+   首错失败的问题：怀疑是 stripped 声明使 LHS 无显式位宽，RHS 的
+   最宽位宽（含参数化表达式）没有回填到 LHS。先逐 module 分类确认
+   是否全部同因；再实现“LHS 无位宽时取 RHS 最宽位宽并保持参数化”，
+   补定向回归并复跑 `dwc-x16-strip`。
+   实施计划：`docs/plans/2026-12-15-x16-width-and-port-connection.md`
+   （Phase A，Task 1–4）。
+   分类结论（2026-12-15）：27 个 module 并非同一根因，仅约 14 个
+   适合“取 RHS 最宽位宽”；其余 13 个会得到错误宽度或不可行。
+   六类根因与模块数：
+   1) 数值相等但未折叠/未消去（`32-X+X`、条件参数默认值未折叠、
+      oracle 与符号推断不一致）：4 个；
+   2) unsized literal 32 位假象抬高 RHS/运算宽度：6 个；
+   3) partial select / genvar bound / MDA 元素证据与整网证据冲突：
+      13 个；
+   4) 用户函数返回宽度未参与宽度推断：1 个；
+   5) RHS 分支宽度真实不同且原声明是高于所有分支的上限：2 个；
+   6) struct 类型 net，扁平位宽无意义：1 个。
+   三个可独立修复的使能缺陷：常量求值不支持比较/一元归约运算；
+   generate 路径 `joinWidth` 未传参数环境；unsized literal 32 位
+   参与 operator width 证据。后续应先修这三点，再考虑 widest-RHS
+   启发式；MDA/struct/genvar/声明上限类需要保留类型或形状信息。
+   Phase A 进展（2026-12-15）：三个使能缺陷已修复——常量求值支持
+   比较/逻辑/一元归约（符号/未知宽度不猜测）；generate join 与
+   if/case 条件规划传入折叠参数环境；assignment RHS 中 unsized
+   literal 不再注入 32 位假象（无其它证据时保留 32 位）。原 27 个
+   module：4 个 compile ok，11 个仍首错 unresolved-width，12 个转为
+   其它首错。全量 x16_strip 复跑后 compile ok 219 -> 237，
+   `ExpectedIdentifier` 3 -> 0，unresolved-width 首错/总数仍需继续
+   收敛（报告 marker 43 行）。本项保持 `[ ]`。
+10. [X] `mhdl::infer.generate-bounds-unresolved` 诊断信息不全：genvar
+    名为空、未打印非常数表达式原文，用户无法定位问题。要求全面检查
+    generate 相关诊断，补全 genvar 名、构造类型、bound/condition 类别、
+    表达式原文与求值结果（能取到时），并更新用户手册与回归测试。
+    已完成（2026-12-15）：`reportUnresolvedBound` 统一打印构造类型
+    （`if generate` / `case generate` / `for generate`）、genvar 名、
+    类别（`if condition` / `case selector` / `case item` / `start value` /
+    `stop condition` / `step` / `loop header`）、`SyntaxPrinter` 原文与
+    `evaluated`（不可用时 `unknown`）；`generate-unsupported` 移除
+    M1/M2 旧措辞并给出可操作建议；新增 9 个 `[infer][generate][diagnostic]`
+    回归；用户手册 org/tex/pdf 已同步（101 页）。
+11. [X] `mhdl::infer.multi-driver` 不区分位段：`lane_en[0]`、
+    `lane_en[1]`、`lane_en[3:2]` 等互不重叠的赋值被报成 5 drivers。
+    要求改为按位段重叠检查，保留同一 always 块/site 的去重规则；
+    无重叠位段时不报，重叠时按参与重叠的 site 数报。
+    已完成（2026-12-15）：`NetGraph::Node::driverBits` 按 driver 记录
+    闭区间位段；常量 bit select 与 simple range 解析位段，符号/不支持
+    selector 回退 whole-net；`inferDirections` 按 site 分组、合并区间，
+    仅在不同 site 位段重叠时报参与 site 数（保留 `mhdl::infer.multi-driver`
+    与既有源位置策略）；generate 转发局部位段；新增 9 个回归用例，
+    x16 `pex16_xmlh_pipe.mhdl` 的 `lane_en` 告警消失；用户手册
+    org/tex/pdf 已同步（101 页）。
+12. [X] x16_strip 生成器修复 missing-module 与 unknown-port：
+    - missing-module：生成 `.mhdl` 时删除引用不存在模块的例化语句；
+    - unknown-port：对被例化模块中 body 里实际使用的端口，参考原始
+      SystemVerilog 端口声明补回一条声明，避免 `unknown-port`。
+    完成后全量复跑 x16_strip 并刷新 report。
+    已完成（2026-12-15）：`strip_module.cpp` 新增
+    `collect-modules <sources-list> <known-modules>`（从全部 `.sv` 条目
+    收集排序去重的 module 名）与 `generate ... [known-modules-file]`；
+    generate 仅删除顶层 `HierarchyInstantiationSyntax` 中类型不在
+    known-modules set 的成员，generate/always 内嵌套例化保持原样；
+    再从剩余 body 收集端口引用，仅对 used ports 按原 SV 声明文本与维度
+    重新发射到其他 body members 之前，unused ports 不恢复。`run_test.sh`
+    生成前从全部 `.sv` 条目构建 known-modules 文件并传给 generator；
+    `run_probe.sh` 新增 `testdata/filter_ports.sv` 回归，覆盖缺失例化
+    删除、存在例化保留、嵌套例化保留、used ANSI/non-ANSI port 声明按
+    原文/维度恢复、unused port 不恢复且声明位于 body 之前。
+    全量复跑（543 source / 540 module）：compile ok 241 / fail 299，
+    generation failures 0、duplicate names 0；分类 MATCH 7、
+    MISSING_DECL_UNUSED 77、MISSING_DECL_USED 3、DECL_TYPE_DIFF 140、
+    EXTRA_DECL 9、BODY_DIFF 5、MODULE_MISMATCH 0、COMPILE_FAIL 299。
+    missing-module 首错 0 行（日志残留 16 行 / 8 个日志，均为
+    `pex16_DWC_pcie_bridge_upcnvrt` 与 `pex16_DWC_pcie_gsdwncnvrt` 的
+    generate 内嵌套例化，按设计保留）；unknown-port 首错 87 行（日志
+    1678 行 / 126 个日志）。剩余首错分布：unknown-type 90、
+    unknown-port 87、mda-shape-unresolved 54、unresolved-width 48、
+    details 截断无诊断码 8、instance-width-conflict 6、
+    modport-mismatch 2、generate-bounds-unresolved 2、
+    lower.instance-array 1、generate-cross-block-reference 1。
+    `report.tsv`/`report.md` 已刷新；验证：`cmake --build build -j8`
+    无待编译项、`run_probe.sh` PASS、`run_test.sh --build` 完成、
+    `ctest --test-dir build -R '^dwc-x16-strip$' --output-on-failure`
+    1/1 通过（159.99 s）。
+    Review 结果：known-module 集合仅含 `.sv` 条目中声明的模块，`.svh`
+    `svif/` 中声明的约 88 个 interface 类型的顶层例化被有意视为不可解析并
+    过滤，涉及 25 个 module（例 `pex16_DW_sbc_cdc_compat` 丢失
+    `pex16_DW_sbc_cdc_clk_if ... b_clk ();` 而 body 仍引用 `b_clk`）；
+    review 确认 0 个 pass→fail 回归，且 25 个受影响 module 中已有 22 个
+    原本就失败（失败模式由 missing-module 变为
+    unknown-type/unknown-port/mda），故本生成器有意把 interface 视为不可
+    解析。残留 minor 观察（语料实测影响均为 0）：仅通过 `.*` 通配使用的
+    port 不恢复（语料中无 `.*` 例化）、无方向的显式 ANSI header
+    `.name(expr)` port 不恢复（罕见形式）、x16_strip runner 本身不跑
+    Verilator（既有缺口，不属本生成器任务）。
 
 根因结论：`MISSING_DECL_UNUSED` 中 13 行为 identifier 确实不在剩余
 body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
@@ -858,6 +1024,171 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
 `ltssm_lpbk_slave_lut_i` 与注释，属单独的重命名/丢弃缺陷而非 used），
 不是编译器缺陷；3–4 行为 NUL/non-ASCII 损坏导致的分类噪声；6 行见
 第 8 条。`MODULE_MISMATCH` 0 行。
+
+13. [X] x16_strip 生成器恢复原始 `` `include ``：生成 `.mhdl` 时把原始
+    SystemVerilog 文件中的 `` `include `` 指令补充到输出，保证 package/
+    interface 定义可被编译器解析；需覆盖同文件 include、include 展开后的
+    package 依赖以及生成输出的编译/Verilator 回归。
+    （实施计划：`docs/plans/2026-12-16-x16-strip-restore-includes.md`。）
+    已完成（2026-12-16）：`strip_module.cpp` 新增
+    `collectRootIncludes(const SyntaxTree&)`：用
+    `SyntaxTree::getSourceBufferIds()` 取首个 buffer 作为 root source，
+    遍历 `getIncludeDirectives()`（active include，源顺序），仅保留
+    `directive.location()` 有效且 `buffer() == rootBuffer` 的指令（invalid
+    location 与 nested include 一律跳过），用既有 `printItem` 原样打印；
+    `runGenerate` 在模块循环前计算一次 `rootIncludes`，并在 header
+    imports/parameters/restored ports/body members 之前逐条 `appendItem`
+    输出。无 root include 的模块输出保持不变（与改前生成器 byte-identical）。
+    `run_probe.sh` + `testdata/` 新增 6 个 include fixture（`include_pkg.svh`、
+    `include_defs.vh`、`include_nested_inner.svh`、`include_nested_outer.svh`、
+    `include_ports.sv`、`include_nested.sv`）定向回归：root include 按源
+    顺序位于第 1/2 行且恰好 2 条、nested include 不再单独输出、includes
+    位于 import/ports/assign 之前、restored ports 维度与 assign 保留、
+    无 include fixture 不输出任何 `` `include `` 行、两个生成 `.mhdl` 经
+    `mhdlc -mb/-I testdata` 编译成功并生成 `.sv`、再经 Verilator 5.050
+    lint 通过（去掉 restored include 后 mhdlc 会报
+    `mhdl::infer.unknown-package`，断言 load-bearing）。
+    全量 x16_strip 复跑（543 source / 540 module）before → after：
+    compile ok 192 → 240（+48）、compile fail 348 → 300（-48）、
+    generation failures 0、duplicate names 0；分类 MATCH 3 → 7、
+    MISSING_DECL_UNUSED 61 → 77、MISSING_DECL_USED 2 → 2、
+    DECL_TYPE_DIFF 124 → 138、EXTRA_DECL 1 → 8、BODY_DIFF 1 → 8、
+    MODULE_MISMATCH 0 → 0、COMPILE_FAIL 348 → 300；首错
+    `unknown-package` 201 → 58（-143）。540 个生成 `.mhdl` 中 507 个
+    输出共 1135 行 root `` `include ``，nested inner include 0 行。
+    残留首错分布：unknown-port 74、unknown-type 64、unknown-package 58、
+    mda-shape-unresolved 47、unresolved-width 38、details 截断无诊断码 8、
+    instance-width-conflict 6、modport-mismatch 2、
+    generate-cross-block-reference 1、generate-bounds-unresolved 1、
+    lower.instance-array 1（合计 300）。残留的 58 个 unknown-package
+    首错源自 root `.sv` 本身未 include package 声明（例
+    `pex16_DWC_pcie_ctl_pkg` 于 `pex16_bus_protect_gen.mhdl`、
+    `pex16_pipe_regif_pkg`、`pex16_DW_sbc_cdc_pkg`），或包文件无法经
+    `-ib "$DWC_SRC"` 从 restored include 到达，仅靠恢复 include 无法
+    解决；更多模块越过 package 解析后进入后续阶段，故
+    MISSING_DECL_UNUSED/DECL_TYPE_DIFF/EXTRA_DECL/BODY_DIFF 计数上升，
+    属进展效应而非生成器回归。已知残留风险：root 文件中在 include 之前
+    的 `` `define `` 宏不恢复；x16_strip runner 本身不跑全量 Verilator
+    （既有缺口）。
+    `report.tsv`/`report.md` 已由 runner 刷新（未手改）；验证：
+    `cmake --build build -j8` 成功（dwc_strip_module 重编，无新告警）、
+    `run_probe.sh` PASS、`run_test.sh --build` rc=0。
+    Review 结果：APPROVED，0 Critical / 0 Important / 3 Minor；三项
+    Minor 均已处理：root-buffer 过滤改为拒绝 invalid location
+    （`if (!location.valid() || location.buffer() != rootBuffer) continue;`）、
+    `run_probe.sh` 补充无 include 源不输出 include 的断言（由测试 Agent
+    完成）、文件头注释补充 root-file `` `include `` 按源顺序在
+    imports/parameters/ports/body 之前重发且 nested include 被抑制的说明。
+14. [X] `mhdl::infer.unresolved-width` 推断增强：要求找出表达式中的最大
+    宽度候选；当表达式含 genvar 时，使用 genvar 的边界值（循环上下界）
+    代入测试，避免把带 genvar 的表达式误判为 unresolved-width。需补充
+    定向测试、回归与手册说明。
+    （实施计划：`docs/plans/2026-12-16-unresolved-width-constant-function-genvar.md`。）
+    已完成（2026-12-16）：generate 宽度推断为每个 genvar 迭代建立具体
+    `ParamEnv`，把循环边界值代入表达式；嵌套循环与非循环 `if`/`case`
+    作用域继承父迭代环境（复制受 `kMaxGenerateIterations` 上限约束，
+    溢出清空并 fail closed），符号边界保持 fail closed。参数化表达式
+    保留 symbolic spelling；override-dependent 候选不按默认值排序，无法
+    对每个 override 排序时把 symbolic max 输出为常量三元范围（如
+    `[((NUM_PROT_INST * PROT_RANGE > PROT_RANGE) ? NUM_PROT_INST * PROT_RANGE : PROT_RANGE) - 1:0]`），
+    genvar 名替换为迭代 spelling，不再出现在模块级范围。定向测试
+    （`[infer][width]`、`[genvar]`、`[infer][generate]`）与 driver
+    `genvar_width`、`genvar_width_local_range`（defaults 与
+    `-GDATA_WD=256`）、`symbolic_max_width`（defaults 与 `-GP=20`）均通过
+    Verilator lint；手册 Parameters 补充常量表达式与三元范围说明。
+15. [X] slang 常量函数求值接入宽度推断：当函数调用的参数都是常量
+    （包括已折叠的 Parameter/localparam）时，通过 slang elaboration 求值
+    函数调用，解决 `log2floor(...)` 等用户定义常量函数导致的
+    `unresolved-width`。需覆盖函数调用、嵌套调用、常量参数与负例，
+    并保持参数化不被默认值错误折叠。
+    （实施计划：`docs/plans/2026-12-16-unresolved-width-constant-function-genvar.md`。）
+    已完成（2026-12-16）：`ConstantValueOracle::evaluate` 通过 slang
+    elaboration 求值参数全为常量的用户定义常量函数（包括已折叠的
+    parameter/localparam 实参），支持嵌套调用；非常量实参的求值失败
+    保持 fail closed，不猜测数值；参数化宽度保留 symbolic spelling，不被
+    默认值错误折叠。实例端口范围与子模块声明范围中的常量函数调用同样
+    折叠。测试覆盖 `[function]`、`[function][e2e]` 与 driver
+    `const_fn_width`（Verilator lint 通过）。
+16. [X] 按 SystemVerilog package import 语义导入 package 内的 typedef：
+    `import pkg::*;` 或 `import pkg::type;` 之后，package 内的 enum/
+    struct/union 等 typedef 在 mhdl 模块作用域内必须可见，解决
+    `boolean_e` 等 `mhdl::infer.unknown-type`。需覆盖 wildcard 与具名
+    import、同名遮蔽、package 在 `` `include `` 中定义、import 在 typedef
+    之前/之后等情况，并保持 package 常量与类型导入语义一致。
+    （实施计划：`docs/plans/2026-12-16-unresolved-width-constant-function-genvar.md`，
+    排在 item 14/15 的当前功能完成之后实施。）
+    已完成（2026-12-16）：`import pkg::*;` 与 `import pkg::type;` 使
+    package 内的 enum/struct/union 等 typedef 在模块作用域内以无限定名
+    可见；本地 typedef 遮蔽 imported 名；歧义 wildcard import 报
+    `mhdl::infer.unknown-type`；外部 `.sv` package 的 typedef 经
+    `ModuleDB` package 类型表解析（来自 `.v`/`.sv` 输入或实例化模块
+    依赖）。测试覆盖 wildcard/具名 import、局部遮蔽、歧义、import 在
+    typedef 之前/之后、同文件 `` `include `` package、外部 `.sv`
+    package 与 driver `pkg_import_type`、混合语言 `sv_pkg.sv`（Verilator
+    lint 通过）。
+17. [ ] interface signal 的 declarator unpacked 维度未记入 IB 信号表：
+    `logic [7:0] mem [3:0];` 在 `interface vec_if` 中，成员读
+    `bus.mem[0]` 报 warning `mhdl::infer.m2-unsupported`（"struct member
+    access 'bus . mem [ 0 ]' is not a simple member chain"）并原样透传，
+    写 `bus.mem[0] = d` 无诊断透传。期望在 `IbInterfaceSignal` 记录
+    unpacked 维度并参与成员选择/宽度分析，读/写均正常校验；补充
+    Catch2/golden 回归。
+18. [ ] 导入的 SystemVerilog 模块中无显式 modport 的 interface 端口被
+    Slang parser 按数据类型端口解析：`module m (unpacked_if bus);`
+    只生成 `VariablePortHeader`（`Parser.cpp` 仅在看到 `iface.modport`
+    或 `interface` 关键字时生成 `InterfacePortHeader`），推断阶段产生
+    `unknown-port-width` 并把 `bus` 同时输出为 `input unpacked_if bus;`
+    与本地接口实例 `unpacked_if bus();`。期望按接口类型名识别无 modport
+    interface 端口并走正常 interface 端口推断/校验。
+19. [ ] `.mhdl` 显式 interface 端口引用不可达 interface 定义时静默接受：
+    `missing_if.slave_mp bus;` 本身及 `assign bus.req = 1'b1;` 均无诊断，
+    类型/modport/成员校验全部跳过。期望报告 unresolved/unknown type，
+    或至少按保守策略给出 warning，并在 workbook/手册记录预期。
+20. [ ] interface 数组维度折叠不解析父模块参数覆盖与 package
+    localparam：`parameter CNT = 4; bus_if bus[CNT-1:0]();` 配
+    `if_array_ip #(.N(CNT))` 报 `mhdl::infer.interface-array-unresolved`
+    （提示 `N-1:0` 无法在实例参数替换后折叠），子端口维度/参数默认值
+    引用 package localparam 也同样失败；当前支持的声明示例只能用
+    `#(.N(4))` 字面量。期望从父模块 parameter env 与 package env 折叠
+    常量，并补正/负例回归。
+21. [X] 常量表达式求值支持 IEEE 1800 第 20 章标准系统调用与完整表达式：
+    `$clog2()`、`$bits()`、`$floor`、`$ceil` 在参数/localparam 常量
+    表达式中应通过 slang elaboration 求值；深层条件表达式、拼接、类型
+    宽度等所有常量表达式也应复用 slang 的常量求值能力。遇到无法求值的
+    其它标准系统调用时给出 warning（新增
+    `mhdl::infer.constant-call-unevaluable`），报告该调用不能求值，
+    不得静默使用默认参数值或产生错误宽度。
+    （实施计划：`docs/plans/2026-12-16-unresolved-width-constant-function-genvar.md`
+    Task 7；排在 item 14/15/16 的 Review 修复之后实施。）
+    已完成（2026-12-16）：`ConstantValueOracle` 通过 slang elaboration
+    对任意常量表达式求值；`$clog2`、`$bits`、`$floor`、`$ceil` 与完整
+    常量表达式（拼接、深层条件、typed parameter 宽度）均经 slang 折叠，
+    非整数 real 结果求值失败而非截断；其它无法求值的标准系统调用在每个
+    调用点报告一次 warning `mhdl::infer.constant-call-unevaluable`，
+    不静默使用默认参数值或产生错误宽度。测试覆盖
+    `[function][system]`、`[infer][width]` 与 driver
+    `const_system_calls`（Verilator lint 通过）。
+22. [X] generate 内多维/typed 端口连接推断错误：在
+    `tests/slang-mhdlc/syntax/golden` 下执行
+    `./build/mhdlc -mb mhdl -ib ip -o sv mhdl/generate_inst.mhdl`，
+    `frame_s [CNT-1:0] ack;` / `kind_e [CNT-1:0] kind;` 通过
+    `typed_ip (.ack(ack[i]), .kind(kind[i]))` 连接时，编译器报
+    `typed port 'ack' of module 'typed_ip' requires a matching net` 和
+    `typed port 'kind' ... requires a matching net`
+    `[mhdl::infer.type-mismatch]`。期望识别 unpacked 数组元素
+    `ack[i]` / `kind[i]` 的 typedef 类型并与 typed port 匹配；需覆盖
+    generate 内 unpacked 数组元素连接、typed port 类型匹配和负例回归。
+    （实施计划：`docs/plans/2026-12-16-generate-typed-array-port.md`，
+    排在 Task 7 系统调用常量求值完成之后实施。）
+    已完成（2026-12-16）：generate 与模块作用域的 typed 数组元素连接
+    解析声明元素的 `TypeState`（完整单 bit-select 链覆盖全部已声明
+    packed/unpacked 维度）并与 typedef port 类型比较；声明数组的
+    `TypeState` 保持不变。generate 内可见外层模块声明，迭代内声明遮蔽
+    外层；partial/range、member、scalar typed-net select、选择器数量
+    不符与未声明基名仍被拒绝。`shapeOfSelectBase` 修复 unpacked typedef
+    元素宽度（`frame_s` 33 位、`kind_e` 8 位）。golden 57/57 通过（含
+    `generate_inst` elaboration/Verilator）；x16_strip 300 compile ok /
+    240 compile failed、MATCH 7、unresolved-width first errors 0。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
@@ -925,9 +1256,10 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     目标 SV 版本预定义（或提供等价 `-D` 约定并文档化）。
 10. [ ] 未预定义 `SYSTEMVERILOG` 宏。用例
     `c08_predefined_systemverilog`（Ch.8 p.205）。期望：同上。
-11. [ ] 声明内 pragma 注释被丢弃（`// synopsys enum` 行注释与
-    `/* synopsys enum colors */` 行内块注释均丢失；statement/case-header
-    形式保留）。用例 `c09_pragma_inline`（Ch.9 pp.221、223）。期望：
+11. [ ] 声明内 pragma 注释不能随声明保留：`/* synopsys enum colors */`
+    行内块注释丢失；`// synopsys enum colors` 行注释虽被保留但脱离原
+    parameter 声明，生成在端口声明之后。statement/case-header 形式保留。
+    用例 `c09_pragma_inline`（Ch.9 pp.221、223）。期望：
     parameter/声明位置也保留 pragma 注释。
 
 ** 测试目录重组（M2 开发任务完成后执行）
@@ -4437,3 +4769,709 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   1/1；`cmake --build build -j8` 无待编译项；全量串行
   `ctest --test-dir build --output-on-failure` 45/45 通过
   （319.98 s，日志 `/tmp/ctest_final_all_45.log`）。
+
+* 开发记录（2026-12-15）：generate 诊断细节补全（item 10）
+
+- 计划：`docs/plans/2026-12-15-generate-diagnostics-detail.md`。
+- 代码：
+  * `mhdlc/src/infer/generate.cpp`：`reportUnresolvedBound` 统一打印构造
+    类型（`if generate`/`case generate`/`for generate`）、存在时的
+    genvar 名、bound/condition 类别（`if condition`/`case selector`/
+    `case item`/`start value`/`stop condition`/`step`/`loop header`）、
+    `SyntaxPrinter` 表达式原文（`printExcludingLeadingComments` + 去首尾
+    空白）与 `evaluated`（`WidthExpr::toString()`，不可用时 `unknown`），
+    保留诊断码 `mhdl::infer.generate-bounds-unresolved` 与源位置（表达式
+    首 token，缺省为构造首 token）。循环 stop bound 类别由 `bound` 统一
+    为 `stop condition`；zero step 类别由 `zero step` 统一为 `step` 并
+    打印求值 `0`；缺少 loop header 时表达式打印 `<missing>`。同步改写
+    `generate-unsupported` 文案，移除“M1; deferred to M2”，在源位置提示
+    移出 generate 构造或改写为纯 SystemVerilog。
+  * `mhdlc/src/infer/ir.cpp`：同步更新 `appendGenerateUnsupported` 文案，
+    与 `generate.cpp` 的 gap 路径一致。
+- 测试：`tests/slang-mhdlc/control/infer_generate_test.cpp` 新增 9 个
+  `[infer][generate][diagnostic]` 用例（if condition、case selector、
+  case item、loop start/stop/step、missing header、zero step 求值 0、
+  `generate-unsupported` 新文案），断言构造类型、genvar、类别、表达式
+  原文与 `evaluated: unknown` / `evaluated: 0`；现有 `[infer][ir]` 标签
+  断言保持通过。
+- 文档：`docs/user_manual/org/metahdl_doc.org` 的 Generate Constructs
+  补充诊断格式、字段、`<missing>`、zero step 与 stop condition bound
+  说明；Known Limitations 新增 Generate Constructs 条目；
+  `docs/user_manual/org/metahdl_doc.tex` 由 org 重建，
+  `docs/user_manual/metahdl_doc.pdf` 已同步（101 页）。
+- 验证：`cmake --build build -j8` 成功（无待编译项）；
+  `./build/tests/slang-mhdlc/mhdlc_tests "[infer][generate]"`
+  77 test cases / 758 assertions 通过；
+  `./build/tests/slang-mhdlc/mhdlc_tests "[infer][generate][diagnostic]"`
+  9 test cases / 60 assertions 通过；
+  `./build/tests/slang-mhdlc/mhdlc_tests "[infer][ir]"`
+  16 test cases / 282 assertions 通过；
+  `ctest --test-dir build -R '^(infer-generate|infer-control|lower-generate)$' --output-on-failure`
+  3/3 通过；用户手册 pty make 重建并同步 PDF（101 页）。
+
+* 开发记录（2026-12-15）：multi-driver 位段重叠检查（item 11）
+
+- 计划：`docs/plans/2026-12-15-multi-driver-bit-overlap.md`。
+- 代码：
+  * `mhdlc/include/mhdlc/infer/net_graph.hh`：新增 `BitInterval`
+    （闭区间 `[msb, lsb]`，`msb >= lsb`）与 `Node::driverBits`，与
+    `drivers`/`driverSites` 同下标对齐；`addDriver` 增加可选 bits 参数，
+    空集合表示 whole-net。
+  * `mhdlc/src/infer/net_graph.cpp`：从 lvalue 的单 bit select 与
+    simple range select 提取常量位段（`evalConstant` 折叠）；不支持或
+    符号 selector（runtime index、genvar、indexed part-select、多维、
+    member/dotted/hierarchical 写入等）经 `forceWholeNet` 回退 whole-net；
+    保留同 site 去重。`inferDirections` 按 `driverSites` 分组、合并每
+    site 区间，仅当不同 site 的区间重叠时告警，告警文本按参与重叠的
+    site 数（`net '<name>' has N drivers`），诊断码保持
+    `mhdl::infer.multi-driver` 与既有源位置/controlLocation 策略。
+  * `mhdlc/src/infer/generate.cpp`：把局部图 driver 的位段转发到模块图；
+    genvar 索引等符号 selector 仍回退 whole-net，既有 synthetic repeat
+    行为不变。
+- 测试：`tests/slang-mhdlc/infer/infer_direction_test.cpp` 新增 9 个
+  TEST_CASE（disjoint/overlap/whole-net/same-site dedup/site 合并与
+  非参与 site 计数/concatenation 元素/不支持或符号 selector 回退/
+  generate 常量切片保留位段/genvar selector 回退 whole-net），覆盖
+  多 SECTION。
+- 文档：`docs/user_manual/org/metahdl_doc.org` 的 Combinational Logic
+  补充按位段多驱动检查、site 定义、参与 site 数、同 site 去重与
+  whole-net 回退；Generate Constructs 补充 genvar 切片回退行为；
+  Known Limitations 新增 Multiple-Driver Bit Ranges；org 重建 tex/pdf
+  并同步 `docs/user_manual/metahdl_doc.pdf`（101 页）。
+- 验证：`cmake --build build -j8` 成功；`./build/tests/slang-mhdlc/mhdlc_tests
+  "[infer][direction]"` 101 test cases / 1407 assertions 通过；
+  `ctest --test-dir build -R '^(infer-direction|infer-generate|infer-width|lower-generate)$'
+  --output-on-failure` 4/4 通过；`[metahdl-vars]` 23 test cases / 113
+  assertions 通过；x16 `pex16_xmlh_pipe.mhdl` 编译 rc=0，日志无告警，
+  原 `lane_en` 5 drivers 告警消失；用户手册 pty make 重建并同步 PDF
+  （101 页）。
+
+* 开发记录（2026-12-15）：IEEE 1800-2017 §23.3.2 端口连接（Phase B，Task 5–7）
+
+- 计划：`docs/plans/2026-12-15-x16-width-and-port-connection.md` Phase B
+  （Task 5–7）；未执行 Phase C。
+- 解析：`slang/src/slang/scripts/syntax.txt` 增加
+  `MetaHDLOrderedConnection`/`MetaHDLWildcardConnection`；
+  `Parser_metahdl.cpp`/`Parser.h` 支持 ordered（首个实参为非标识符表达式
+  或括号表达式时进入 ordered 模式，后续裸标识符也按 ordered 实参解析）、
+  implicit named `.name`（不合成缺失括号 token，printer 往返保持 `.name`）
+  与 `.*`。修正既有失败断言：`1'b0` 按 slang AST 为
+  `IntegerVectorExpression`；`.name` 不再打印为 `.name()`。
+- 推断：`net_graph.hh/.cpp` 为 `InstanceConnection` 增加
+  `ConnectionKind`（Default/ExplicitNamed/ImplicitNamed/Ordered/Wildcard）、
+  `fromWildcard`、`usesDefault`，保留既有 `BitInterval`/`driverBits`：
+  * `.name` 连接到实例化作用域内同名声明并校验类型，不创建 implicit net；
+    每次连接发 warning `mhdl::infer.implicit-named-port`（含
+    `implicit named port connection detected`），缺声明报
+    `mhdl::infer.implicit-named-port-undeclared`。
+  * `.*` 匹配同名声明；explicit/implicit named 无论先后均覆盖 wildcard；
+    未匹配端口有默认值则标记 `usesDefault`，否则保持未连接且不报
+    unknown-port。
+  * ordered 按子模块端口声明顺序映射，尾部端口使用默认值或保持未连接，
+    多余实参报一次 `mhdl::infer.ordered-port-count`；ordered 与 named 混用
+    报 `mhdl::infer.mixed-connections`，重复 `.*` 报
+    `mhdl::infer.duplicate-wildcard`，错误实例清空解析结果避免下游副作用。
+  * `.name`/`.*` 可匹配模块级 interface 实例；既有行/列方向推断、类型
+    检查、同 site 去重与位段多驱动逻辑保持。
+- Lowering：`lower_inst.cpp` 将 implicit named、wildcard 与 ordered 统一
+  输出为标准 named `.port(expr)`；ordered 保留子模块端口声明顺序，legacy
+  实例仍按端口名排序；保留连接注释；实例数组仅允许全显式
+  `.port(actual)`/`.port()`，其余形式（含 ordered、implicit named、wildcard、
+  rule、dotless/bare、省略端口）以 `mhdl::lower.instance-array` fail closed。
+- 测试：
+  * `mhdl_parser_test.cpp` 修正/补齐 4 个端口连接解析用例（ordered/
+    wildcard、ordered 模式后续标识符、`.name` token 形状、合法与非法
+    named 混合往返）。
+  * `infer_direction_test.cpp` 新增 `[port-connection]` 用例覆盖 `.name`
+    warning/缺声明/类型不匹配、`.*` 默认值与覆盖、named 混合、ordered 顺序
+    与超量、混用/重复 `.*` 单诊断、interface `.name`/`.*`。
+  * 新增 fixture `fixtures/infer/port_defaults_ip.sv`；
+    `lower_inst_test.cpp` 新增 implicit named 注释保留、ordered 顺序/字面量/
+    后续标识符、wildcard/override、实例数组拒绝等 lowering 用例。
+  * golden 新增 3 正例快照（`port_conn_ordered`、`port_conn_named`、
+    `port_conn_wildcard`）与 2 负例（`port_conn_mixed`、
+    `port_conn_wildcard_dup`），manifest 共 54 条；新增 `port_defaults_ip.sv`；
+    ordered 正例覆盖首个非标识符实参后的裸标识符实际参数。
+  * autogen 新增 `default_port_ip.sv` 与 `f_conn_ordered`、
+    `f_conn_implicit_named`、`f_conn_wildcard`、`f_conn_wildcard_mix`、
+    `f_conn_ordered_default`。
+- 文档：`docs/user_manual/org/metahdl_doc.org` 的 Module Instantiation
+  记录四种 §23.3.2 形式、混用规则、`.name` warning、默认值、`.*` 覆盖与
+  lowering 行为；Known Limitations 记录 ordered 首个 plain-identifier 实参
+  需加括号以兼容 legacy bare 同名连接、进入 ordered 模式后的标识符按位置
+  解析，以及实例数组仅支持显式连接；org 重建 tex/pdf 并同步
+  `docs/user_manual/metahdl_doc.pdf`（102 页）。
+- 验证：`cmake --build build -j 8` 无待编译项；
+  `[mhdl-parser]` 42 test cases / 580 assertions 通过；
+  `[infer][direction]` 110 / 1778 通过；`[lower][inst]` 42 / 339 通过；
+  `[port-connection]` 14 / 417 通过；
+  `ctest --test-dir build -R '^(mhdl-parser|infer-direction|lower-inst|golden|autogen)$' --output-on-failure`
+  5/5 通过；`bash tests/slang-mhdlc/syntax/autogen/run_test.sh --build`
+  103 passed / 0 failed / 0 skipped，Verilog subset 8 passed / 0 failed。
+- 待办：Phase C 全量 `dwc-x16-strip` 复跑、`report.tsv`/`report.md` 刷新
+  与 27 个 unresolved-width 数据更新尚未执行；workbook item 7 保持 `[ ]`。
+
+* 开发记录（2026-12-15）：Phase B 端口连接评审修复
+
+- 发现 1：`net_graph.cpp` 把 `MetaHDLConnectionRule` 计入 named 侧并参与
+  ordered 混用校验；`moda u (x_+, 1'b0);` 以及 ordered 后接 regex/suffix rule
+  均报单个 `mhdl::infer.mixed-connections`，并清空连接避免规则被静默丢弃。
+- 发现 2：`infer.cpp` 的 `resolveInterfaceConnections` 跳过显式未连接的非
+  Default interface connection；`.*` 未匹配 interface port 不再推断 enclosing
+  interface port，保持未连接，legacy 省略端口的默认连接/向上传播不变。
+- Minor 3：同一实例重复连接同名端口（显式或隐式 `.name`）报
+  `mhdl::infer.duplicate-port` 并清空连接，不再 last-win。
+- Minor 4：用户手册修正 ordered 起始条件文案：literal、拼接、非标识符首
+  token 表达式（如 `!a`、`-a`）或括号表达式；标识符开头表达式（如 `a[0]`、
+  `a + b`）需加括号。
+- Minor 5：`lower_inst.cpp` 的 `collectInstanceComments` 接收
+  `instance.connections`，按端口保存 ordered 实参与 wildcard 的 leading/
+  trailing/gap 注释，输出到 lowering 后的 `.port(...)` 周围。
+- Minor 6/测试：`infer_direction_test.cpp` 混用测试加入 `moda u (a, 1'b0);`，
+  新增 ordered+rule、interface wildcard 未匹配、duplicate-port 用例；
+  `lower_inst_test.cpp` 新增 ordered/wildcard 注释保留与未匹配 interface
+  lowering 用例；golden manifest 新增 `port_conn_rule_mixed`、
+  `port_conn_duplicate` 两个负例（共 56 条）。
+- 文档：用户手册 org/tex/pdf 同步（102 页），
+  `docs/user_manual/metahdl_doc.pdf` 已更新；Phase B report 追加评审修复记录。
+- 验证：`cmake --build build -j8` 成功；`[port-connection]` 17 test cases /
+  548 assertions 通过；`[mhdl-parser]` 42 / 580 通过；
+  `[infer][direction]` 111 / 1873 通过；`[lower][inst]` 44 / 375 通过；
+  `ctest --test-dir build -R '^(mhdl-parser|infer-direction|lower-inst|golden|autogen)$' --output-on-failure`
+  5/5 通过。
+- 注意：lowering 对真正未连接的 interface port 输出 `.port()`；slang
+  elaboration 与 Verilator 会报 `InterfacePortNotConnected`/连接错误，单元
+  测试只验证 lowering 文本，不要求该输出可独立 elaborate。
+
+* 开发记录（2026-12-15）：Phase B duplicate-port 回归修复
+
+- 计划：`docs/plans/2026-12-15-x16-width-and-port-connection.md` Phase B
+  review follow-up；修复重复端口诊断对真实项目语料的回归。
+- 推断：`mhdlc/src/infer/net_graph.cpp` 的 `resolveInstances` 收集同一
+  实例内所有重复 named 连接，并按形态/实参文本比较：隐式 `.name`、空
+  `.port()`、显式表达式 `printCompact(*expr)`。全部完全相同时报 warning
+  `mhdl::infer.duplicate-port` 且仅保留首个连接、跳过后续重复项；任一
+  实参不同（包括 `.name` 与显式 `.port(...)` 混合）保持 error 并清空
+  实例连接。
+- 推断：`mhdlc/src/infer/infer.cpp` 的 `resolveInterfaceConnections`
+  对 `.*` 未匹配而保持未连接的 interface port 报 warning
+  `mhdl::infer.unconnected-interface-port`；lowering 仍输出 `.port()`，
+  下游 SystemVerilog elaboration 仍会拒绝，Known Limitations 已记录。
+- 测试：`infer_direction_test.cpp` 新增 identical explicit（含空白与 3 次
+  重复）、both empty、identical `.name`、conflicting explicit、`.name`
+  vs explicit 回归及 wildcard interface warning 断言；`lower_inst_test.cpp`
+  增加 identical/both-empty 只 lower 一次及 wildcard warning 验证；golden
+  新增正例 `port_conn_duplicate_identical`（manifest 共 57 条）；
+  security_smmu 测试副本修复 `ahb_ctl_0_wrapper.mhdl` 真实冲突并记录
+  README。
+- 文档：用户手册 Module Instantiation 与 Known Limitations 更新
+  duplicate-port 语义及 `.*` 未匹配 interface port 的 warning/下游限制；
+  org 重建 tex/pdf（102 页）并同步 `docs/user_manual/metahdl_doc.pdf`。
+- 验证：`cmake --build build -j8` 无工作；`[port-connection]` 19 cases /
+  690 assertions 通过；`[infer][direction]` 112 / 1996 通过；
+  `[lower][inst]` 45 / 394 通过；`[mhdl-parser]` 42 / 580 通过；
+  `ctest --test-dir build -R '^(mhdl-parser|infer-direction|lower-inst|golden|autogen|perf|top-integration|security-smmu|wx-compare)$' --output-on-failure`
+  9/9 通过（119.81 s），perf/top-integration/security-smmu/wx-compare
+  全部恢复通过；`git diff --check` 干净。
+- 注意：security_smmu 测试副本 `ahb_ctl_0_wrapper.mhdl` 原文件用两个
+  loop 对 `i_hresp6..13` 连接不同实参（依赖 wx last-win）；按 ruling
+  冲突保留 error，测试副本首个循环改为 `i<6` 以匹配 wx 有效语义，外部
+  原文件现在会报 `mhdl::infer.duplicate-port`。
+* 开发记录（2026-12-15）：x16 位宽修复、§23.3.2 端口连接与 multi-driver 位段检查
+- 计划：`docs/plans/2026-12-15-x16-width-and-port-connection.md`、
+  `docs/plans/2026-12-15-multi-driver-bit-overlap.md`。
+- 位宽（Phase A）：assignment RHS 中 unsized literal 不再注入 32 位
+  假象；常量求值支持比较/逻辑/一元归约（参数归约按实际宽度，未知不
+  猜测）；generate join 与 if/case 条件规划传入折叠参数环境。原 27 个
+  unresolved-width module：4 compile ok、11 仍 unresolved-width、12 转为
+  其它首错。
+- 端口连接（Phase B）：实现 IEEE 1800-2017 §23.3.2 ordered、explicit
+  named、implicit `.name`、wildcard `.*`；`.name` 发
+  `mhdl::infer.implicit-named-port` warning；`.*` 按 named/default 语义；
+  ordered/named/rule 混用、重复 `.*`、conflicting duplicate port 报错；
+  identical duplicate port 降为 warning；`.*` 未匹配 interface port 报
+  `mhdl::infer.unconnected-interface-port` 并保持未连接。
+- multi-driver：driver 记录闭区间位段，按 site 分组并合并；仅不同 site
+  位段重叠时报参与 site 数；同一 always/site 去重保留；warning/control
+  location 使用参与重叠的 driver。
+- x16_strip Phase C：543 source / 540 module，compile ok 237 /
+  fail 303；`ExpectedIdentifier` 0；分类 MISSING_DECL_UNUSED 24、
+  MISSING_DECL_USED 146、DECL_TYPE_DIFF 65、BODY_DIFF 2、COMPILE_FAIL 303。
+- 验证：全量 `ctest --test-dir build --output-on-failure` 45/45 通过
+  （375.39 s，`dwc-x16-strip` 149.96 s，日志
+  `/tmp/ctest_phase_c.log`）。
+
+* 开发记录（2026-12-15）：x16_strip 生成器过滤缺失模块并恢复 used ports（item 12）
+- 计划：`docs/plans/2026-12-15-x16-strip-missing-module-unknown-port.md`；
+  仅修改 `tests/slang-mhdlc/realproj/dwc/x16_strip/` 下生成器/runner/probe，
+  不改 mhdlc 编译器 missing-module/unknown-port 语义。
+- `strip_module.cpp`：
+  * 新增 `collect-modules <sources-list-file> <known-modules-file>`，逐个
+    解析 `.sv` 条目并收集 `ModuleDeclarationSyntax` 名称，排序去重写出；
+    新增 `generate <input.sv> <output-dir> [known-modules-file]`，未提供
+    known-modules 时保持原有全量保留行为。
+  * generate 先构建 `keptMembers`：仍剥离 `PortDeclaration`、
+    `DataDeclaration`、`NetDeclaration`；仅对顶层
+    `HierarchyInstantiationSyntax` 检查 `instantiation.type` 是否在
+    known-modules set，不在则丢弃，其余成员原样保留；嵌套在 generate/
+    always 等语法内的例化不做递归过滤。
+  * 新增 `OriginalPortList` 收集原始端口声明文本：ANSI header
+    （`ImplicitAnsiPortSyntax` 继承 header 沿用上一 header 文本，
+    `ExplicitAnsiPortSyntax` 保留方向/外部名）、non-ANSI header 占位，
+    以及 body `PortDeclarationSyntax` 的 header + declarator 文本；通过
+    `SyntaxPrinter` 去注释输出，保持原声明文本与 packed/unpacked 维度。
+  * 新增 `UsedPortCollector`（`SyntaxVisitor`）扫描 `keptMembers`：
+    `IdentifierNameSyntax`、`IdentifierSelectNameSyntax` 以及 shorthand
+    `.name` 连接（`NamedPortConnectionSyntax` 无 expr/openParen）计入；
+    explicit `.name(expr)` 的 formal name 与 member access 成员名不计入。
+    仅对 used ports 在原 header imports/parameters 之后、其他 body members
+    之前逐条补发原声明（必要时追加 `;`）；unused 或被删实例独用的 port
+    不恢复。
+- `run_test.sh`：解析全部 `.sv` 条目后，生成前调用 `collect-modules`
+  构建 `$TMP_DIR/known_modules.txt`（非空校验），并把路径作为第三参数传给
+  每次 `generate`；`report.tsv`/`report.md` 刷新。
+- `run_probe.sh` + `testdata/filter_ports.sv`：新增 focused 回归断言：
+  存在模块例化保留、缺失模块顶层例化删除、generate 内缺失例化保留、
+  used ANSI ports 按 `input logic [7:0] used_in;` 等原文恢复、在 body
+  `assign` 之前、used non-ANSI ports 按原 body 声明恢复、unused/被删实例
+  独用 port 不出现；既有 multi_module 与 `pex16_xplh_dllp_decoder` 断言
+  更新为允许 restored used port 声明、仍禁止顶层 net/variable 声明。
+- 全量结果（543 source / 540 module）：compile ok 241 / fail 299，
+  generation failures 0、duplicate names 0；分类 MATCH 7、
+  MISSING_DECL_UNUSED 77、MISSING_DECL_USED 3、DECL_TYPE_DIFF 140、
+  EXTRA_DECL 9、BODY_DIFF 5、MODULE_MISMATCH 0、COMPILE_FAIL 299。
+  missing-module 首错 0 行（8 个日志共 16 行诊断，全部是
+  `pex16_DWC_pcie_bridge_upcnvrt`/`pex16_DWC_pcie_gsdwncnvrt` 的
+  generate 内嵌套例化）；unknown-port 首错 87 行（126 个日志共 1678 行
+  诊断）。首错分布见 item 12。
+- 验证：`cmake --build build -j8` 成功（无待编译项）；
+  `bash .../x16_strip/run_probe.sh` PASS；`bash .../x16_strip/run_test.sh
+  --build` 完成并刷新 report；`ctest --test-dir build -R '^dwc-x16-strip$'
+  --output-on-failure` 1/1 通过（159.99 s）。
+- 注意：known-modules 集合仅收集 `.sv` 条目中声明的模块（不含仅在
+  `.svh` 中声明的 interface），因此这些 interface 的顶层例化也会被当作
+  未知类型过滤；嵌套在 generate 中的缺失模块例化按计划保留，仍有 2 个
+  名字 16 行 missing-module 诊断；`report.tsv` details 字段有截断，8 行
+  COMPILE_FAIL 的首错诊断码被截掉，故首错统计记作“截断无诊断码 8”。
+- Review 结果：known-module 集合仅含 `.sv` 条目中声明的模块，`.svh`
+  `svif/` 中声明的约 88 个 interface 类型的顶层例化被有意视为不可解析并
+  过滤，涉及 25 个 module（例 `pex16_DW_sbc_cdc_compat` 丢失
+  `pex16_DW_sbc_cdc_clk_if ... b_clk ();` 而 body 仍引用 `b_clk`）；
+  review 确认 0 个 pass→fail 回归，且 25 个受影响 module 中已有 22 个
+  原本就失败（失败模式由 missing-module 变为
+  unknown-type/unknown-port/mda），故本生成器有意把 interface 视为不可
+  解析。残留 minor 观察（语料实测影响均为 0）：仅通过 `.*` 通配使用的
+  port 不恢复（语料中无 `.*` 例化）、无方向的显式 ANSI header
+  `.name(expr)` port 不恢复（罕见形式）、x16_strip runner 本身不跑
+  Verilator（既有缺口，不属本生成器任务）。
+
+* 开发记录（2026-12-15）：.mhdl import package 解析校验（item 8）
+
+- 计划：`docs/plans/2026-12-15-mhdl-import-package-validation.md`。
+- 代码/行为：
+  * `mhdlc/include/mhdlc/ib_parser.hh`、`mhdlc/src/ib_parser.cpp`：
+    `IbFileContents` 新增 `packages`，`parseIbFile` 在收集 package
+    typedef 的同一循环记录顶层 package 名（源顺序）。
+  * `mhdlc/include/mhdlc/module_db.hh`、`mhdlc/src/module_db.cpp`：
+    `ModuleDB::addPackages` / `hasPackage` 与 `packages_` 集合；
+    `find` 在 `parseIbFile` 后注册文件 package，`mergeMetadata` 注册
+    `type.package`（覆盖 `db.add(parseIbInterface(...))`）。
+  * `mhdlc/src/driver.cpp`：`loadSystemVerilogFile` 解析成功后注册
+    `contents.packages`，使显式 `.sv`/`.v` 输入与已加载依赖的 package
+    可见。
+  * `mhdlc/src/infer/infer.cpp`：新增匿名命名空间
+    `validatePackageImports`，在 `inferModule` 的 `buildModuleIR` 之后
+    递归遍历语法树中的 `PackageImportDeclarationSyntax`（覆盖 package 体
+    与嵌入式 module 头）；已知集合 = 同单元
+    `collectPackageConstants`（含 inline `include 展开）+
+    `externalPackages` + `db.hasPackage`；每个未知 package 每编译单元
+    在首个 import 的 package token 报一条
+    `mhdl::infer.unknown-package` `Severity::Error`，文案含 package 名、
+    `` `include `` 与 `command line` 指引；失败 unit 由既有
+    `infer::hasErrors` 阻止输出。
+- 测试/变体：
+  * `tests/slang-mhdlc/syntax/ib_parser_test.cpp` 新增 package 名收集
+    用例（仅常量 package + 带 typedef package + import）。
+  * `tests/slang-mhdlc/infer/module_db_test.cpp` 新增 before/after
+    `find` 的 `hasPackage` 与 `addPackages` 用例。
+  * `tests/slang-mhdlc/parameter/infer_params_test.cpp`：既有 package
+    测试补 `unknown-package` 断言（withExternal 无、withoutExternal 有
+    error 且含 cp/`include/command line）；新增
+    `[infer][params][package][import]` 5 个 SECTION：同单元后置 package
+    通过且宽度折叠、未知 wildcard+item 每 package 仅 1 条错误且位置为
+    首个 package token（offset 7）、package 体内悬空 import 仅报
+    `inner_pkg`、ModuleDB（`typed_ip.sv`）package 满足导入、
+    `externalPackages` 满足导入。
+  * `tests/slang-mhdlc/syntax/lower_verilog_test.cpp`：既有
+    “a package import is a fatal verilog diagnostic” 负例补同单元
+    package 声明（位于 import 之后以保留首个 unsupported 位置），不改变
+    Verilog-unsupported 断言。
+  * `tests/slang-mhdlc/parameter/driver/run_test.sh`：新增
+    `unknown_pkg`（rc=1、`unknown_pkg.mhdl:1:`、`error:`、
+    `mhdl::infer.unknown-package`、package 名/`include/command line、
+    不生成 `.sv`）、`import_inc`（显式 `include 成功并过 Verilator）、
+    `sep_import_first`（导入方先于 `.mhdl` 包失败不输出；既有
+    package-first `sep_ok.f` 仍成功）、`import_sv_pkg`（命令行 `.sv`
+    包即使列在 `.mhdl` 后仍成功并过 Verilator）、`import_dep_pkg`
+    （懒加载 SV 依赖中的 package 满足导入并过 Verilator）。
+- 手册：`docs/user_manual/org/metahdl_doc.org` Packages 补充 import
+  校验规则、可见来源、失败码与引导、`include/编译顺序说明及去重语义；
+  org 重建 tex/pdf（102 页）并同步 `docs/user_manual/metahdl_doc.pdf`。
+- 验证：`cmake --build build -j8` 成功；
+  `mhdlc_tests "[ib-parser]"` 27 cases / 432 assertions 通过；
+  `"[module-db]"` 9 / 112 通过；
+  `"[infer][params][package][import]"` 1 / 22 通过；
+  `"[infer][params][package]"` 2 / 41 通过；
+  `"[infer][params]"` 23 / 345 通过；
+  `"[lower][skeleton][typed]"` 16 / 164 通过；
+  `bash tests/slang-mhdlc/parameter/driver/run_test.sh --build` rc=0
+  （全部新正例 Verilator lint 通过）；
+  `ctest --test-dir build -R '^(ib-parser|module-db|infer-params|infer-direction|infer-width|lower-skeleton|driver|e2e-compile|golden|autogen|svug|real-mhdl)$' --output-on-failure`
+  12/12 通过（77.22 s）；全量串行
+  `ctest --test-dir build --output-on-failure` 45/45 通过（366.15 s，
+  日志 `/tmp/ctest_import_pkg.log`）。
+- x16_strip report 刷新（未手改）：543 source / 540 module，
+  compile ok 192 / fail 348；分类 MATCH 3、MISSING_DECL_UNUSED 61、
+  MISSING_DECL_USED 2、DECL_TYPE_DIFF 124、EXTRA_DECL 1、BODY_DIFF 1、
+  MODULE_MISMATCH 0、COMPILE_FAIL 348。首错分布：unknown-package 201
+  （多数由原先 unknown-type/unknown-port 等前移）、unknown-port 66、
+  mda-shape-unresolved 41、unknown-type 18、unresolved-width 6、
+  instance-width-conflict 6、details 截断无诊断码 6、modport-mismatch 2、
+  generate-cross-block-reference 1、lower.instance-array 1。
+- 独立 Review：通过（无 Critical/Important 意见）。minor 意见已在本轮处理：
+  更新 `driver.cpp` 中过时的 `packageConstants_` 注释（导入未编译/未解析
+  package 由推断报 `mhdl::infer.unknown-package`，宽度可能仍未解析）；
+  补充嵌入式 module header 未知 package 与两个不同未知 package 各报一条的
+  测试覆盖；missing token skip 属 parser 错误范畴，保持不动；runner 生成的
+  untracked fixture 由 `run_test.sh` 重建，不需要入库。
+
+* 开发记录（2026-12-16）：x16_strip 生成器恢复原始 include（item 13）
+- 计划：`docs/plans/2026-12-16-x16-strip-restore-includes.md`。
+- 改动文件（未提交；保留 main worktree 与 `tests/` 仓库既有未提交改动）：
+  * `tests/slang-mhdlc/realproj/dwc/x16_strip/strip_module.cpp`：新增
+    `collectRootIncludes`，`runGenerate` 在 header imports/parameters/
+    restored ports/body 之前输出 root `` `include ``；只有
+    `directive.location()` 有效且 buffer 为 root buffer 的 active include
+    被保留（invalid location 与 nested include 跳过），保持源顺序与原文。
+    无 include 源输出与改前生成器 byte-identical。文件头注释补充该行为。
+  * `tests/slang-mhdlc/realproj/dwc/x16_strip/run_probe.sh` 与
+    `testdata/`：新增 6 个 fixture（`include_pkg.svh`、`include_defs.vh`、
+    `include_nested_inner.svh`、`include_nested_outer.svh`、
+    `include_ports.sv`、`include_nested.sv`）及断言：root include 源顺序
+    （第 1/2 行、恰好 2 条）、nested include 不单独输出、include 位于
+    import/ports/assign 之前、ports/assign 保留、无 include 源不输出
+    `` `include ``、`mhdlc -mb/-I testdata` 编译成功并产出 `.sv`、
+    Verilator lint 通过。fixture 模块头使用 `import ...::*;` 以便
+    Verilator 解析 `IW`/`OUTER_W`（计划片段已对齐）。
+  * `report.tsv` / `report.md` 由 `run_test.sh --build` 刷新（gitignored，
+    未手改）；`docs/workbook.org` item 13 与本节；
+    `.superpowers/sdd/2026-12-16-x16-strip-restore-includes/task-1-3-report.md`。
+- 未改 mhdlc 编译器语义。
+- 验证命令与结果：
+  * `cmake --build build -j8`：成功，仅重编 `strip_module.cpp` 并链接
+    `dwc_strip_module`，无新告警。
+  * `bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_probe.sh`：
+    `x16-strip probe: PASS (synthetic fixtures + pex16_xplh_dllp_decoder)`；
+    两个 include fixture 经 mhdlc 编译 rc=0 且 Verilator 5.050 lint 通过；
+    review 验证移除 restored include 后 mhdlc 报
+    `[mhdl::infer.unknown-package]`（断言 load-bearing）。
+  * `bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`：
+    rc=0，543 source / 540 module，compile ok 240 / fail 300；
+    MATCH 7、MISSING_DECL_UNUSED 77、MISSING_DECL_USED 2、
+    DECL_TYPE_DIFF 138、EXTRA_DECL 8、BODY_DIFF 8、MODULE_MISMATCH 0、
+    COMPILE_FAIL 300。首错分布：unknown-port 74、unknown-type 64、
+    unknown-package 58、mda-shape-unresolved 47、unresolved-width 38、
+    details 截断无诊断码 8、instance-width-conflict 6、modport-mismatch 2、
+    generate-cross-block-reference 1、generate-bounds-unresolved 1、
+    lower.instance-array 1。540 个生成 `.mhdl` 中 507 个共 1135 行
+    root `` `include ``，nested inner include 0 行。
+- Before → after（对比 2026-12-15 item 8 刷新后的 report）：compile ok
+  192 → 240（+48）、compile fail 348 → 300（-48）、unknown-package 首错
+  201 → 58（-143）；MATCH 3 → 7、MISSING_DECL_UNUSED 61 → 77、
+  MISSING_DECL_USED 2 → 2、DECL_TYPE_DIFF 124 → 138、EXTRA_DECL 1 → 8、
+  BODY_DIFF 1 → 8、MODULE_MISMATCH 0 → 0。更多模块越过 package 解析后
+  进入后续阶段导致非 COMPILE_FAIL 分类上升，属进展效应。
+- 残留失败：58 个模块仍以 `unknown-package` 为首错，其 root `.sv` 本身
+  未 include package 声明（例 `pex16_DWC_pcie_ctl_pkg`、`pex16_pipe_regif_pkg`、
+  `pex16_DW_sbc_cdc_pkg`）或包文件无法经 `-ib "$DWC_SRC"` 到达，不在
+  include 恢复可解范围。残留风险：root include 之前的 `` `define `` 宏
+  不恢复；x16_strip runner 不跑全量 Verilator（既有缺口）。
+- Review 结果：APPROVED，0 Critical / 0 Important / 3 Minor。三项 Minor
+  均已修复并复验：invalid location 改为拒绝
+  （`if (!location.valid() || location.buffer() != rootBuffer) continue;`）；
+  `run_probe.sh` 增加无 include 源不输出 include 的断言（测试 Agent 完成，
+  本任务未改 `run_probe.sh`）；`strip_module.cpp` 文件头注释补充 root
+  `` `include `` 在 imports/parameters/ports/body 之前按源顺序重发、
+  nested include 被抑制的说明。
+
+* 开发记录（2026-12-16）：Known Limitations 增加代码示例
+- 改动文件（未提交；未改 mhdlc 编译器源码、`strip_module.cpp` 或测试，
+  保留既有未提交改动）：
+  * `docs/user_manual/org/metahdl_doc.org`：在 `* Known Limitations` 下
+    的 Port and Interface Inference、Generate Constructs、Multiple-Driver
+    Bit Ranges、Typed Nets、Output Modes 各限制条目中，新增 10 个
+    `***` 子标题与 23 个带 `#+caption:` 的 `#+begin_src verilog -n`
+    示例块；保留原有正文与限制说明，并修正已过时的 `Typed Nets` 条目。
+  * `docs/user_manual/org/metahdl_doc.tex`：由 pty 构建自动重新生成的
+    LaTeX（未手改）。
+  * `docs/user_manual/metahdl_doc.pdf`：同步重新构建的 PDF。
+  * `docs/workbook.org`：本开发记录。
+- 新增代码示例（每个限制组列出被拒绝/不支持形式和可用的改写，并注明
+  实际诊断消息或诊断码）：
+  1. Ordered port connections：标识符开头的顺序连接被拒绝
+     （`mhdl::infer.unknown-port`），改用括号包住首个实参
+     `moda u ((a), (b), (y));`。
+  2. Instance arrays：数组实例不接受 `.*` 等非显式连接
+     （`mhdl::lower.instance-array`），改用显式 `.port(actual)`。
+  3. Interface compound actuals：接口复合实参 `bus.req` 被拒绝
+     （`mhdl::infer.unresolved-interface`），改用接口实例名 `bus`。
+  4. Unconnected interface ports under wildcard：`.*` 找不到匹配接口时
+     发出 `mhdl::infer.unconnected-interface-port` 并生成 `.bus()`；
+     补 `bus_if bus();` 后可生成 `.bus(bus)`。
+  5. Interface array dimension folding：维度 `DEPTH:0` 或参数替换后
+     `N-1:0` 不能折叠到常量时报
+     `mhdl::infer.interface-array-unresolved`；使用可折叠维度
+     `bus_if bus[CNT-1:0]();` 配字面量 `.N(4)`。
+  6. Interface instances inside generate blocks：generate 内无括号的
+     `bus_if bus;` 报 `mhdl::infer.generate-unsupported`；改为模块作用域
+     声明 `bus_if bus();` 后在 generate 中连接。备注带括号形式会原样
+     透传、不做接口推断/校验且不产生 enclosure port。
+  7. Interface member direction and modport access：通过显式 modport
+     端口写入 input 或访问未列出成员分别报
+     `mhdl::infer.interface-member-direction` 与
+     `mhdl::infer.interface-member-not-accessible`；给出合法读写示例。
+  8. Multiple-driver bit-range overlap：重叠位段 `[3:2]` 与 `[4:3]`
+     报 `mhdl::infer.multi-driver`；不重叠位段 `[3:2]` 与 `[1:0]`
+     可通过；另说明整网/运行时索引按整网覆盖处理。
+  9. Typed internal nets and inout connections：连续驱动的内部
+     typed signal 生成 `wire io_pair_t bus;`，可连接实例 `inout`；
+     顶层显式 `inout io_pair_t pad;` 生成 `inout wire io_pair_t pad;`；
+     同一 typed signal 同时过程赋值与连续赋值报
+     `mhdl::infer.mixed-driver`。
+  10. Verilog-2001 interface and typed declarations：`-verilog` 下接口
+      实例/接口连接与 typed 声明分别报 `mhdl::verilog-unsupported`；
+      支持方式为省略 `-verilog` 使用默认 SystemVerilog 模式。
+- 验证命令与结果：
+  * 在 `docs/user_manual/org` 执行
+    `python3 -c 'import pty,sys; sys.exit(pty.spawn(["make","metahdl_doc.pdf"]))'`
+    （输出写入 `/tmp/mhdlc_doc_probe/make_pdf3.log`）：`make_rc=0`，
+    `Output written on metahdl_doc.pdf (107 pages)`；构建前 102 页
+    （+5 页）。重新生成的 PDF 已同步到 `docs/user_manual/metahdl_doc.pdf`
+    （sha256 `5c5089202389d16061543ab3e3207155a3458914b53f33353f7bb46e82a25faf`，
+    与 `org/metahdl_doc.pdf` 一致）；`pdfinfo` 确认 `Pages: 107`。
+  * 所有诊断文本通过 `build/mhdlc` 与 `tests/slang-mhdlc/fixtures/`
+    （`moda`、`if_ip`、`if_array_ip`、`access_if`、`typed_io_ip`）在
+    临时目录 `/tmp/mhdlc_doc_probe/` 下的最小输入逐一验证；未改测试。
+  * 示例格式检查：23 个 `#+begin_src` 与 `#+end_src` 配对、23 个
+    `#+caption:`；PDF 文本抽取检查第 39–47 页示例与 Listing 编号。
+- 关注点：
+  * 原 `Typed Nets` 条目声称 typed internal signal 按变量声明并会在
+    `inout` 连接时报 `InOutVarPortConn`，与当前实现不符；已按
+    `infer.cpp`/`decl_emit.cpp` 行为改写为连续驱动生成 `wire <type>`、
+    混合驱动报 `mhdl::infer.mixed-driver`、顶层 typed `inout` 生成
+    `inout wire <type>`。这是本次对既有文字的唯一实质修正。
+  * 探针发现 `if_array_ip #(.N(CNT))` 即使 `parameter CNT = 4` 当前仍会
+    报 `mhdl::infer.interface-array-unresolved`；文档支持示例因此使用
+    字面量 `.N(4)`，未改编译器。
+  * 手册既有 LaTeX overfull hbox 警告仍在（未新增来自本次段落的警告；
+    长诊断消息改为普通引文，诊断码放在短代码/注释中）。
+  * 任务给出的 `cp metahdl_doc.pdf ../../metahdl_doc.pdf` 从
+    `docs/user_manual/org` 实际会落到未跟踪的 `docs/metahdl_doc.pdf`；
+    已改同步到受跟踪的 `docs/user_manual/metahdl_doc.pdf` 并删除误生成的
+    `docs/metahdl_doc.pdf`。
+
+* 开发记录（2026-12-16）：Known Limitations 全面复核
+- 范围：逐条复核 `docs/user_manual/org/metahdl_doc.org` 的
+  `* Known Limitations`（含 Port and Interface Inference、Generate
+  Constructs、Multiple-Driver Bit Ranges、Typed Nets、Output Modes、Data
+  and Type Declarations、Processes、Compiler Commands、Predefined Macros
+  and Pragmas、IP Base Files），用当前实现/测试和既有 `build/mhdlc`
+  最小探针验证。未改 mhdlc 编译器源码、slang 源码或测试；未运行
+  `cmake --build`；未提交。
+- 审计表（分类定义：STILL_VALID 仍按原描述成立；PARTIALLY_VALID 行为
+  已变化需改写；STALE 已支持应删除；NEEDS_FIX 暴露编译器缺陷应转 TODO）：
+
+  | 限制条目 | 分类 | 证据与处理 |
+  |---|---|---|
+  | Ordered port connections | PARTIALLY_VALID | 顺序连接已支持：首实参为括号、字面量或非标识符表达式时进入有序模式（`moda u ((a),(b),(y))`、`moda u (1'b0,a,b)` 探针 rc=0）；首个裸标识符仍按旧同名连接处理，`moda u (a,b,y)` 报 `mhdl::infer.unknown-port`（"module 'moda' has no port 'a'"）；`a[0]`/`a + b` 开头解析报 `ExpectedToken`。已改写条目和示例顺序，删除“首个实参必须括号”旧限制。 |
+  | Instance arrays | STILL_VALID | `moda u[1:0] (.*);` 报 `mhdl::lower.instance-array`（完整文案已核对）；显式 `.port(actual)` 形式接受并保留数组实例。 |
+  | Interface compound actuals | STILL_VALID | `.bus(bus.req)` 报 `mhdl::infer.unresolved-interface`；补充数组元素 `bus[k]`/`bus[k][j]` 越界诊断 `mhdl::infer.interface-array-out-of-bounds`（`bus[4]` on `bus[3:0]` 精确消息）及符号索引不静态检查。 |
+  | Unconnected interface ports under wildcard | STILL_VALID | `if_ip u (.*)` 无本地 `bus` 时告警 `mhdl::infer.unconnected-interface-port`，生成 `.bus()`；补 `bus_if bus();` 后连接 `.bus(bus)`。 |
+  | Interface array dimension folding | PARTIALLY_VALID | 显式接口端口可用模块参数并保留源维度（`bus_if.slave_mp bus[N-1:0];` 配 `.N(4)` 成功）；但父参数覆盖 `.N(CNT)` 不折叠、package localparam 不折叠，均报 `mhdl::infer.interface-array-unresolved`（精确文案已核对）；`DEPTH:0` 同样报错。 |
+  | Interface type/modport resolution | PARTIALLY_VALID / NEEDS_FIX（TODO 19） | 未知接口实例 `missing_if bus();` 报 `mhdl::driver.missing-module`；类型/mismatch 分别报 `interface-type-mismatch`/`modport-mismatch`；但显式 `.mhdl` 接口端口引用不可达定义（`missing_if.slave_mp bus;`）静默接受且不校验成员，已记 TODO 19。 |
+  | Explicit interface port syntax | PARTIALLY_VALID | 支持 `iface.modport name;`（可带 unpacked 维度）；无 modport 的 `iface name;` 按实例解析（生成 `iface name();`）；`input bus_if bus;` 报 `mhdl::infer.unknown-type`，连接接口端口时另报 `mhdl::infer.unresolved-interface`。 |
+  | Interface instances inside generate blocks | STILL_VALID | generate 内无括号 `bus_if bus;` 报 `mhdl::infer.generate-unsupported`（"MetaHDL 'instance' is not supported ..."）；带括号 `bus_if bus();` 原样透传、不推断/校验、不产生 enclosure port。 |
+  | Interface member direction/modport access | PARTIALLY_VALID | 未知成员报 `mhdl::infer.interface-member-unknown`（"interface 'access_if' has no member 'unknown'..."）；显式/推断端口按 modport 报 `interface-member-direction`/`interface-member-not-accessible`；声明实例层次访问不受 modport 限制。补充单层成员与无信号表 interface 不检查的边界。 |
+  | Unpacked interface signals | PARTIALLY_VALID / NEEDS_FIX（TODO 17） | unpacked 整体赋值/选择报 `mhdl::infer.unpacked-assignment`，同类型拷贝允许并告警 `unpacked-type`，cast/pattern 依直接/alias-package-inline 报 `unpacked-assignment` 或 `m2-unsupported`；接口信号 declarator unpacked 维度未入信号表（`bus.mem[0]` 读报警 `m2-unsupported`、写静默透传），已记 TODO 17。 |
+  | Explicit modport actual | STILL_VALID | `.try_port(t.sendmode)` 报 `mhdl::infer.unresolved-interface`（精确消息 "requires an interface instance name or array element, got 't . sendmode'"）；既有 TODO SVUG 3。 |
+  | Interface instances with own ports | STILL_VALID | `ports_if inst(.clk(clk));` 静默生成 `ports_if inst();`；既有 TODO SVUG 4。 |
+  | Undeclared nets inside generate loops | STILL_VALID | 循环内 `assign x=1'b0` 不计 driver，块外读仍推断 `input logic x`；命名 generate-local 信号块外引用报 `mhdl::infer.generate-cross-block-reference`（精确文案已补）；未声明实例连接网按现规则提升。既有 TODO（仓库与工具 7），手册补示例。 |
+  | Generate Constructs（两个条目） | STILL_VALID | 未知条件/选择/边界报 `mhdl::infer.generate-bounds-unresolved`；激活 generate 内不支持的 MetaHDL 声明/实例/ff/fsm/命令报 `mhdl::infer.generate-unsupported`，文案引用源位置并给出迁移建议。 |
+  | Multiple-Driver Bit Ranges | STILL_VALID | 常量 bit/简单 packed 范围按区间重叠；整网、运行期索引、genvar 索引、indexed part-select、多维、成员写按整网覆盖。重叠示例报 "net 'lane_en' has 2 drivers"，不重叠无告警。 |
+  | Typed Nets | STILL_VALID | 连续驱动 typed internal signal 生成 `wire <type>`、纯过程为变量、mixed 报 `mhdl::infer.mixed-driver`；顶层 typed `inout` 生成 `inout wire <type>`；探针与文档一致。 |
+  | Output Modes（两个条目） | STILL_VALID | `-verilog` 下接口实例/连接与 typed 声明分别报 `mhdl::verilog-unsupported` 且不产出；默认 SystemVerilog 模式支持。 |
+  | Data: enum literal promotion | STILL_VALID | 未限定 enum 标号仍被推断为 `input logic GREEN/RED`，下游可能报 `Redefinition`；既有 TODO SVUG 1。 |
+  | Data: unpacked struct/union | PARTIALLY_VALID | 补充同类型整体拷贝允许、直接 cast/pattern 报 `unpacked-assignment`、经 alias/package/inline 类型报 `m2-unsupported`（精确消息）、unpacked type 带 packed 维报 `unsupported-decl-width`。既有 TODO SVUG 5 已完成。 |
+  | Data: packed union in packed struct | STILL_VALID | parser 报 `ExpectedDeclarator`，独立 packed union 支持；既有 TODO SVUG 8。 |
+  | Data: parameter type ports | STILL_VALID | 本模块端口上的 `parameter type T` 报 `mhdl::infer.unknown-type`；导入 SV 模块支持参数化端口类型；既有 TODO SVUG 6。 |
+  | Data: unpacked MDA loop-variable shape | STILL_VALID | 形状依赖循环变量的 unpacked MDA 报 `mhdl::infer.mda-shape-unresolved`；常量索引/切片/part-select 支持；既有 TODO SVUG 7。 |
+  | Processes: always_ff multiple events | STILL_VALID | 多事件控制原样输出，生成 SV 违反 9.2.2.4（下游报 `AlwaysFFEventControl`）；已补 `always_ff` 示例；既有 TODO SVUG 2。 |
+  | Compiler Commands in generate | STILL_VALID | pass-through 分支把 `metahdl message "leak";` 原样写入生成源不执行；激活分支报 `mhdl::infer.generate-unsupported`；补示例；既有 TODO 编译器 5。 |
+  | Predefined macros | STILL_VALID | 未预定义 `SYNTHESIS`/`SYSTEMVERILOG`/`VERILOG_*`，条件走 else 无诊断；更新为精确宏集合；既有 TODO SVUG 9、10。 |
+  | Parameter pragma preservation | PARTIALLY_VALID | 行注释 `// synopsys enum colors` 保留但脱离参数声明、位于端口声明后；行内块注释被丢弃；statement/case-header pragma 保留；已改写文案并补示例；SVUG TODO 11 已更新。 |
+  | IP Base Files（两个条目） | STALE | 探针 `body_lp_ip` 中模块体 localparam `W=8` 正常解析为 `[7:0]`（rc=0）；合法参数化模块头 `module param_imp_ip import p_imp::*; #(parameter int N=4) (...)` 接受并解析类型（`ib_param_imp_clean` rc=0，类型错误探针证明类型已知）。两条均已删除整个 IP Base Files 子节。 |
+
+- 手册改动（`docs/user_manual/org/metahdl_doc.org`）：
+  * 重写 Ordered port connections、Interface array dimension folding、
+    Interface type resolution、Explicit interface port syntax、Interface
+    member direction/modport access、Unpacked interface signals、Generate
+    Constructs/Compiler Commands/Predefined Macros/Pragmas/Unpacked data
+    等条目，使限制与当前精确诊断/行为一致；删除 IP Base Files 子节。
+  * 在 Port and Interface Inference 及相关组新增/调整最小示例，覆盖
+    括号顺序连接（支持形式在前、首裸标识符 legacy 形式在后）、位置越界、
+    显式接口端口/未知类型、接口数组参数覆盖、未连接通配、成员未知/
+    modport 方向、unpacked interface、自带端口接口、generate 未声明网与
+    跨块引用、always_ff、pass-through 命令、pragma 位置等。
+  * 更新 Known Limitations 开头 fixture 列表（加入 `unpacked_if`、
+    `vec_if`、`ports_if`、`try_if`/`try_ip`）并说明示例默认假定接口定义
+    通过正常查找可达。当前小节含 40 对 `#+begin_src`/`#+end_src` 与
+    40 个 `#+caption:`（原 23 对/个）。
+- 验证命令与结果：
+  * 在 `docs/user_manual/org` 执行
+    `python3 -c 'import pty,sys; sys.exit(pty.spawn(["make","metahdl_doc.pdf"]))'`
+    （日志 `/tmp/mhdlc_audit/make_pdf.log`）：`make_rc=0`，
+    `Output written on metahdl_doc.pdf (110 pages)`；构建前 107 页
+    （+3 页）。`metahdl_doc.tex` 由构建自动重生成（未手改）。
+  * 同步：`cp docs/user_manual/org/metahdl_doc.pdf
+    docs/user_manual/metahdl_doc.pdf`；`cmp` 两者一致；`pdfinfo` 确认
+    `Pages: 110`、`File size: 354862 bytes`、`CreationDate: Wed Dec 16
+    09:55:52 2026 CST`。按任务给出的 `cp metahdl_doc.pdf
+    ../../metahdl_doc.pdf` 会落到未跟踪的 `docs/metahdl_doc.pdf`，故未保留
+    该误生成路径（已同步到受跟踪的 `docs/user_manual/metahdl_doc.pdf`）。
+  * 探针：使用现有 `build/mhdlc -mb <cases> -ib <fixtures> -o <out> <case>.mhdl`
+    在 `/tmp/mhdlc_audit/` 下运行最小用例（订单连接 ordered_ident /
+    ordered_paren / ordered_literal、instance array、接口数组越界/参数化、
+    接口类型/成员/modport、unpacked interface、generate、multi-driver、
+    typed nets、-verilog、IP base 等）；诊断文本与文案均逐条对照。
+    未运行 `cmake --build`，未跑全量 ctest（文档审计任务，编译器源和测试
+    未改）。
+- 发现的编译器缺陷（仅记 TODO，未改代码）：
+  * 新增 TODO 17：interface signal declarator 的 unpacked 维度未记入 IB
+    信号表，`bus.mem[0]` 读告警 `m2-unsupported`、写静默透传。
+  * 新增 TODO 18：导入 SV 模块中无 modport 的 interface 端口
+    （`module m (unpacked_if bus);`）被 parser 当数据端口，生成
+    `VariablePortHeader`，推断出 `unknown-port-width` 并同时发出
+    `input unpacked_if bus;` 与本地实例 `unpacked_if bus();`。
+  * 新增 TODO 19：`.mhdl` 显式 interface 端口引用不可达 interface 定义时
+    静默接受、无成员/类型校验（`missing_if.slave_mp bus;`）。
+  * 新增 TODO 20：interface 数组维度折叠不解析父模块参数覆盖
+    （`.N(CNT)`）与 package localparam；当前只能使用字面量 `#(.N(4))`
+    或显式模块参数端口维度。
+  * 既有 TODO 对应项：SVUG 1（enum）、2（always_ff）、3（显式 modport
+    实际参数）、4（interface 自身端口）、6（parameter type 端口）、7（MDA
+    循环变量形状）、8（嵌套 packed union）、9/10（预定义宏）、11
+    （pragma，本次更新为行注释保留但脱离/块注释丢弃的精确描述）；编译器 5
+    （generate pass-through 命令）；仓库与工具 7（generate 未声明网）。
+- 关注点：
+  * LaTeX 构建日志仍有既有及本次文本引起的 Overfull hbox 警告
+    （前次 81 条，本次 97 条；长诊断消息和 `mhdl::...` 标识符在窄列中
+    难断行，例如 tex 行 2761、2794、2946、3015），未阻断构建，PDF 正常
+    生成 110 页；未为此改动版式或正文结构。
+  * 任务要求的 `../../metahdl_doc.pdf` 相对 `docs/user_manual/org` 会落到
+    未跟踪的 `docs/metahdl_doc.pdf`；已保持仓库既有同步到
+    `docs/user_manual/metahdl_doc.pdf` 的做法，未留下 stray PDF。
+  * 工作树中已有大量未提交的编译器/测试相关改动（非本次文档审计产生），
+    均未触碰或回退；本次仅改动手册 org/tex/pdf 与 workbook。
+
+* 开发记录（2026-12-16）：unresolved-width / 常量函数 / genvar / typed 数组收尾（item 14/15/16/21/22）
+- 范围：`docs/plans/2026-12-16-unresolved-width-constant-function-genvar.md`
+  与 `docs/plans/2026-12-16-generate-typed-array-port.md` 的最终
+  review-fix cycle；未创建 git commit。最终 re-review 3 指出的
+  range-select one-dependent 边界已修复并回归通过；新增 oracle 失败上下文
+  warning 与定向测试。全量单测、driver/golden、x16_strip 均通过。
+- 最终 review-fix cycle 变更：
+  * fail-closed two-override-dependent joins：两个结构不同且都
+    override-dependent 的宽度候选不再按默认折叠值比较排序。
+    `joinWidth` 返回 symbolic `WidthExpr::max`，`reduceMaxValue` 保留
+    原始 symbolic Max，`spellExprForEnv` 在需要排序时返回 `nullopt`；
+    单个 override-dependent 候选对具体候选的优先级与 concrete 数值
+    max 保持不变。
+  * symbolic max 输出为常量三元范围：`widthRangeText` 把可拼写的
+    `WidthExpr::Max` 左折叠为 `((a > b) ? a : b)`，例如
+    `[((P > Q) ? P : Q) - 1:0]`；仅含 `Unknown` 的宽度不可拼写并保持
+    空范围。`unresolved-width` loop 只报告含 `Unknown` 的复合宽度，
+    纯 symbolic max 不再报错；原有 `max(...)` 文本仍用于 `toString()`
+    与诊断。
+  * genvar 从输出范围中拼写掉：`spellAllOperands` 递归拼写所有
+    override-dependent max 操作数，genvar 替换为迭代 spelling
+    （`gv1` -> `NUM_PROT_INST - 1`，
+    `gv1 * PROT_RANGE + PROT_RANGE` -> `NUM_PROT_INST * PROT_RANGE`），
+    模块参数保持 symbolic；`genvar_width` 输出
+    `logic [((NUM_PROT_INST * PROT_RANGE > PROT_RANGE) ? NUM_PROT_INST * PROT_RANGE : PROT_RANGE) - 1:0] dataout_tmp;`
+    （无 genvar 名，Verilator lint 通过）。
+  * `$display(P)` warning：warning 抑制仅对
+    `$clog2`/`$bits`/`$floor`/`$ceil` 生效；参数依赖的非标准系统调用
+    （如 `$display(P)`）仍在每个调用点报告一次
+    `mhdl::infer.constant-call-unevaluable`（新增回归覆盖，保持
+    `$display(1)` 既有行为）。
+  * item 22：generate 与模块作用域的 typed 数组元素连接解析声明元素的
+    `TypeState`，完整单 bit-select 链覆盖全部已声明 packed/unpacked
+    维度即匹配 typedef port；partial/range、member、scalar typed-net
+    select、选择器过多/过少与未声明基名仍拒绝；generate 内可见外层模块
+    声明，迭代内声明遮蔽外层；声明数组的 `TypeState` 不变；
+    `shapeOfSelectBase` 修复 unpacked typedef 元素宽度（`frame_s` 33
+    位、`kind_e` 8 位）。
+  * oracle 失败上下文：`OracleResult`/`ConstantValueResult` 增加
+    `context`，记录首个 parse/elaboration 错误的源码行；
+    `mhdl::infer.oracle-failed` warning 追加 `; near: <源码行>`，让用户
+    直接看到触发 oracle 失败的声明。新增 oracle context 定向测试。
+- 手册同步（`docs/user_manual/org/metahdl_doc.org`）：
+  * `*** Parameters` 新增常量表达式求值说明：用户定义常量函数（常量
+    实参）、`$clog2`/`$bits`/`$floor`/`$ceil`、拼接与深层条件表达式经
+    slang 求值；不可求值的标准系统调用告警
+    `mhdl::infer.constant-call-unevaluable`；参数化宽度保持 symbolic，
+    无法对每个 override 排序的 join 输出常量三元范围。
+  * `** Packages` 补充 `import pkg::*;`/`import pkg::type;` 使 package
+    typedef（enum/struct/union）在模块作用域无限定可见、本地 typedef
+    遮蔽 imported 名、歧义 wildcard 名报 `mhdl::infer.unknown-type`，
+    以及外部 `.v`/`.sv` 输入或实例化模块依赖中的 package typedef 经同一
+    import lookup 解析。
+  * `*** Data types and arrays` 补充 typed 数组元素连接到 typed port：
+    覆盖全部已声明 packed/unpacked 维度的完整单 bit-select 链
+    （模块作用域与 generate 循环内均支持，含 `frame_s ack [CNT-1:0];`
+    spelling）；partial/range/member/scalar select 与选择器数量不符报
+    `mhdl::infer.type-mismatch`。
+  * Known Limitations `** Typed Nets` 增加一条残余限制 bullet：仅接受
+    完整元素链，partial/range、member、scalar typed-net select 与错误
+    选择器数量仍拒绝。
+- 验证命令与结果（最终计数）：
+  * `./build/tests/slang-mhdlc/mhdlc_tests`：All tests passed（9742
+    assertions / 780 test cases）。
+  * `./build/tests/slang-mhdlc/mhdlc_tests "[infer][width]"`：All tests
+    passed（1652 assertions / 119 test cases）。
+  * `./build/tests/slang-mhdlc/mhdlc_tests "[genvar]"`：All tests passed
+    （107 assertions / 11 test cases）。
+  * `./build/tests/slang-mhdlc/mhdlc_tests "[infer][generate]"`：All
+    tests passed（935 assertions / 100 test cases）。
+  * `bash tests/slang-mhdlc/parameter/driver/run_test.sh --build`：
+    rc=0，`driver: generated SV Verilator lint passed`，覆盖
+    `genvar_width`、`genvar_width_local_range`（defaults 与
+    `-GDATA_WD=256`）、`symbolic_max_width`（defaults 与 `-GP=20`）以及
+    range-select/genvar-zero-trip 新用例的 Verilator lint。
+  * `bash tests/slang-mhdlc/syntax/golden/run_test.sh --build`：rc=0，
+    `golden: 57 case(s) passed`，含 `generate_inst` 的
+    elaboration/Verilator 检查。
+  * `bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`：
+    rc=0；543 sources / 540 modules，compile ok 300，compile failed 240，
+    MATCH 7，`mhdl::infer.unresolved-width` first errors 0，generation
+    failures 0，duplicate names 0；COMPILE_FAIL table 合计 240。
+  * x16 before/after（最终修复）：compile ok 291 -> 300，compile failed
+    249 -> 240，MATCH 7 -> 7，unresolved-width first errors 12 -> 0。
+- 手册构建：在 `docs/user_manual/org` 执行
+  `python3 -c 'import pty,sys; sys.exit(pty.spawn(["make","metahdl_doc.pdf"]))'`，
+  `make_rc=0`，`Output written on metahdl_doc.pdf (111 pages)`；
+  `docs/user_manual/org/metahdl_doc.tex` 由构建自动重生成。按题目命令
+  `cp metahdl_doc.pdf ../../metahdl_doc.pdf` 实际落到未跟踪的
+  `docs/metahdl_doc.pdf`，已同步到受跟踪的
+  `docs/user_manual/metahdl_doc.pdf`（`cmp` 一致，`pdfinfo`：Pages 111，
+  358379 bytes）并移除 stray PDF；未留下 `docs/metahdl_doc.pdf`。

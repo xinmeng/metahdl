@@ -8,6 +8,7 @@
 #include <set>
 #include <utility>
 
+#include "mhdlc/ib_parser.hh"
 #include "mhdlc/infer/type_oracle.hh"
 #include "mhdlc/infer/params.hh"
 #include "slang/syntax/SyntaxPrinter.h"
@@ -128,18 +129,329 @@ void appendDiagnostics(std::vector<Diagnostic>& destination,
   }
 }
 
+//===----------------------------------------------------------------------===//
+// Parameter override-value dependence
+//===----------------------------------------------------------------------===//
+
+const ExpressionSyntax* invocationArgumentExpression(
+    const ArgumentSyntax& argument) {
+  const PropertyExprSyntax* property = nullptr;
+  if (argument.kind == SyntaxKind::OrderedArgument)
+    property = argument.as<OrderedArgumentSyntax>().expr;
+  else if (argument.kind == SyntaxKind::NamedArgument)
+    property = argument.as<NamedArgumentSyntax>().expr;
+  if (!property || property->kind != SyntaxKind::SimplePropertyExpr)
+    return nullptr;
+  const SequenceExprSyntax* sequence =
+      property->as<SimplePropertyExprSyntax>().expr;
+  if (!sequence || sequence->kind != SyntaxKind::SimpleSequenceExpr)
+    return nullptr;
+  return sequence->as<SimpleSequenceExprSyntax>().expr;
+}
+
+std::string_view invocationCalleeName(
+    const InvocationExpressionSyntax& invocation) {
+  if (!invocation.left)
+    return {};
+  switch (invocation.left->kind) {
+    case SyntaxKind::IdentifierName:
+      return invocation.left->as<IdentifierNameSyntax>().identifier.valueText();
+    case SyntaxKind::SystemName:
+      return invocation.left->as<SystemNameSyntax>().systemIdentifier.valueText();
+    default:
+      return {};
+  }
+}
+
+/// True when @p param has a packed/typed declaration whose bit width is fixed
+/// by its declaration, independent of the value an override assigns.
+bool parameterHasFixedWidth(const ParamIR* param) {
+  if (!param || !param->type)
+    return false;
+  const DataTypeSyntax& type = *param->type;
+  if (type.kind == SyntaxKind::ImplicitType) {
+    const auto& implicit = type.as<ImplicitTypeSyntax>();
+    return implicit.signing || !implicit.dimensions.empty();
+  }
+  return true;
+}
+
+bool expressionValueDependsOnOverride(
+    const ExpressionSyntax& expr,
+    const std::map<std::string, const ParamIR*>& paramByName,
+    const std::set<std::string>& dependent, int depth = 0);
+
+bool expressionWidthDependsOnOverride(
+    const ExpressionSyntax& expr,
+    const std::map<std::string, const ParamIR*>& paramByName,
+    const std::set<std::string>& dependent, int depth) {
+  if (depth > 64)
+    return true;
+  const auto widthDepends = [&](const ExpressionSyntax* child) {
+    return child && expressionWidthDependsOnOverride(
+                        *child, paramByName, dependent, depth + 1);
+  };
+  const auto valueDepends = [&](const ExpressionSyntax* child) {
+    return child && expressionValueDependsOnOverride(
+                        *child, paramByName, dependent, depth + 1);
+  };
+  switch (expr.kind) {
+    case SyntaxKind::IntegerLiteralExpression:
+    case SyntaxKind::IntegerVectorExpression:
+    case SyntaxKind::UnbasedUnsizedLiteralExpression:
+    case SyntaxKind::RealLiteralExpression:
+    case SyntaxKind::StringLiteralExpression:
+    case SyntaxKind::TimeLiteralExpression:
+    case SyntaxKind::NullLiteralExpression:
+      return false;
+    case SyntaxKind::IdentifierName: {
+      const std::string name(
+          expr.as<IdentifierNameSyntax>().identifier.valueText());
+      if (!dependent.contains(name))
+        return false;
+      const auto it = paramByName.find(name);
+      return !(it != paramByName.end() &&
+               parameterHasFixedWidth(it->second));
+    }
+    case SyntaxKind::ParenthesizedExpression:
+      return widthDepends(expr.as<ParenthesizedExpressionSyntax>().expression);
+    case SyntaxKind::SignedCastExpression: {
+      const auto& cast = expr.as<SignedCastExpressionSyntax>();
+      return cast.inner && widthDepends(cast.inner->expression);
+    }
+    case SyntaxKind::ConcatenationExpression: {
+      const auto& concat = expr.as<ConcatenationExpressionSyntax>();
+      for (const auto* element : concat.expressions) {
+        if (widthDepends(element))
+          return true;
+      }
+      return false;
+    }
+    case SyntaxKind::MultipleConcatenationExpression: {
+      const auto& concat = expr.as<MultipleConcatenationExpressionSyntax>();
+      if (valueDepends(concat.expression) || !concat.concatenation)
+        return true;
+      for (const auto* element : concat.concatenation->expressions) {
+        if (widthDepends(element))
+          return true;
+      }
+      return false;
+    }
+    case SyntaxKind::ConditionalExpression: {
+      const auto& conditional = expr.as<ConditionalExpressionSyntax>();
+      return widthDepends(conditional.left) ||
+             widthDepends(conditional.right);
+    }
+    case SyntaxKind::InvocationExpression: {
+      const std::string_view name =
+          invocationCalleeName(expr.as<InvocationExpressionSyntax>());
+      if (name == "$bits" || name == "$size")
+        return false; // result width is a fixed integer
+      // Return types of user functions and other system calls are fixed by
+      // their declaration; conservatively depend on nothing here.
+      return false;
+    }
+    default:
+      break;
+  }
+  if (BinaryExpressionSyntax::isKind(expr.kind)) {
+    const auto& binary = expr.as<BinaryExpressionSyntax>();
+    switch (expr.kind) {
+      case SyntaxKind::EqualityExpression:
+      case SyntaxKind::InequalityExpression:
+      case SyntaxKind::LessThanExpression:
+      case SyntaxKind::LessThanEqualExpression:
+      case SyntaxKind::GreaterThanExpression:
+      case SyntaxKind::GreaterThanEqualExpression:
+      case SyntaxKind::LogicalAndExpression:
+      case SyntaxKind::LogicalOrExpression:
+        return false;
+      default:
+        return widthDepends(binary.left) || widthDepends(binary.right);
+    }
+  }
+  switch (expr.kind) {
+    case SyntaxKind::UnaryLogicalNotExpression:
+    case SyntaxKind::UnaryBitwiseAndExpression:
+    case SyntaxKind::UnaryBitwiseNandExpression:
+    case SyntaxKind::UnaryBitwiseOrExpression:
+    case SyntaxKind::UnaryBitwiseNorExpression:
+    case SyntaxKind::UnaryBitwiseXorExpression:
+    case SyntaxKind::UnaryBitwiseXnorExpression:
+      return false;
+    case SyntaxKind::UnaryPlusExpression:
+    case SyntaxKind::UnaryMinusExpression:
+    case SyntaxKind::UnaryBitwiseNotExpression:
+      return widthDepends(
+          expr.as<PrefixUnaryExpressionSyntax>().operand);
+    default:
+      return true;
+  }
+}
+
+bool expressionValueDependsOnOverride(
+    const ExpressionSyntax& expr,
+    const std::map<std::string, const ParamIR*>& paramByName,
+    const std::set<std::string>& dependent, int depth) {
+  if (depth > 64)
+    return true;
+  const auto valueDepends = [&](const ExpressionSyntax* child) {
+    return child && expressionValueDependsOnOverride(
+                        *child, paramByName, dependent, depth + 1);
+  };
+  const auto widthDepends = [&](const ExpressionSyntax* child) {
+    return child && expressionWidthDependsOnOverride(
+                        *child, paramByName, dependent, depth + 1);
+  };
+  switch (expr.kind) {
+    case SyntaxKind::IntegerLiteralExpression:
+    case SyntaxKind::IntegerVectorExpression:
+    case SyntaxKind::UnbasedUnsizedLiteralExpression:
+    case SyntaxKind::RealLiteralExpression:
+    case SyntaxKind::StringLiteralExpression:
+    case SyntaxKind::TimeLiteralExpression:
+    case SyntaxKind::NullLiteralExpression:
+      return false;
+    case SyntaxKind::IdentifierName: {
+      const std::string name(
+          expr.as<IdentifierNameSyntax>().identifier.valueText());
+      return dependent.contains(name);
+    }
+    case SyntaxKind::ParenthesizedExpression:
+      return valueDepends(expr.as<ParenthesizedExpressionSyntax>().expression);
+    case SyntaxKind::SignedCastExpression: {
+      const auto& cast = expr.as<SignedCastExpressionSyntax>();
+      return cast.inner && valueDepends(cast.inner->expression);
+    }
+    case SyntaxKind::ConcatenationExpression: {
+      const auto& concat = expr.as<ConcatenationExpressionSyntax>();
+      for (const auto* element : concat.expressions) {
+        if (valueDepends(element))
+          return true;
+      }
+      return false;
+    }
+    case SyntaxKind::MultipleConcatenationExpression: {
+      const auto& concat = expr.as<MultipleConcatenationExpressionSyntax>();
+      if (valueDepends(concat.expression) || !concat.concatenation)
+        return true;
+      for (const auto* element : concat.concatenation->expressions) {
+        if (valueDepends(element))
+          return true;
+      }
+      return false;
+    }
+    case SyntaxKind::ConditionalExpression: {
+      const auto& conditional = expr.as<ConditionalExpressionSyntax>();
+      if (!conditional.predicate)
+        return true;
+      for (const auto* pattern : conditional.predicate->conditions) {
+        if (!pattern || !pattern->expr || valueDepends(pattern->expr))
+          return true;
+      }
+      return valueDepends(conditional.left) ||
+             valueDepends(conditional.right);
+    }
+    case SyntaxKind::InvocationExpression: {
+      const auto& invocation = expr.as<InvocationExpressionSyntax>();
+      const std::string_view name = invocationCalleeName(invocation);
+      if (name == "$bits" || name == "$size") {
+        // Width queries depend on their argument's type, not its value.
+        if (!invocation.arguments)
+          return false;
+        for (const auto* argument : invocation.arguments->parameters) {
+          if (!argument)
+            return true;
+          const ExpressionSyntax* expression =
+              invocationArgumentExpression(*argument);
+          if (!expression || widthDepends(expression))
+            return true;
+        }
+        return false;
+      }
+      if (!invocation.arguments)
+        return false;
+      for (const auto* argument : invocation.arguments->parameters) {
+        if (!argument)
+          return true;
+        const ExpressionSyntax* expression =
+            invocationArgumentExpression(*argument);
+        if (!expression || valueDepends(expression))
+          return true;
+      }
+      return false;
+    }
+    default:
+      break;
+  }
+  if (BinaryExpressionSyntax::isKind(expr.kind)) {
+    const auto& binary = expr.as<BinaryExpressionSyntax>();
+    return valueDepends(binary.left) || valueDepends(binary.right);
+  }
+  switch (expr.kind) {
+    case SyntaxKind::UnaryPlusExpression:
+    case SyntaxKind::UnaryMinusExpression:
+    case SyntaxKind::UnaryBitwiseNotExpression:
+    case SyntaxKind::UnaryLogicalNotExpression:
+    case SyntaxKind::UnaryBitwiseAndExpression:
+    case SyntaxKind::UnaryBitwiseNandExpression:
+    case SyntaxKind::UnaryBitwiseOrExpression:
+    case SyntaxKind::UnaryBitwiseNorExpression:
+    case SyntaxKind::UnaryBitwiseXorExpression:
+    case SyntaxKind::UnaryBitwiseXnorExpression:
+      return valueDepends(expr.as<PrefixUnaryExpressionSyntax>().operand);
+    default:
+      // Unknown/member/scoped selects are conservatively treated as
+      // value-dependent when they may read a parameter.
+      return true;
+  }
+}
+
 /// Width lookup backed by the Phase A width table and the module's symbolic
 /// parameter environment.
 class SignalWidthLookup final : public Scope::WidthLookup {
 public:
+  using ConstantCallEvaluator =
+      std::function<std::optional<int64_t>(const ExpressionSyntax&,
+                                          const ParamEnv&)>;
+  using OverrideDependenceCheck =
+      std::function<bool(const ExpressionSyntax&)>;
+
   SignalWidthLookup(
       const std::map<std::string, WidthExpr>& widths, const ParamEnv& params,
+      const ParamEnv& constantParams,
       const std::map<std::string, std::vector<WidthExpr>>& shapes,
       const mhdlc::ModuleDB& db, const PackageConstants& packages,
-      const InterfaceAccessContext* interfaces) :
+      const PackageTypes& packageTypes, const MetaHDLModuleSyntax& unit,
+      const InterfaceAccessContext* interfaces,
+      ConstantCallEvaluator constantCallEvaluator,
+      OverrideDependenceCheck overrideDependenceCheck = {}) :
       widths_(widths),
-      params_(params), shapes_(shapes), db_(db), packages_(packages),
-      interfaces_(interfaces) {}
+      params_(params), constantParams_(constantParams), shapes_(shapes), db_(db),
+      packages_(packages), packageTypes_(packageTypes),
+      interfaces_(interfaces),
+      constantCallEvaluator_(std::move(constantCallEvaluator)),
+      overrideDependenceCheck_(std::move(overrideDependenceCheck)) {
+    for (const auto* member : unit.members) {
+      if (!member || member->kind != SyntaxKind::PackageImportDeclaration)
+        continue;
+      const auto& declaration = member->as<PackageImportDeclarationSyntax>();
+      for (const auto* item : declaration.items) {
+        if (!item)
+          continue;
+        const std::string package(item->package.valueText());
+        if (package.empty())
+          continue;
+        if (item->item.kind == slang::parsing::TokenKind::Star) {
+          wildcardImports_.insert(package);
+          continue;
+        }
+        const std::string name(item->item.valueText());
+        if (!name.empty())
+          namedImports_[name].insert(package);
+      }
+    }
+  }
 
   const WidthExpr* findSignalWidth(std::string_view name) const override {
     auto it = widths_.find(std::string(name));
@@ -157,7 +469,60 @@ public:
 
   const mhdlc::IbTypeInfo* findType(std::string_view name,
                                     std::string_view package) const override {
-    return package.empty() ? db_.findType(name) : db_.findType(name, package);
+    if (!package.empty()) {
+      auto packageIt = packageTypes_.find(std::string(package));
+      if (packageIt != packageTypes_.end()) {
+        auto typeIt = packageIt->second.find(std::string(name));
+        if (typeIt != packageIt->second.end())
+          return &typeIt->second;
+      }
+      return db_.findType(name, package);
+    }
+
+    // Local typedefs are consulted by the caller before the width lookup.
+    // Explicitly named imports take precedence over wildcard imports.
+    const auto lookupImported =
+        [&](const std::set<std::string>& importedPackages,
+            bool& ambiguous) -> const mhdlc::IbTypeInfo* {
+      const mhdlc::IbTypeInfo* found = nullptr;
+      size_t count = 0;
+      for (const auto& importedPackage : importedPackages) {
+        const mhdlc::IbTypeInfo* match = nullptr;
+        auto packageIt = packageTypes_.find(importedPackage);
+        if (packageIt != packageTypes_.end()) {
+          auto typeIt = packageIt->second.find(std::string(name));
+          if (typeIt != packageIt->second.end())
+            match = &typeIt->second;
+        }
+        // Imported packages compiled in separate SystemVerilog sources live
+        // in the module database rather than the current unit's packageTypes_.
+        if (!match)
+          match = db_.findType(name, importedPackage);
+        if (!match)
+          continue;
+        found = match;
+        ++count;
+      }
+      ambiguous = count > 1;
+      return count == 1 ? found : nullptr;
+    };
+
+    if (auto namedIt = namedImports_.find(std::string(name));
+        namedIt != namedImports_.end()) {
+      bool ambiguous = false;
+      if (const mhdlc::IbTypeInfo* info =
+              lookupImported(namedIt->second, ambiguous))
+        return info;
+      if (ambiguous)
+        return nullptr;
+    }
+    bool ambiguous = false;
+    if (const mhdlc::IbTypeInfo* info =
+            lookupImported(wildcardImports_, ambiguous))
+      return info;
+    if (ambiguous)
+      return nullptr;
+    return db_.findType(name);
   }
 
   const WidthExpr* findScopedParamValue(std::string_view package,
@@ -176,13 +541,73 @@ public:
     return db_.findInterface(type);
   }
 
+  std::optional<int64_t> evaluateConstantCall(
+      const ExpressionSyntax& expr) const override {
+    if (!constantCallEvaluator_)
+      return std::nullopt;
+    const std::string key = printCompact(expr);
+    if (const auto cached = constantCallCache_.find(key);
+        cached != constantCallCache_.end())
+      return cached->second;
+    // Constant-call evaluation is intentionally unguarded here: generate
+    // planning uses this lookup to fold module defaults for branch selection.
+    // Width evaluation checks @c expressionDependsOnOverride before calling
+    // this function (see evaluateConstantExpression in width.cpp).
+    const std::optional<int64_t> value =
+        constantCallEvaluator_(expr, constantParams_);
+    constantCallCache_.emplace(key, value);
+    return value;
+  }
+
+  bool expressionDependsOnOverride(
+      const ExpressionSyntax& expr) const override {
+    return overrideDependenceCheck_ && overrideDependenceCheck_(expr);
+  }
+
 private:
   const std::map<std::string, WidthExpr>& widths_;
   const ParamEnv& params_;
+  const ParamEnv& constantParams_;
   const std::map<std::string, std::vector<WidthExpr>>& shapes_;
   const mhdlc::ModuleDB& db_;
   const PackageConstants& packages_;
+  const PackageTypes& packageTypes_;
+  std::set<std::string> wildcardImports_;
+  std::map<std::string, std::set<std::string>> namedImports_;
   const InterfaceAccessContext* interfaces_ = nullptr;
+  ConstantCallEvaluator constantCallEvaluator_;
+  OverrideDependenceCheck overrideDependenceCheck_;
+  /// Memoizes slang constant probes for this module; fixed-point width rounds
+  /// revisit the same call sites repeatedly.
+  mutable std::map<std::string, std::optional<int64_t>> constantCallCache_;
+};
+
+/// Width lookup for folding declared range text after the width fixed point:
+/// only constant function calls resolve through the module's oracle. Parameter
+/// names are left to the ordinary symbolic resolution so source spellings such
+/// as `[W-1:0]` and package-scoped constants remain preserved.
+class FunctionOnlyLookup final : public Scope::WidthLookup {
+public:
+  explicit FunctionOnlyLookup(const Scope::WidthLookup* evaluator) :
+      evaluator_(evaluator) {}
+
+  const WidthExpr* findSignalWidth(std::string_view) const override {
+    return nullptr;
+  }
+  const WidthExpr* findParamValue(std::string_view) const override {
+    return nullptr;
+  }
+  std::optional<int64_t> evaluateConstantCall(
+      const ExpressionSyntax& expr) const override {
+    return evaluator_ ? evaluator_->evaluateConstantCall(expr) : std::nullopt;
+  }
+  bool expressionDependsOnOverride(
+      const ExpressionSyntax& expr) const override {
+    return evaluator_ && evaluator_->expressionDependsOnOverride(expr);
+  }
+
+private:
+  const Scope::WidthLookup* evaluator_;
 };
 
 /// Nearest scope that outlives the width fixed point.
@@ -295,6 +720,14 @@ public:
       std::string_view type) const override {
     return fallback_ ? fallback_->findInterfaceDefinition(type) : nullptr;
   }
+  std::optional<int64_t> evaluateConstantCall(
+      const ExpressionSyntax& expr) const override {
+    return fallback_ ? fallback_->evaluateConstantCall(expr) : std::nullopt;
+  }
+  bool expressionDependsOnOverride(
+      const ExpressionSyntax& expr) const override {
+    return fallback_ && fallback_->expressionDependsOnOverride(expr);
+  }
 
 private:
   const ParamEnv& params_;
@@ -315,13 +748,19 @@ std::optional<int64_t> evaluateInterfaceIndexConstant(
 }
 
 WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
-                    const ParamEnv* values) {
+                    const ParamEnv* values, const GenvarEnvs* genvarEnvs) {
   const WidthExpr left =
-      values ? reduceMaxWithParams(current, *values) : current;
+      values ? reduceMaxWithParams(current, *values, genvarEnvs) : current;
   const WidthExpr right =
-      values ? reduceMaxWithParams(candidate, *values) : candidate;
+      values ? reduceMaxWithParams(candidate, *values, genvarEnvs) : candidate;
   if (left == right)
     return left;
+  if (values && values->dependsOnOverride(left) &&
+      values->dependsOnOverride(right)) {
+    // Both candidates can move with an override; their default-folded values
+    // cannot decide which will be wider. Fail closed with the symbolic max.
+    return WidthExpr::max(left, right);
+  }
   if (values) {
     // Compare parameterized widths by their folded values (legacy behavior):
     // equal sizes keep the parameterized spelling, otherwise the wider one
@@ -331,9 +770,17 @@ WidthExpr joinWidth(const WidthExpr& current, const WidthExpr& candidate,
     const std::optional<int64_t> rightValue =
         values->substitute(right).constantValue();
     if (leftValue && rightValue) {
-      if (*leftValue == *rightValue)
+      const bool leftDependent = values->dependsOnOverride(left);
+      const bool rightDependent = values->dependsOnOverride(right);
+      // Prefer the override-dependent spelling over a concrete candidate:
+      // an override can make the parameterized branch wider than a concrete
+      // default, so freezing the concrete value would lose parameterization.
+      if (leftDependent != rightDependent)
+        return leftDependent ? left : right;
+      if (*leftValue == *rightValue) {
         return referencesParam(right, *values) ? right : left;
-      return *rightValue > *leftValue ? right : left;
+      }
+      return *leftValue > *rightValue ? left : right;
     }
   }
   if (left.isUnknown())
@@ -380,7 +827,7 @@ std::optional<WidthExpr> computeSelectorDimensionBound(
   switch (selector.kind) {
     case SyntaxKind::BitSelect: {
       WidthExpr index = evalConstant(*selector.as<BitSelectSyntax>().expr, scope);
-      if (index.isUnknown() || index.containsMax())
+      if (index.isUnknown() || index.containsUnknown())
         return std::nullopt;
       return plusOne(std::move(index));
     }
@@ -518,6 +965,37 @@ std::optional<int64_t> shapeWidthValue(const WidthExpr& width,
   return width.isConstant() ? std::optional<int64_t>(width.value) : std::nullopt;
 }
 
+/// True when @a value is a Max mixing override-dependent and override-invariant
+/// operands. Default-folded reduction would drop the invariant lower bound, so
+/// a shape join must keep the symbolic max intact.
+bool isMixedOverrideMax(const WidthExpr& value, const ParamEnv& values) {
+  if (value.kind != WidthExpr::Kind::Max)
+    return false;
+  bool dependent = false;
+  bool invariant = false;
+  for (const auto& operand : value.args) {
+    if (values.dependsOnOverride(operand))
+      dependent = true;
+    else
+      invariant = true;
+  }
+  return dependent && invariant;
+}
+
+/// True when any Max node in @a value mixes override-dependent and
+/// override-invariant operands. Walks the whole expression tree so a mixed
+/// Max wrapped by arithmetic (`Add(Max(31, LSB), 1)`) is still recognized
+/// before default-folded reduction can drop the invariant operand.
+bool containsMixedOverrideMax(const WidthExpr& value, const ParamEnv& values) {
+  if (isMixedOverrideMax(value, values))
+    return true;
+  for (const auto& arg : value.args) {
+    if (containsMixedOverrideMax(arg, values))
+      return true;
+  }
+  return false;
+}
+
 /// Merges one use's required shape into the current inferred shape.
 ///
 /// Returns false when the use conflicts with the current shape. The merge is
@@ -532,20 +1010,63 @@ bool mergeShapeRequirement(InferredShapeState& state, const ShapeRequirement& re
     return false;
   std::vector<DimensionFact> incomingDims = required.dims;
   if (values) {
-    for (auto& dim : incomingDims)
+    for (auto& dim : incomingDims) {
+      if (containsMixedOverrideMax(dim.width, *values))
+        continue;
       dim.width = reduceMaxWithParams(dim.width, *values);
+    }
   }
   const size_t common = std::min(state.dims.size(), incomingDims.size());
   for (size_t dimension = 0; dimension < common; ++dimension) {
     DimensionFact& current = state.dims[dimension];
     const DimensionFact& incoming = incomingDims[dimension];
-    if (values) {
+    if (values && !containsMixedOverrideMax(current.width, *values)) {
       const WidthExpr reduced = reduceMaxWithParams(current.width, *values);
       if (!(reduced == current.width))
         current.width = reduced;
     }
     if (current.width == incoming.width) {
       current.exact = current.exact || incoming.exact;
+      continue;
+    }
+    if (values &&
+        (containsMixedOverrideMax(current.width, *values) ||
+         containsMixedOverrideMax(incoming.width, *values)) &&
+        !values->dependsOnGenvar(current.width) &&
+        !values->dependsOnGenvar(incoming.width)) {
+      // A mixed override Max already carries both the dependent and invariant
+      // bounds. Join symbolically without reducing again: the reducer would
+      // pick the dependent operand and drop the invariant bound. A
+      // genvar-bearing width falls through to the fail-closed joins below.
+      current.width = WidthExpr::max(current.width, incoming.width);
+      current.exact = false;
+      continue;
+    }
+    if (values && values->dependsOnOverride(current.width) &&
+        values->dependsOnOverride(incoming.width)) {
+      // Two override-dependent candidates cannot be ranked by their
+      // default-folded values: a default parameter value must never choose the
+      // winner. Join symbolically; the max is a lower bound, not an exact
+      // dimension.
+      current.width = reduceMaxWithParams(
+          WidthExpr::max(current.width, incoming.width), *values);
+      current.exact = false;
+      continue;
+    }
+    // One override-dependent candidate joined with an override-invariant bound
+    // must not be ranked by its default-folded value either: the override can
+    // make the dependent branch wider than the fixed bound. Join symbolically.
+    const bool currentDep = values && values->dependsOnOverride(current.width);
+    const bool incomingDep = values && values->dependsOnOverride(incoming.width);
+    if (values && (currentDep || incomingDep) && currentDep != incomingDep) {
+      WidthExpr joined = WidthExpr::max(current.width, incoming.width);
+      // Keep the max even though the default-folded reduction would prefer the
+      // dependent operand: the invariant bound is part of the lower bound. A
+      // genvar-bearing join still goes through the reduction to fail closed.
+      current.width = values->dependsOnGenvar(joined)
+                          ? reduceMaxWithParams(joined, *values)
+                          : std::move(joined);
+      current.exact = false;
       continue;
     }
     const std::optional<int64_t> currentValue =
@@ -653,6 +1174,9 @@ bool requirementFromSelects(const std::vector<const ElementSelectSyntax*>& selec
                             ShapeRequirement& required,
                             size_t& unresolvedDimension,
                             slang::SourceLocation& unresolvedLocation) {
+  const std::vector<ParamEnv>* genvarEnvs = nullptr;
+  if (values && scope.widthLookup())
+    genvarEnvs = scope.widthLookup()->findGenvarEnvironments();
   for (size_t dimension = 0; dimension < selects.size(); ++dimension) {
     const ElementSelectSyntax* select = selects[dimension];
     unresolvedDimension = dimension;
@@ -662,8 +1186,23 @@ bool requirementFromSelects(const std::vector<const ElementSelectSyntax*>& selec
     if (!bound)
       return false;
     WidthExpr width = std::move(*bound);
-    if (values)
-      width = reduceMaxWithParams(width, *values);
+    if (values) {
+      bool hasGenvar = values->dependsOnGenvar(width);
+      if (!hasGenvar && genvarEnvs) {
+        for (const ParamEnv& env : *genvarEnvs) {
+          if (env.dependsOnGenvar(width)) {
+            hasGenvar = true;
+            break;
+          }
+        }
+      }
+      // A mixed override Max keeps both endpoints: reducing it would select
+      // the dependent operand and drop the invariant bound. A genvar-bearing
+      // bound still goes through the reducer to fold per iteration or fail
+      // closed.
+      if (hasGenvar || !containsMixedOverrideMax(width, *values))
+        width = reduceMaxWithParams(width, *values, genvarEnvs);
+    }
     required.dims.push_back(
         DimensionFact{std::move(width), /* exact */ false, unresolvedLocation});
   }
@@ -1239,7 +1778,7 @@ std::optional<WidthExpr> rangeSelectorWidth(const SelectorSyntax& selector,
 std::optional<WidthExpr> productShape(const std::vector<WidthExpr>& dims, size_t from) {
   WidthExpr total = WidthExpr::constant(1);
   for (size_t i = from; i < dims.size(); ++i) {
-    if (dims[i].isUnknown() || dims[i].containsMax())
+    if (dims[i].isUnknown() || dims[i].containsUnknown())
       return std::nullopt;
     total = WidthExpr::mul(std::move(total), dims[i]);
   }
@@ -1483,7 +2022,7 @@ bool buildInferredShape(const InferredShapeState& state, std::string_view name,
   WidthExpr total = WidthExpr::constant(1);
   for (size_t dimension = 0; dimension < state.dims.size(); ++dimension) {
     const DimensionFact& dim = state.dims[dimension];
-    if (dim.width.isUnknown() || dim.width.containsMax()) {
+    if (dim.width.isUnknown() || dim.width.containsUnknown()) {
       reportUnresolvedShape(name, dimension, dim.location, diagnostics);
       return false;
     }
@@ -1513,7 +2052,7 @@ bool buildInferredShape(const InferredShapeState& state, std::string_view name,
     total = WidthExpr::mul(std::move(total), dim.width);
     shape.push_back(dim.width);
   }
-  if (total.isUnknown() || total.containsMax())
+  if (total.isUnknown() || total.containsUnknown())
     return false;
   return true;
 }
@@ -2180,6 +2719,27 @@ void resolveInterfaceConnections(
     if (!port)
       continue;
 
+    // An explicitly unconnected interface port (empty `.port()`, an unmatched
+    // wildcard `.*`, an omitted ordered actual, or an undeclared implicit
+    // named `.name`) stays unconnected. Only a legacy default connection for
+    // a port omitted from a MetaHDL list connects the same-name instance, or
+    // propagates the child interface port upward when no declaration exists.
+    if (!connection.expr && connection.unconnected &&
+        connection.kind != ConnectionKind::Default) {
+      if (connection.kind == ConnectionKind::Wildcard &&
+          !connection.usesDefault) {
+        diagnostics.push_back(Diagnostic::warning(
+            "mhdl::infer.unconnected-interface-port",
+            "interface port '" + connection.portName + "' of module '" +
+                moduleInterface.name +
+                "' is not connected by wildcard '.*' and stays unconnected; "
+                "lowering emits '.port()', which downstream SystemVerilog "
+                "elaboration rejects",
+            connection.location));
+      }
+      continue;
+    }
+
     const std::string portType = interfacePortType(*port);
     std::string instanceName;
     bool elementSelection = false;
@@ -2458,16 +3018,24 @@ bool mentionsName(const SyntaxNode& node, const std::set<std::string>& names) {
   return false;
 }
 
+/// Compilation-unit declarations and the module body of an oracle probe.
+struct OracleBody {
+  /// Declarations emitted before the synthesized module (packages).
+  std::string preamble;
+  std::string body;
+};
+
 /// Assembles a SystemVerilog module body for the oracle. MetaHDL-only
 /// constructs (ff/fsm/control/raw code/instances) are skipped; packages are
 /// hoisted out of the module and ports/nonports become internal declarations.
 /// Statements mentioning an interface reference are skipped too: the oracle
 /// module has no interface instance or port declaration to resolve them.
 /// Returns an empty body when there is nothing slang can elaborate.
-std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
-                            const std::set<std::string>& interfaceNames) {
-  std::string preamble;
-  std::string body;
+OracleBody buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
+                           const std::set<std::string>& interfaceNames) {
+  OracleBody result;
+  std::string& preamble = result.preamble;
+  std::string& body = result.body;
   for (auto* member : unit.members) {
     switch (member->kind) {
       case SyntaxKind::PackageDeclaration:
@@ -2536,7 +3104,66 @@ std::string buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
     body += "  logic [" + std::to_string(decl.generatedWidth - 1) + ":0] " +
             decl.name + ";\n";
   }
-  return preamble + body;
+  return result;
+}
+
+/// Assembles the module body for a constant-expression probe. Only declarations
+/// a function body can reference are kept (packages, imports, typedefs and
+/// subroutines); nets, ports, instances, procedural blocks and the original
+/// parameter declarations are excluded. Concrete constant bindings are then
+/// re-emitted as localparams; unbound names are omitted so a function that
+/// references one makes slang elaboration fail instead of silently using a
+/// default parameter value.
+OracleBody buildConstantOracleBody(const MetaHDLModuleSyntax& unit,
+                                   const ModuleIR& ir,
+                                   const ParamEnv& values) {
+  std::map<std::string, const ParamIR*> paramByName;
+  for (const auto& param : ir.params)
+    paramByName.emplace(param.name, &param);
+  OracleBody result;
+  std::string& preamble = result.preamble;
+  std::string& body = result.body;
+  for (auto* member : unit.members) {
+    switch (member->kind) {
+      case SyntaxKind::PackageDeclaration:
+        if (!containsMetaHDL(*member))
+          preamble += printCompact(*member) + "\n";
+        break;
+      case SyntaxKind::PackageImportDeclaration:
+      case SyntaxKind::TypedefDeclaration:
+      case SyntaxKind::ForwardTypedefDeclaration:
+      case SyntaxKind::FunctionDeclaration:
+      case SyntaxKind::TaskDeclaration:
+        if (!containsMetaHDL(*member))
+          body += printCompact(*member) + "\n";
+        break;
+      default:
+        break;
+    }
+  }
+  for (const auto& [name, value] : values.values()) {
+    if (!value.isConstant())
+      continue;
+    // Preserve the declared parameter type/width/signedness (for example a
+    // `parameter [7:0] P` used by `$bits(P)`), while untyped parameters keep
+    // the historical 32-bit integer default.
+    std::string typeText = "integer";
+    if (const auto it = paramByName.find(name);
+        it != paramByName.end() && it->second->type) {
+      const DataTypeSyntax& type = *it->second->type;
+      bool declared = true;
+      if (type.kind == SyntaxKind::ImplicitType) {
+        const auto& implicit = type.as<ImplicitTypeSyntax>();
+        if (!implicit.signing && implicit.dimensions.empty())
+          declared = false;
+      }
+      if (declared)
+        typeText = logicDataTypeText(type);
+    }
+    body += "localparam " + typeText + " " + name + " = " +
+            std::to_string(value.value) + ";\n";
+  }
+  return result;
 }
 
 std::vector<TentativeDecl> tentativeDeclarations(
@@ -2618,7 +3245,10 @@ void registerFsmGeneratedSymbols(ModuleIR& ir, const std::vector<FsmInfo>& fsms)
 std::vector<WidthConstraint> instanceWidthConstraints(
     const std::vector<ResolvedInstance>& instances,
     const std::vector<ParamEnv>& instanceEnvs, const Scope& scope,
-    std::vector<Diagnostic>& diagnostics) {
+    std::vector<Diagnostic>& diagnostics,
+    const std::function<std::optional<int64_t>(
+        const slang::syntax::ExpressionSyntax&, const ParamEnv&)>&
+        constantCallEvaluator) {
   std::vector<WidthConstraint> result;
   // One warning per (module, port), not per connection: the same unknown port
   // width typically appears on every instance and every net it touches.
@@ -2654,7 +3284,8 @@ std::vector<WidthConstraint> instanceWidthConstraints(
         }
         if (!port)
           continue;
-        width = instancePortWidth(*port, instanceParams);
+        width =
+            instancePortWidth(*port, instanceParams, constantCallEvaluator);
         // A port whose width M1 cannot resolve (MDA/struct/named type, an
         // unbound declared-range symbol such as a package localparam, or a
         // parameter default that does not fold) has no known width. Never
@@ -2676,7 +3307,8 @@ std::vector<WidthConstraint> instanceWidthConstraints(
         }
         // A multi-dimensional packed port keeps its per-dimension shape on
         // the connected net; the flat width is the product of its dimensions.
-        portShape = instancePortShape(*port, instanceParams);
+        portShape =
+            instancePortShape(*port, instanceParams, constantCallEvaluator);
         if (portShape) {
           WidthExpr total = WidthExpr::constant(1);
           for (const auto& dimension : portShape->dims)
@@ -3055,6 +3687,11 @@ void fillNamedLayout(ValueType& value, UnpackedValidationContext& context) {
   const IbTypeInfo* info = nullptr;
   if (value.typePackage.empty())
     info = context.moduleScope.findLocalTypeInfo(value.typeName);
+  if (!info) {
+    if (const Scope::WidthLookup* lookup =
+            context.moduleScope.widthLookup())
+      info = lookup->findType(value.typeName, value.typePackage);
+  }
   if (!info) {
     info = value.typePackage.empty() ? context.db.findType(value.typeName)
                                      : context.db.findType(value.typeName,
@@ -3474,6 +4111,59 @@ void validateGenerateNode(const GenerateNodeIR& node, const Scope& parentScope,
   }
 }
 
+/// Rejects `import pkg::...;` statements whose package has not been parsed.
+///
+/// A package is known when it is declared in this compilation unit (including
+/// an inline `include expansion), compiled earlier in this invocation
+/// (`externalPackages`), or recorded in ModuleDB from a parsed SystemVerilog
+/// input or lazily loaded dependency. Each unknown package is reported once
+/// per compilation unit at its first import item's package token.
+void validatePackageImports(const MetaHDLModuleSyntax& unit,
+                            const PackageConstants* externalPackages,
+                            const ModuleDB& db,
+                            std::vector<Diagnostic>& diagnostics) {
+  std::set<std::string> parsedPackages;
+  for (const auto& [name, constants] : collectPackageConstants(unit)) {
+    (void)constants;
+    parsedPackages.insert(name);
+  }
+  if (externalPackages) {
+    for (const auto& [name, constants] : *externalPackages) {
+      (void)constants;
+      parsedPackages.insert(name);
+    }
+  }
+
+  std::set<std::string> reported;
+  auto inspect = [&](auto&& self, const SyntaxNode& node) -> void {
+    if (node.kind == SyntaxKind::PackageImportDeclaration) {
+      const auto& declaration = node.as<PackageImportDeclarationSyntax>();
+      for (const auto* item : declaration.items) {
+        if (!item)
+          continue;
+        if (item->package.isMissing())
+          continue;
+        const std::string package(item->package.valueText());
+        if (package.empty() || parsedPackages.contains(package) ||
+            db.hasPackage(package) || !reported.insert(package).second)
+          continue;
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.unknown-package",
+            "imported package '" + package +
+                "' has not been parsed; explicitly `include the file that "
+                "declares it or add that file to the command line",
+            item->package.location()));
+      }
+      return;
+    }
+    for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+      if (const auto* child = node.childNode(i))
+        self(self, *child);
+    }
+  };
+  inspect(inspect, unit);
+}
+
 } // namespace
 
 InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& moduleName,
@@ -3482,6 +4172,10 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                            const InferOptions& options) {
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
+
+  // buildModuleIR loads every referenced SV module first, so packages parsed
+  // from lazily loaded dependencies satisfy the import check.
+  validatePackageImports(unit, externalPackages, db, result.diagnostics);
 
   // MetaHDL constructs inside a generate region that lowering cannot
   // synthesize must fail closed before any output is produced (I2). The walk
@@ -3514,9 +4208,106 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // same parameter bindings as every other width expression. The declared
   // widths are filled after the instance/interface tables are complete.
   const ParamEnv moduleParams = moduleParamEnv(result.ir, externalPackages);
+  // Constant function calls in defaults fold through the same slang oracle as
+  // width expressions, in a temporary child scope that binds the evolving
+  // constant environment. Both the oracle body (per concrete binding set) and
+  // the evaluation result (per expression) are memoized so repeated width
+  // fixed-point rounds do not re-parse or re-elaborate the same query.
+  std::map<std::string, OracleBody> constantOracleBodies;
+  std::map<std::string, std::optional<int64_t>> constantOracleCache;
+  const ConstantCallEvaluator evaluateConstant =
+      [&](const ExpressionSyntax& expr,
+          const ParamEnv& values) -> std::optional<int64_t> {
+    std::string envKey;
+    for (const auto& [name, value] : values.values()) {
+      if (!value.isConstant())
+        continue;
+      envKey += name;
+      envKey.push_back('=');
+      envKey += std::to_string(value.value);
+      envKey.push_back(';');
+    }
+    auto bodyIt = constantOracleBodies.find(envKey);
+    if (bodyIt == constantOracleBodies.end()) {
+      bodyIt = constantOracleBodies
+                   .emplace(envKey,
+                            buildConstantOracleBody(unit, result.ir, values))
+                   .first;
+    }
+    const std::string expressionText = printCompact(expr);
+    const std::string cacheKey = envKey + "\n" + expressionText;
+    if (const auto cached = constantOracleCache.find(cacheKey);
+        cached != constantOracleCache.end())
+      return cached->second;
+    const ConstantValueResult evaluated = ConstantValueOracle::evaluate(
+        bodyIt->second.preamble, bodyIt->second.body, expressionText);
+    const std::optional<int64_t> outcome =
+        evaluated.ok ? std::optional<int64_t>(evaluated.value) : std::nullopt;
+    constantOracleCache.emplace(cacheKey, outcome);
+    return outcome;
+  };
   // Folded values of the same parameters, used only to compare widths: the
-  // emitted ranges keep the symbolic spelling above.
-  const ParamEnv moduleValues = moduleConstantEnv(result.ir, moduleParams);
+  // emitted ranges keep the symbolic spelling above. `moduleParamEnv` marks
+  // localparams override-dependent with a token scan, which also catches
+  // width-only queries such as `H = $bits(P)` for a typed parameter whose
+  // width cannot change on override. Recompute value dependence from the
+  // expression shape before using it for width joins.
+  const ParamEnv constantValues =
+      moduleConstantEnv(result.ir, moduleParams, evaluateConstant);
+  ParamEnv moduleValues;
+  for (const auto& [name, value] : constantValues.values())
+    moduleValues.bind(name, value);
+  for (const auto& [name, spelling] : constantValues.spellings())
+    moduleValues.bindSpelling(name, spelling);
+  std::map<std::string, const ParamIR*> paramByName;
+  for (const auto& param : result.ir.params)
+    paramByName.emplace(param.name, &param);
+  std::set<std::string> valueDependent;
+  for (const auto& param : result.ir.params) {
+    if (!param.local && moduleParams.isOverridable(param.name)) {
+      moduleValues.markOverridable(param.name);
+      valueDependent.insert(param.name);
+    }
+  }
+  bool dependencyChanged = true;
+  while (dependencyChanged) {
+    dependencyChanged = false;
+    for (const auto& param : result.ir.params) {
+      if (!param.local || !param.defaultValue ||
+          valueDependent.contains(param.name))
+        continue;
+      if (expressionValueDependsOnOverride(*param.defaultValue, paramByName,
+                                           valueDependent)) {
+        valueDependent.insert(param.name);
+        dependencyChanged = true;
+      }
+    }
+  }
+  for (const auto& param : result.ir.params) {
+    if (param.local && valueDependent.contains(param.name))
+      moduleValues.markOverrideDependent(param.name);
+  }
+  // Every generate-loop genvar is marked in the module-level environment as
+  // well. The per-iteration genvar environments can be empty (a zero-trip
+  // loop, or an iteration table cleared by the cap), so width joins need
+  // module-level fallback metadata to fail closed instead of emitting a range
+  // that names a genvar. A loop genvar that shadows a module parameter or
+  // localparam keeps the parameter classification: module-scope uses of that
+  // name are not genvar-bearing.
+  const auto markGenerateGenvars =
+      [&](auto&& self,
+          const std::vector<std::unique_ptr<GenerateNodeIR>>& nodes) -> void {
+    for (const auto& node : nodes) {
+      if (!node)
+        continue;
+      if (!node->genvarName.empty() &&
+          moduleValues.find(node->genvarName) == nullptr)
+        moduleValues.markGenvar(node->genvarName);
+      for (const auto& branch : node->branches)
+        self(self, branch.scope.nodes);
+    }
+  };
+  markGenerateGenvars(markGenerateGenvars, result.ir.generateNodes);
 
   // Imported package constants are constants, not implicit nets. Registering
   // them in the module scope makes name resolution classify `ONE` as a
@@ -3554,6 +4345,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       externalPackages ? *externalPackages : PackageConstants{};
   for (auto& [name, constants] : collectPackageConstants(*result.ir.syntax))
     scopedPackageConstants.insert_or_assign(std::move(name), std::move(constants));
+  // Package typedefs stay package-keyed; SignalWidthLookup applies the unit's
+  // import declarations when resolving unqualified names.
+  const PackageTypes packageTypes = collectPackageTypes(unit);
   // Interface references are shared by the width engine and the net-graph
   // walk: `bus.req` is never a data net, and its member width comes from the
   // interface definition. The table is filled once the instance/port tables
@@ -3561,9 +4355,31 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   InterfaceAccessContext interfaceAccess;
   interfaceAccess.db = &db;
   interfaceAccess.diagnostics = &result.diagnostics;
-  SignalWidthLookup lookup(widths, moduleParams, inferredShapes, db,
-                           scopedPackageConstants, &interfaceAccess);
+  SignalWidthLookup lookup(
+      widths, moduleParams, moduleValues, inferredShapes, db,
+      scopedPackageConstants, packageTypes, unit, &interfaceAccess,
+      evaluateConstant,
+      [&](const ExpressionSyntax& expr) {
+        return expressionValueDependsOnOverride(expr, paramByName,
+                                                valueDependent);
+      });
   result.ir.moduleScope->setWidthLookup(&lookup);
+
+  // Surface standard system calls in parameter defaults that the constant
+  // environment could not fold. moduleConstantEnv runs without diagnostics, so
+  // re-evaluate only unresolved defaults that mention a system call; the width
+  // evaluator deduplicates the warning per call site.
+  for (const auto& param : result.ir.params) {
+    if (!param.defaultValue)
+      continue;
+    if (const WidthExpr* value = moduleValues.find(param.name);
+        value && value->isConstant())
+      continue;
+    if (printCompact(*param.defaultValue).find('$') == std::string::npos)
+      continue;
+    (void)evalConstant(*param.defaultValue, *result.ir.moduleScope,
+                       result.diagnostics);
+  }
 
   UnpackedValidationContext unpackedValidation{
       db, *result.ir.moduleScope, nullptr, &interfaceAccess,
@@ -3573,24 +4389,30 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // into the declarations that name a local type. A local definition shadows an
   // IB typedef with the same name; a definition that cannot be represented is
   // reported by resolveLocalTypedefs and never falls back to a guessed width.
+  // An imported package typedef is resolved only through the import-aware
+  // lookup, so unimported package types stay unknown.
   resolveLocalTypedefs(*result.ir.moduleScope, result.diagnostics);
   for (auto& decl : result.ir.decls) {
-    if (!decl.isTyped || decl.typeResolved || decl.typeName.empty() ||
-        !decl.typePackage.empty())
+    if (!decl.isTyped || decl.typeResolved || decl.typeName.empty())
       continue;
-    const IbTypeInfo* local =
-        result.ir.moduleScope->findLocalTypeInfo(decl.typeName);
-    if (!local)
+    const IbTypeInfo* info = nullptr;
+    if (decl.typePackage.empty())
+      info = result.ir.moduleScope->findLocalTypeInfo(decl.typeName);
+    if (!info)
+      info = lookup.findType(decl.typeName, decl.typePackage);
+    if (!info)
       continue;
     decl.typeResolved = true;
-    decl.typeKind = local->kind;
-    decl.typeUnpacked = local->unpacked;
+    decl.typeKind = info->kind;
+    decl.typeUnpacked = info->unpacked;
     decl.typeCanonicalName =
-        local->canonicalName.empty() ? local->name : local->canonicalName;
-    decl.typeCanonicalPackage = local->canonicalPackage;
-    decl.typePackedSelectorsOnUnpacked = local->packedSelectorsOnUnpacked;
-    decl.typeWidthExpr = local->widthExpr;
-    decl.typeWidthUnknown = local->widthUnknown;
+        info->canonicalName.empty() ? info->name : info->canonicalName;
+    decl.typeCanonicalPackage = info->canonicalPackage;
+    decl.typePackedSelectorsOnUnpacked = info->packedSelectorsOnUnpacked;
+    decl.typeWidthExpr = info->widthExpr;
+    decl.typeWidthUnknown = info->widthUnknown;
+    if (!info->package.empty())
+      decl.typePackage = info->package;
   }
 
   // Fail closed on a declaration type that applies packed dimensions or
@@ -3681,8 +4503,9 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   instanceEnvs.reserve(instances.size());
   for (const auto& resolved : instances) {
     if (resolved.interface && resolved.instance) {
-      instanceEnvs.push_back(buildInstanceEnv(*resolved.interface, *resolved.instance,
-                                              moduleParams, result.diagnostics));
+      instanceEnvs.push_back(buildInstanceEnv(
+          *resolved.interface, *resolved.instance, moduleParams,
+          result.diagnostics, evaluateConstant));
     }
     else {
       instanceEnvs.emplace_back();
@@ -3910,7 +4733,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   }
 
   std::vector<WidthConstraint> constraints = instanceWidthConstraints(
-      instances, instanceEnvs, *result.ir.moduleScope, result.diagnostics);
+      instances, instanceEnvs, *result.ir.moduleScope, result.diagnostics,
+      evaluateConstant);
   const size_t instanceConstraintCount = constraints.size();
 
   // Packed shapes of undeclared select bases, merged incrementally as each
@@ -4045,7 +4869,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       generateScopes,
       generateLocalNames,
       generateProceduralSites,
-      result.diagnostics};
+      result.diagnostics,
+      evaluateConstant};
   result.generates = inferGenerateLoops(result.ir, generateContext);
   interfaceArrays.validate(result.diagnostics);
 
@@ -4337,6 +5162,23 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   for (const auto& [name, state] : selectEvidence) {
     if (!widths.contains(name))
       continue;
+    bool unknownDimension = false;
+    for (const auto& dim : state.dims)
+      if (dim.width.containsUnknown()) {
+        unknownDimension = true;
+        break;
+      }
+    if (!state.failed && unknownDimension) {
+      // A dimension that failed closed on an unknown (a genvar with no usable
+      // iteration table) has no range spelling. Keep its total width so the
+      // final width check reports `mhdl::infer.unresolved-width` instead of a
+      // narrowed range.
+      WidthExpr total = WidthExpr::constant(1);
+      for (const auto& dim : state.dims)
+        total = WidthExpr::mul(std::move(total), dim.width);
+      widths[name] = std::move(total);
+      continue;
+    }
     std::vector<WidthExpr> shape;
     std::string shapeRangeText;
     if (!buildInferredShape(state, name, shape, shapeRangeText, widthDiagnostics))
@@ -4434,8 +5276,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
               }
             }
           }
-          return inferWidth(*constraint.rhs, scope, constraintDiagnostics,
-                            targetWidth);
+          return inferAssignmentWidth(*constraint.rhs, scope,
+                                      constraintDiagnostics, targetWidth);
         }();
         if (rhs.isUnknown())
           continue;
@@ -4497,7 +5339,12 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
           if (selectWidthNames.contains(name) && !constraint.fixed &&
               !constraint.sliceWidth)
             continue;
-          WidthExpr joined = joinWidth(it->second, rhs, &moduleValues);
+          const std::vector<ParamEnv>* genvarEnvs = nullptr;
+          if (constraint.scope && constraint.scope->widthLookup())
+            genvarEnvs =
+                constraint.scope->widthLookup()->findGenvarEnvironments();
+          WidthExpr joined =
+              joinWidth(it->second, rhs, &moduleValues, genvarEnvs);
           if (!(joined == it->second)) {
             it->second = std::move(joined);
             changed = true;
@@ -4547,20 +5394,24 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     (void)state;
     oracleInterfaceNames.insert(name);
   }
-  const std::string oracleBody =
+  const OracleBody oracleBody =
       buildOracleBody(unit, result.ir, oracleInterfaceNames);
   for (int round = 0; round < 8 && hasUnknownWidth() && !illegalMdaSelect; ++round) {
     const std::vector<TentativeDecl> tentative = tentativeDeclarations(
         widths, explicitWidths, graph, inferredShapeTexts);
     if (tentative.empty())
       break;
-    const OracleResult oracleResult = TypeOracle().query(oracleBody, tentative);
+    const OracleResult oracleResult =
+        TypeOracle().query(oracleBody.body, tentative, oracleBody.preamble);
     ++result.stats.oracleRounds;
     if (!oracleResult.ok) {
       result.stats.oracleFailed = true;
       result.diagnostics.push_back(Diagnostic::warning(
           "mhdl::infer.oracle-failed",
-          "slang type oracle failed: " + oracleResult.error));
+          "slang type oracle failed: " + oracleResult.error +
+              (oracleResult.context.empty()
+                   ? std::string()
+                   : "; near: " + oracleResult.context)));
       break;
     }
     result.stats.usedOracle = true;
@@ -4640,7 +5491,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         continue;
       const Scope& scope =
           constraint.scope ? *constraint.scope : *result.ir.moduleScope;
-      const WidthExpr rhs = inferWidth(*constraint.rhs, scope);
+      const WidthExpr rhs = inferAssignmentWidth(*constraint.rhs, scope);
       if (!rhs.isConstant())
         continue;
       const WidthExpr lhsBits = inferWidth(*constraint.lhs, scope);
@@ -4798,10 +5649,14 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     inferredShapeTexts.emplace(name, "0:0");
   }
 
-  // A symbolic max join has no SystemVerilog range syntax. Report it instead
-  // of emitting text such as `max(P, Q) - 1:0`.
+  // A symbolic max join is emitted as a constant ternary range; only a width
+  // whose expression contains an unknown node still has no SystemVerilog range
+  // syntax. A plain Unknown width is the ordinary unresolved-width state
+  // handled by other diagnostics (typed declarations keep their type text), so
+  // only report `?`-containing compound expressions here instead of emitting
+  // text such as `? - 1:0`.
   for (const auto& [name, width] : widths) {
-    if (!width.containsMax())
+    if (width.isUnknown() || !width.containsUnknown())
       continue;
     const DeclIR* decl = directionDecl(result.ir, name);
     const NetGraph::Node* node = graph.find(name);
@@ -4859,6 +5714,13 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     return procedural ? DriverKind::Procedural : DriverKind::Continuous;
   };
 
+  // Declared range text preserves parameter spelling (`[W-1:0]`) but folds
+  // constant function calls (`[log2floor(4)-1:0]` -> `1:0`) through the
+  // module's oracle, so child port interfaces carry concrete usable ranges.
+  FunctionOnlyLookup rangeLookup(&lookup);
+  Scope rangeScope(result.ir.moduleScope.get());
+  rangeScope.setWidthLookup(&rangeLookup);
+
   result.iface.name = moduleName;
   for (const auto& param : result.ir.params) {
     ParamInfo info;
@@ -4903,15 +5765,14 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     }
     signal.widthExplicit = explicitWidths.contains(name);
     if (decl && decl->type && !decl->isInterface) {
-      signal.declaredRangeText =
-          declaredRangeText(*decl->type, *result.ir.moduleScope);
+      signal.declaredRangeText = declaredRangeText(*decl->type, rangeScope);
     }
     else if (decl && decl->packedDimensions &&
              !decl->packedDimensions->empty()) {
       // A ranged nonport declares its packed dimensions on the declaration
       // itself (`nonport [2:0] name;`), not on a data type.
       signal.declaredRangeText =
-          declaredRangeText(*decl->packedDimensions, *result.ir.moduleScope);
+          declaredRangeText(*decl->packedDimensions, rangeScope);
     }
     else if (auto shape = inferredShapeTexts.find(name);
              shape != inferredShapeTexts.end()) {

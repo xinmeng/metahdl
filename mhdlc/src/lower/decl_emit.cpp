@@ -99,7 +99,7 @@ void appendPortDimensions(std::string& text, const mhdlc::PortInfo& info) {
 /// scalar range; such widths are a fatal inference diagnostic.
 std::string forcedRange(const infer::WidthExpr& width, bool force) {
   std::string range = infer::widthRangeText(width);
-  if (range.empty() && force && !width.isUnknown() && !width.containsMax())
+  if (range.empty() && force && !width.isUnknown() && !width.containsUnknown())
     range = "0:0";
   return range;
 }

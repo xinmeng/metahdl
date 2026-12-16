@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,12 +31,47 @@ public:
   bool empty() const { return values_.empty(); }
   const std::map<std::string, WidthExpr>& values() const { return values_; }
 
+  /// Symbolic source spelling of a concrete binding, used when folding a
+  /// genvar-dependent width for one iteration (`gv1 = 1` may spell `N - 1`).
+  void bindSpelling(std::string name, WidthExpr value);
+  const WidthExpr* findSpelling(std::string_view name) const;
+  const std::map<std::string, WidthExpr>& spellings() const { return spellings_; }
+
+  /// Override dependency metadata. Module parameters are overridable;
+  /// localparams whose initializer depends on them are override-dependent.
+  /// Width comparisons use this to avoid freezing a default-derived constant
+  /// when a parameter override could change which candidate is widest.
+  void markOverridable(std::string name);
+  void markOverrideDependent(std::string name);
+  bool isOverridable(std::string_view name) const;
+  bool isOverrideDependent(std::string_view name) const;
+  bool hasOverrideMetadata() const {
+    return !overridable_.empty() || !overrideDependent_.empty();
+  }
+  bool dependsOnOverride(const WidthExpr& value) const;
+  void copyOverrideMetadataFrom(const ParamEnv& other);
+
+  /// Genvar metadata: names bound as a generate-loop genvar. Width spelling
+  /// checks this so a width range never names a genvar, even when the open
+  /// loop header cannot be spelled symbolically.
+  void markGenvar(std::string name);
+  bool isGenvar(std::string_view name) const;
+  bool hasGenvarMetadata() const { return !genvars_.empty(); }
+  bool dependsOnGenvar(const WidthExpr& value) const;
+  /// Drops genvar marks for a local join whose width is emitted inside the
+  /// generate loop, where a genvar reference remains in scope.
+  void clearGenvars() { genvars_.clear(); }
+
   /// Recursively expands bound parameter symbols. Bounded depth, so cyclic
   /// defaults terminate instead of recursing forever.
   WidthExpr substitute(const WidthExpr& value) const;
 
 private:
   std::map<std::string, WidthExpr> values_;
+  std::map<std::string, WidthExpr> spellings_;
+  std::set<std::string> overridable_;
+  std::set<std::string> overrideDependent_;
+  std::set<std::string> genvars_;
 };
 
 /// Value parameters/localparams of every package declared in the same MetaHDL
@@ -52,11 +90,18 @@ PackageConstants collectPackageConstants(
 ParamEnv moduleParamEnv(const ModuleIR& ir,
                         const PackageConstants* externalPackages = nullptr);
 
+/// Evaluates a constant function call in @a values; returns nullopt when the
+/// call cannot be folded.
+using ConstantCallEvaluator =
+    std::function<std::optional<int64_t>(const slang::syntax::ExpressionSyntax&,
+                                         const ParamEnv&)>;
+
 /// Constant-value view of @a symbolic: parameters and localparams whose
 /// default expressions fold in declaration order are bound to their numeric
 /// values. Used only for width comparisons; generated text keeps the symbolic
 /// spelling from moduleParamEnv so parameterization survives.
-ParamEnv moduleConstantEnv(const ModuleIR& ir, const ParamEnv& symbolic);
+ParamEnv moduleConstantEnv(const ModuleIR& ir, const ParamEnv& symbolic,
+                           const ConstantCallEvaluator& constantCallEvaluator = {});
 
 /// Builds the parameter environment of one instantiation.
 ///
@@ -64,9 +109,10 @@ ParamEnv moduleConstantEnv(const ModuleIR& ir, const ParamEnv& symbolic);
 /// @a parent; unspecified parameters use their default expressions from the
 /// instantiated module, evaluated in this environment. Width conflicts and bad
 /// overrides are reported into @a diagnostics.
-ParamEnv buildInstanceEnv(const mhdlc::ModuleInterface& interface,
-                          const InstanceIR& instance, const ParamEnv& parent,
-                          std::vector<Diagnostic>& diagnostics);
+ParamEnv buildInstanceEnv(
+    const mhdlc::ModuleInterface& interface, const InstanceIR& instance,
+    const ParamEnv& parent, std::vector<Diagnostic>& diagnostics,
+    const ConstantCallEvaluator& constantCallEvaluator = {});
 
 /// Derives the constant array range of an interface port from its unpacked
 /// dimension text.
@@ -89,7 +135,8 @@ std::optional<std::string> interfaceArrayRange(std::string_view rangeText,
 /// Empty range text means a 1-bit scalar. When every bound parameter is
 /// concrete, slang folds the range; otherwise the range is evaluated
 /// symbolically so parameter names are preserved.
-WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params);
+WidthExpr instancePortWidth(const mhdlc::PortInfo& port, const ParamEnv& params,
+                            const ConstantCallEvaluator& constantCallEvaluator = {});
 
 /// Per-dimension packed shape of an instance port with multiple packed
 /// dimensions (MDA): one bit width per dimension plus the canonical range
@@ -106,7 +153,8 @@ struct InstancePortShape {
 /// single dimension), ports whose width is unknown, and dimensions that do
 /// not fold to a spellable range. The product of @a dims equals the port's
 /// flat bit width.
-std::optional<InstancePortShape> instancePortShape(const mhdlc::PortInfo& port,
-                                                   const ParamEnv& params);
+std::optional<InstancePortShape> instancePortShape(
+    const mhdlc::PortInfo& port, const ParamEnv& params,
+    const ConstantCallEvaluator& constantCallEvaluator = {});
 
 } // namespace mhdlc::infer
