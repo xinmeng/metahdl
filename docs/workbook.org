@@ -1431,13 +1431,14 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     `--max-allowed-errors N`（默认 -1，表示不停止，报告全部错误）。
     mhdlc 统计本次调用中已输出的 error 诊断个数（含 parser、预处理、
     control、推断与 lowering 错误，warning 不计），只在文件边界检查：
-    每个文件（MetaHDL 文件、加载失败的 SystemVerilog header）的诊断
-    输出完毕后，若 error 个数已超过 N，则输出
-    `Too many errors (N)`，其后的文件不再解析，退出码为 1。不修改
-    vendored slang：越过上限的文件本身仍完整解析并输出其全部诊断。
-    需补定向测试（默认值不停止、越过上限后停止并输出该消息一次及退出
-    码、未越过上限时不输出、之后的文件不再解析、非法取值报 usage
-    错误），并更新手册的命令行选项表。
+    若 error 个数已超过 N，其后的文件不再解析或加载（越过上限的文件
+    仍完整解析，并输出该文件中不需要其它文件的诊断）；编译器退出前在
+    屏幕最后一行输出一次 `Fatal: Too many errors (N)`，让用户知道是
+    因为错误太多而退出，退出码为 1。`Fatal` 为严重级别标签：终端上
+    着色，重定向时为纯文本。不修改 vendored slang。需补定向测试（默认
+    值不停止、越过上限后停止并在最后一行输出该消息一次及退出码、未越过
+    上限时不输出、之后的文件不再解析、非法取值报 usage 错误），并更新
+    手册的命令行选项表。
     （实施计划：`docs/plans/2026-12-16-max-allowed-errors.md`。）
 28. [ ] 同一次调用中跨文件的 package import 可见性：package 只在其所属
     unit 编译成功后才登记（`driver.cpp`），而共享预处理会话中的 include
@@ -1449,6 +1450,9 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     （x16_strip 顶层 `pex16_DWC_pcie_ctl.mhdl` 新增的 12 个错误中有 6 个
     属于此类）。需先定位根因并补定向测试（同一调用中先编译 package 定义
     文件再编译引用文件；package 定义文件编译失败时的行为），再修复。
+    需求（用户，2026-12-16）：package 只要在其所在文件被解析（parse）完
+    成后就全局可见、可以被 import，与该文件后续是否编译成功无关。
+    （实施计划：`docs/plans/2026-12-16-package-visibility.md`。）
 29. [ ] 参数表达式求值与折叠的深度上限：`ParamEnv::substitute` 的
     `MaxSubstituteDepth = 16`（`params.cpp`）使 15 个操作数的加法链返回
     unknown；宽度求值的 `MaxEvalDepth = 32`（`width.cpp`）使 17 层嵌套
