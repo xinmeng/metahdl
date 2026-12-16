@@ -1,7 +1,6 @@
 #include "mhdlc/driver.hh"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -23,6 +22,7 @@
 #include "mhdlc/input_resolver.hh"
 #include "mhdlc/lower/lower.hh"
 #include "mhdlc/module_db.hh"
+#include "mhdlc/output.hh"
 #include "slang/diagnostics/Diagnostics.h"
 
 namespace mhdlc {
@@ -37,7 +37,7 @@ void appendLog(const Options& opt, const std::vector<std::string>& lines) {
 
   std::ofstream log(opt.logFile, std::ios_base::app);
   if (!log) {
-    std::fprintf(stderr, "mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
+    screenPrintf("mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
     return;
   }
   for (const auto& line : lines)
@@ -97,9 +97,9 @@ void printLocationPrefix(const slang::SourceManager& sourceManager,
                          slang::SourceLocation location) {
   const std::string text = formatSourceLocation(sourceManager, location);
   if (!text.empty())
-    std::fprintf(stderr, "%s: ", text.c_str());
+    screenPrintf("%s: ", text.c_str());
   else
-    std::fputs("mhdlc: ", stderr);
+    screenWrite("mhdlc: ");
 }
 
 void printDiagnostic(const slang::SourceManager& sourceManager, ControlSeverity severity,
@@ -109,7 +109,7 @@ void printDiagnostic(const slang::SourceManager& sourceManager, ControlSeverity 
   const std::string_view label =
       severity == ControlSeverity::Error ? "error" : "warning";
   printSeverityLabel(label);
-  std::fprintf(stderr, ": %s [%s]\n", message.c_str(), code.c_str());
+  screenPrintf(": %s [%s]\n", message.c_str(), code.c_str());
 }
 
 struct DependencyRef {
@@ -256,7 +256,7 @@ std::vector<std::string> Compiler::resolveInputs(const std::vector<std::string>&
   for (const auto& input : rawInputs) {
     auto resolved = resolver_.findFile(input);
     if (!resolved) {
-      std::fprintf(stderr, "mhdlc: cannot find file '%s'\n", input.c_str());
+      screenPrintf("mhdlc: cannot find file '%s'\n", input.c_str());
       hadError_ = true;
       continue;
     }
@@ -450,9 +450,9 @@ void Compiler::reportError(std::string code, std::string message,
   if (sourceManager)
     printLocationPrefix(*sourceManager, location);
   else
-    std::fputs("mhdlc: ", stderr);
+    screenWrite("mhdlc: ");
   printSeverityLabel("error");
-  std::fprintf(stderr, ": %s [%s]\n", message.c_str(), code.c_str());
+  screenPrintf(": %s [%s]\n", message.c_str(), code.c_str());
 }
 
 void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
@@ -507,7 +507,7 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
 
     printLocationPrefix(sourceManager, diagnostic.location);
     printSeverityLabel(severity);
-    std::fprintf(stderr, ": %s [%s]\n", diagnostic.message.c_str(),
+    screenPrintf(": %s [%s]\n", diagnostic.message.c_str(),
                  diagnostic.code.c_str());
 
     if (diagnostic.severity != infer::Severity::Warning)
@@ -531,7 +531,7 @@ void Compiler::reportLowerError(const lower::LowerError& error,
   const lower::Diagnostic& diagnostic = error.diagnostic();
   printLocationPrefix(sourceManager, diagnostic.location);
   printSeverityLabel("error");
-  std::fprintf(stderr, ": %s [%s]\n", diagnostic.message.c_str(),
+  screenPrintf(": %s [%s]\n", diagnostic.message.c_str(),
                diagnostic.code.c_str());
 }
 
@@ -684,9 +684,9 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
       if (sourceManager)
         printLocationPrefix(*sourceManager, location);
       else
-        std::fputs("mhdlc: ", stderr);
+        screenWrite("mhdlc: ");
       printSeverityLabel("error");
-      std::fprintf(stderr, ": %s\n", e.what());
+      screenPrintf(": %s\n", e.what());
       return false;
     }
     loadedSystemVerilog_.insert(canonical);
@@ -813,11 +813,11 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 
   for (const auto& action : variables.actions) {
     if (action.kind == ControlActionKind::Message) {
-      std::fprintf(stderr, "[M-MSG: %s] %s\n", action.text.c_str(),
+      screenPrintf("[M-MSG: %s] %s\n", action.text.c_str(),
                    formatSourceLocation(parsed->sourceManager(), action.location).c_str());
     }
     else {
-      std::fprintf(stderr, "[M-Exit] %s\n",
+      screenPrintf("[M-Exit] %s\n",
                    formatSourceLocation(parsed->sourceManager(), action.location).c_str());
       exitRequested_ = true;
       break;
@@ -989,7 +989,7 @@ int Compiler::run() {
     }
     if (isSystemVerilogPath(path))
       continue;
-    std::fprintf(stderr, "mhdlc: unsupported source file '%s'\n", path.c_str());
+    screenPrintf("mhdlc: unsupported source file '%s'\n", path.c_str());
     hadError_ = true;
   }
 
@@ -997,8 +997,7 @@ int Compiler::run() {
   if (const char* enabled = std::getenv("MHDLC_CONNECTION_RULE_STATS");
       enabled && *enabled) {
     const infer::ConnectionRuleStats stats = infer::connectionRuleStats();
-    std::fprintf(stderr,
-                 "mhdlc: connection-rule-stats rules=%zu regex-compiles=%zu "
+    screenPrintf("mhdlc: connection-rule-stats rules=%zu regex-compiles=%zu "
                  "rule-applications=%zu\n",
                  stats.rules, stats.regexCompiles, stats.applications);
   }

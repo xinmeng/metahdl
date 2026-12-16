@@ -1393,12 +1393,40 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     依赖 interface、generate 内例化、未解析、无 `-l` 不写文件，5 用例/
     21 断言）、driver 脚本回归（含 Verilator gate）全部通过。用户手册
     `-l` 选项及日志内容说明已更新（PDF 111 页）。
-26. [ ] 屏幕消息统一输出到 stdout 并默认带颜色：目前诊断等屏幕消息
+26. [X] 屏幕消息统一输出到 stdout 并默认带颜色：目前诊断等屏幕消息
     分散输出到 stderr，用户重定向 mhdlc 的屏幕消息不方便。要求所有
     输出到屏幕的消息统一写 stdout；stdout 是终端（TTY）时默认带颜色；
     检测到 stdout 被重定向或接到管道时自动去掉颜色，保证重定向得到的
     文本不含转义序列。
     （实施计划：`docs/plans/2026-12-16-stdout-color-messages.md`。）
+    已完成（2026-12-16）：新增 `mhdlc/include/mhdlc/output.hh` 与
+    `mhdlc/src/output.cpp`（加入 `mhdlc_core`），屏幕输出统一经
+    `screenColorsEnabled`、`screenWrite`、`screenPrintf`、
+    `screenWriteColoredText`、`screenWriteColored`、`flushScreen` 写
+    stdout；`screenColorsEnabled` 每次调用检查 `NO_COLOR`、`TERM=dumb`
+    与 `isatty(STDOUT_FILENO)`，仅严重级别标签着色（error 203、
+    warning 214、note 110、fatal 198，结尾 `\x1b[0m`）。
+    `frontend.cpp`（含删除旧的 `colorDiagnosticsEnabled`）、`driver.cpp`、
+    `options.cpp`、`main.cpp`、`analysis_dispatch.cpp` 中的 stderr 写入
+    全部替换，格式串与参数不变，消息文本与行格式不变；
+    `analysis_dispatch.cpp` 在 `execvp` 前调用 `flushScreen()`；
+    `grep -rn "stderr" mhdlc/src mhdlc/include` 无匹配。测试脚本中 4 处
+    分别捕获两个流的逻辑改为合并捕获：
+    `tests/slang-mhdlc/preprocessor/legacy_directives/run_test.sh`、
+    `tests/slang-mhdlc/realproj/perf/run_test.sh`、
+    `tests/slang-mhdlc/realproj/dwc/x16_strip/run_probe.sh`、
+    `tests/slang-mhdlc/realproj/compare_wx/run_wx_compare.py`。
+    验证：`cmake --build build -j8` 通过、无告警；
+    `mhdlc_tests "[output]"` 全部通过（6 用例/55 断言）；
+    `mhdlc_tests "[e2e]"` 全部通过（35 用例/346 断言）；
+    `bash tests/slang-mhdlc/syntax/e2e-basic/run_test.sh` 与
+    `bash tests/slang-mhdlc/preprocessor/legacy_directives/run_test.sh`
+    通过（含重定向无转义、pty 着色、NO_COLOR、TERM=dumb 与 Verilator
+    gate）；手工检查重定向输出无 ESC、pty 输出含 ESC。用户手册
+    `metahdl message` 行与 "User Control" 章改为 stdout，Compiler Usage
+    章选项表前新增屏幕输出与颜色说明，org/tex/pdf 已同步（PDF 111 页）。
+    Review 修正：`screenWrite` 在文本以换行结尾时立即刷新 stdout；`--help`、
+    `--version` 与环境变量打印的文本同样经该模块输出。
 27. [ ] 解析过程的错误个数上限：新增命令行选项
     `--max-allowed-errors N`（默认 -1，表示不停止，报告全部错误）。
     mhdlc 统计本次调用中已输出的 error 诊断个数（含 parser、预处理、
