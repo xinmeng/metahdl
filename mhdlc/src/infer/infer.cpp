@@ -4507,6 +4507,27 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       continue;
     if (db.findInterface(instance->moduleName) == nullptr)
       continue;
+    // An interface instantiation flattened out of a bare generate region stays
+    // inside that region (lowering prints it verbatim there); classifying it
+    // at module scope would emit a second declaration. Record it separately
+    // so Verilog-2001 lowering still rejects it, but keep its name/type
+    // visible to interface resolution (sibling interface-port connections and
+    // member accesses must see the local declaration) and out of
+    // result.instances via interfaceInstanceIRs. No duplicate diagnostic is
+    // emitted here: the generate region is its own lexical scope, so a
+    // same-named module-level instance is not a conflict for this path.
+    if (instance->inGenerate) {
+      interfaceInstanceIRs.insert(instance);
+      interfaceInstanceTypes.emplace(instance->instanceName,
+                                     instance->moduleName);
+      InferredInterfaceInstance interfaceInstance;
+      interfaceInstance.interfaceName = instance->moduleName;
+      interfaceInstance.instanceName = instance->instanceName;
+      interfaceInstance.location = instance->location;
+      interfaceInstance.syntax = instance->syntax;
+      result.verbatimInterfaceInstances.push_back(std::move(interfaceInstance));
+      continue;
+    }
     interfaceInstanceIRs.insert(instance);
     auto [it, inserted] = interfaceInstanceTypes.emplace(instance->instanceName,
                                                          instance->moduleName);

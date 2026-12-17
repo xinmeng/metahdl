@@ -1166,6 +1166,45 @@ declarations.  mhdl members, including declarations, instances,
 ff/fsm blocks and nested generate constructs, may appear inside a
 generate block.
 
+Plain SystemVerilog members are accepted everywhere inside a generate
+construct.  A ~function~ or ~task~ declaration is kept verbatim in the
+emitted block: inside a constant ~for~ loop body, inside the selected
+~if~ or ~case~ branch, in both branches of a parameter-dependent ~if~
+or ~case~, and directly inside a bare ~generate ... endgenerate~
+region.
+
+A plain SystemVerilog module or interface instantiation written with a
+parenthesized connection list directly inside a bare
+~generate ... endgenerate~ region is emitted once, as written, inside
+the region (for example ~moda u (.i1(i), .o1(o));~ or ~bus_if bus();~).
+It uses SystemVerilog connection semantics: only the connections
+written in the source count (explicit named ~.port(expr)~ or
+~.port()~, implicit named ~.port~, ordered actuals and wildcard ~.*~),
+every omitted child port stays unconnected and never becomes an
+enclosure port, and undeclared actuals still infer enclosing module
+ports and widths from the child port directions.  In ~-verilog~ output
+a plain module instance in a bare region is accepted like a
+module-level one, while an interface instantiation there is rejected
+with ~mhdl::verilog-unsupported~, like a module-level interface
+instance.
+
+A generate construct that contains a MetaHDL member is processed by
+lowering; members lowering cannot synthesize in that context are
+rejected with ~mhdl::infer.generate-unsupported~, reporting only that
+member: ~rawcode~, ~metahdl~ control/message/exit/parse statements,
+port declarations and ~force input~ / ~force output~, interface
+instance declarations (~iface inst;~, labelled ~interface instance~),
+MetaHDL-only instance forms written directly in a bare
+~generate ... endgenerate~ region (an omitted instance name or
+connection list, dotless ~port(expr)~ or bare ~port~ items, connection
+rules and ~moda u;~), and ~ff~, ~fsm~, ~fsm_nc~ or ~nonport~ blocks
+directly inside a bare ~generate ... endgenerate~ region.  ~ff~, ~fsm~
+and ~nonport~ members inside constant ~for~ loops and ~if~/~case~
+branches stay supported as before.  Such a construct whose condition
+or loop bound cannot be resolved is reported with
+~mhdl::infer.generate-bounds-unresolved~; ~generate-unsupported~ is
+reserved for members lowering cannot synthesize in context.
+
 An ~ff~ or ~fsm~ block inside a generate construct resolves the
 ~clock~, ~reset~ and ~relaxedfsm~ controls at the generate construct's
 own source position.  A ~metahdl~ control written after the construct
@@ -1189,11 +1228,15 @@ for (genvar lane = 0; lane < 4; lane++) begin : g_lane
 end
 #+end_src
 
-Constant conditions are resolved at compile time: a zero-trip loop
-emits nothing, a constant ~if~ emits only the taken branch, and a
+For a generate construct that contains a MetaHDL member, constant
+conditions are resolved at compile time: a zero-trip loop emits
+nothing, a constant ~if~ emits only the taken branch, and a
 constant ~case~ emits only the matching item.  Conditions that depend
-on parameters remain symbolic and every branch is emitted.  The
-elaborator creates one copy of the block per iteration, so a
+on parameters remain symbolic and every branch is emitted.  A pure
+SystemVerilog construct is printed verbatim instead, so a constant
+condition or zero-trip loop keeps its branches (see
+[[id:pure-generate-constructs][Pure SystemVerilog generate constructs]]).
+The elaborator creates one copy of the block per iteration, so a
 module-level net driven inside the loop is driven once per iteration;
 the compiler reports the repeated drive as a multi-driver warning.
 A loop that only drives genvar-indexed slices does not add synthetic
@@ -1203,8 +1246,9 @@ compared with another site, its symbolic selector falls back to
 whole-net coverage under the bit-range rules described in
 [[id:combinational-logic][Combinational Logic]].
 
-When a generate condition or loop bound cannot be folded to a value,
-compilation fails with ~mhdl::infer.generate-bounds-unresolved~.  The
+When a generate condition or loop bound of a construct that contains
+a MetaHDL member cannot be folded to a value, compilation fails with
+~mhdl::infer.generate-bounds-unresolved~.  The
 diagnostic names the construct kind (~if generate~, ~case generate~ or
 ~for generate~), the genvar name when present (for example
 ~genvar 'k'~), the bound or condition category (~if condition~,
@@ -1303,12 +1347,15 @@ the block.  Declaring a connection net at module level always wins:
 the declaration is used, no promotion is attempted, and no duplicate
 net is created.
 
-Only instance connections are lifted this way.  An undeclared name
-used by a plain ~assign~ inside a loop is not brought into module
-inference: a read stays an undeclared identifier in the generated
-module, a write is not counted as a driver, and no port is inferred
-from the block use.  Declare such a net at module level for a shared
-or exported net, or inside the block for per-iteration storage (see
+Undeclared names used by plain ~assign~ or procedural code in an
+emitted loop or branch are inferred like module-level ones: a read
+becomes an input port, a write becomes an output port, and a name
+that is both written and read becomes an internal ~logic~
+declaration.  A pure SystemVerilog construct infers every branch,
+including branches that are never elaborated (see
+[[id:pure-generate-constructs][Pure SystemVerilog generate constructs]]).
+Declare a net at module level for a shared or exported net, or inside
+the block for per-iteration storage (see
 [[#sec:known-limitations][Known Limitations]]).
 
 #+caption: A generated local cannot cross its block
@@ -1320,6 +1367,53 @@ end
 
 assign q[0] = seen;      // error: generated name referenced outside its block
 #+end_src
+
+*** Pure SystemVerilog generate constructs
+:properties:
+:id: pure-generate-constructs
+:end:
+A pure SystemVerilog generate construct has only plain SystemVerilog
+members (~assign~, ~always*~, declarations and ~function~/~task~
+declarations); it contains no MetaHDL member.  It is emitted verbatim,
+and its undeclared nets are inferred like module-level assignments and
+procedural blocks.  Every branch is traversed, including a statically
+unselected constant ~if~ or ~case~ branch and a zero-trip loop body,
+because Verilator resolves names in every emitted branch.  Port
+direction, width and parameterized widths therefore come from every
+branch: ~assign a[k] = d[k]~ in a loop with ~k < 2~ gives
+~logic [1:0]~, and a loop with ~k < N~ gives ~logic [N - 1:0]~.  A
+declaration inside a branch stays branch-local and never becomes a
+port; a name referenced only in a statically unselected branch still
+appears on the module.
+
+Sibling ~if~/~case~ branches are mutually exclusive for multi-driver
+counting: a net assigned in several sibling branches is not reported
+as multiple drivers.  Drivers that exist only in a statically
+unselected constant branch or in a zero-trip loop body are not counted,
+a loop body multiplies its drivers by the constant iteration count,
+and a loop with a symbolic or unresolved bound contributes no repeated
+drivers.  The construct is never planned, so a symbolic or unresolved
+condition or bound is emitted as written without a bounds diagnostic.
+
+#+caption: Pure generate case branches infer every branch's ports
+#+begin_src verilog -n
+parameter LANE_CNT = 4;
+
+generate
+  case (LANE_CNT)
+    4: begin
+      assign o = i1 | i2;
+    end
+    8: begin
+      assign o = i3 | i4;
+    end
+  endcase
+endgenerate
+#+end_src
+
+The construct stays verbatim and the module has the ports ~i1~, ~i2~,
+~i3~, ~i4~ (inputs) and ~o~ (output); the two branches are siblings, so
+~o~ is not reported as multiply driven.
 
 ** Parameter Tracing
 mhdl enables designers to creates parameterized module in two ways:
@@ -2320,13 +2414,17 @@ it pass through without the usual inference and validation guarantees.
   ~mhdl::infer.unresolved-interface~ ("... is connected to 'bus', which
   is declared as a signal; declare `bus_if bus();` instead").
 - An interface instance declared inside a generate block with the
-  parenthesized form (~iface inst();~) is passed through verbatim
-  without inference or validation: it does not create an enclosure
-  interface port, and its type, modport and array dimension are not
-  checked.  The parenless declaration form (~iface inst;~) inside a
-  generate block is rejected with
-  ~mhdl::infer.generate-unsupported~.  Declare interface instances at
-  module scope to get validated connections and upward propagation.
+  parenthesized form (~iface inst();~) is a plain SystemVerilog
+  instantiation: it is emitted once, verbatim, inside the block, it
+  does not create an enclosure interface port, and its type, modport
+  and array dimension are not checked.  Its name and interface type
+  stay visible inside the block, so sibling interface-port connections
+  and member accesses resolve against it.  The ~-verilog~ output
+  rejects it with ~mhdl::verilog-unsupported~.  The parenless
+  declaration form (~iface inst;~) inside a generate block is rejected
+  with ~mhdl::infer.generate-unsupported~ (~interface instance~).
+  Declare interface instances at module scope to get validated
+  connections and upward propagation.
 - Interface member access (~bus.req~) resolves against the interface
   definition.  A member absent from the definition is rejected with
   ~mhdl::infer.interface-member-unknown~ ("interface 'access_if' has no
@@ -2370,20 +2468,21 @@ it pass through without the usual inference and validation guarantees.
   ...);~) is instantiated with an empty connection list: the actual
   connections are dropped from the generated source without a
   diagnostic, producing ~name inst();~.
-- An undeclared net referenced by a plain ~assign~ inside an active
-  generate loop is not lifted into module-level inference.  A pure
-  read stays an undeclared identifier in the generated module, a
-  write inside the block is not counted as a driver (a separate
-  module-level read can even infer the net as an input port), and no
-  port is inferred from the block use.  Declare the net at module
-  level for a shared/exported net, or inside the block for
-  per-iteration storage.  A named generate-local signal (for example
+- An undeclared net referenced by a plain ~assign~ or procedural
+  statement inside an emitted generate loop or branch is inferred like
+  a module-level one: a read becomes an input port, a write becomes an
+  output port, and a net that is both driven and read becomes an
+  internal ~logic~ declaration.  An active construct infers only the
+  selected branch and the constant loop iterations it emits; a pure
+  SystemVerilog construct infers every branch, so a name used only in
+  a statically unselected branch or a zero-trip loop body still
+  appears on the module.  A named generate-local signal (for example
   ~nonport q_k;~ inside a loop) referenced after the block is rejected
   with ~mhdl::infer.generate-cross-block-reference~ ("generated name
   'q_k' is referenced outside its generate block; declare it at module
   level or keep the reference inside the block").  Undeclared
-  instance-connection nets are the exception: they are promoted to the
-  enclosing module when their width does not use the genvar (see
+  instance-connection nets inside a loop are promoted to the enclosing
+  module when their width does not use the genvar (see
   [[id:generate-constructs][Generate Constructs]]).
 
 The examples below use small child modules from the test fixtures:
@@ -2641,11 +2740,12 @@ end
 #+end_src
 
 With the interface definition reachable through normal lookup, the
-parenless declaration is parsed as a MetaHDL instance member and
-rejected with error "MetaHDL 'instance' is not supported inside a
-generate region at this location; move it outside the generate
-construct or rewrite it as plain SystemVerilog" and diagnostic
-~mhdl::infer.generate-unsupported~.
+parenless declaration is rejected with error "MetaHDL 'interface
+instance' is not supported inside a generate region at this location;
+move it outside the generate construct or rewrite it as plain
+SystemVerilog" and diagnostic ~mhdl::infer.generate-unsupported~.
+The same label applies directly inside a bare
+~generate ... endgenerate~ region.
 
 #+caption: Module-scope interface instance connected inside generate
 #+begin_src verilog -n
@@ -2658,9 +2758,14 @@ end
 
 Declaring the interface instance at module scope validates the
 connection and lets the generated instances share it.  The parenthesized
-form ~bus_if bus();~ placed inside the generate block avoids the
-diagnostic, but it is passed through verbatim without inference or
-validation and creates no enclosure interface port.
+form ~bus_if bus();~ placed inside the generate block is a plain
+SystemVerilog instantiation: it is emitted once, verbatim, inside the
+region, creates no enclosure interface port, and its type, modport and
+array dimension are not checked.  It still declares the name locally,
+so a sibling interface-port connection (~.bus(bus)~, ~.bus~ or ~.*~)
+and a member access (~bus.data~) resolve against that local instance.
+In ~-verilog~ mode the instantiation is rejected with
+~mhdl::verilog-unsupported~, like a module-level interface instance.
 
 *** Interface member direction and modport access
 #+caption: Unknown interface member rejected for ports and instances
@@ -2756,7 +2861,7 @@ its own ports (~interface name (input ...);~) is always instantiated
 with an empty connection list.
 
 *** Undeclared nets inside generate loops
-#+caption: Undeclared net assigned inside an active generate loop
+#+caption: Undeclared net assigned inside a generate loop
 #+begin_src verilog -n
 output y;
 
@@ -2766,32 +2871,68 @@ end
 assign y = x;
 #+end_src
 
-The write to ~x~ inside the loop is not counted as a driver, but the
-module-level read infers ~x~ as an input port; the generated module has
-~input logic x~ while the loop still assigns to ~x~.  A pure read stays
-an undeclared identifier, and no port is inferred from the block use
-alone.  A named generate-local signal (for example ~nonport q_k;~
-inside the loop) referenced after the block is rejected with
+The write to ~x~ inside the loop is counted once per iteration, so the
+compiler warns ~net 'x' has 2 drivers~, and the module-level read
+infers ~x~ as an internal ~logic x;~ declaration.  Within the emitted
+construct, a name used only as a read becomes an input port and one
+that is only written becomes an output port; a zero-trip loop body of
+a pure construct keeps the names but contributes no driver, so it
+reports no repeated-driver warning.  A named generate-local signal
+(for example ~nonport q_k;~ inside the loop) referenced after the
+block is rejected with
 ~mhdl::infer.generate-cross-block-reference~ ("generated name 'q_k' is
 referenced outside its generate block; declare it at module level or
 keep the reference inside the block").
 
 ** Generate Constructs
-- A generate ~if~ condition, ~case~ selector or item, loop start,
-  stop condition or step that evaluates to an unknown value is
-  rejected with ~mhdl::infer.generate-bounds-unresolved~.  The
+- In a generate construct that contains a MetaHDL member, an ~if~
+  condition, ~case~ selector or item, loop start, stop condition or
+  step that evaluates to an unknown value is rejected with
+  ~mhdl::infer.generate-bounds-unresolved~.  The
   message prints the construct kind, the genvar name for loops, the
   category, the offending source expression and the evaluated width
   text (or ~unknown~ when no value is available), so the failing
   construct can be located without opening the source at the
   reported offset (see
-  [[id:generate-constructs][Generate Constructs]]).
-- MetaHDL declarations, instances, ~ff~/~fsm~ blocks and compiler
-  commands that lowering cannot synthesize inside an active generate
+  [[id:generate-constructs][Generate Constructs]]).  A pure
+  SystemVerilog construct is never planned, so its condition or bound
+  is emitted as written without this diagnostic.
+- MetaHDL members that lowering cannot synthesize inside a generate
   construct are rejected with ~mhdl::infer.generate-unsupported~.  The
-  message quotes the unsupported construct at its source location and
-  tells the user to move it outside the generate construct or rewrite
-  it as plain SystemVerilog.
+  rejected members are ~rawcode~, ~metahdl~ control/message/exit/parse
+  statements, port declarations (including ~force input~ and
+  ~force output~), interface instance declarations (~iface inst;~,
+  labelled ~interface instance~), MetaHDL-only instance forms written
+  directly in a bare ~generate ... endgenerate~ region (an omitted
+  instance name or connection list, dotless ~port(expr)~ or bare
+  ~port~ items, connection rules and ~moda u;~), and ~ff~, ~fsm~,
+  ~fsm_nc~ or ~nonport~ blocks directly inside a bare
+  ~generate ... endgenerate~ region.  ~ff~, ~fsm~ and ~nonport~
+  members inside constant ~for~ loops and ~if~/~case~ branches remain
+  supported.  The message quotes only the member lowering cannot
+  synthesize at its source location and tells the user to move it
+  outside the generate construct or rewrite it as plain SystemVerilog;
+  a construct whose condition or loop bound cannot be resolved is
+  reported with ~mhdl::infer.generate-bounds-unresolved~, and
+  ~generate-unsupported~ names only members lowering cannot synthesize
+  in context (a plain SystemVerilog instance in an unplanned loop is
+  not blamed).
+- A pure SystemVerilog generate construct keeps its ports from every
+  branch.  A port referenced only in a statically unselected constant
+  branch or in a zero-trip loop body still appears on the module,
+  because the construct is emitted verbatim and downstream tools
+  resolve names in every emitted branch.  Sibling ~if~/~case~ branches
+  are mutually exclusive for driver counting, drivers only in
+  statically unselected constant branches or zero-trip loop bodies are
+  not counted, and a loop with a symbolic or unresolved bound
+  contributes no repeated drivers (see
+  [[id:generate-constructs][Generate Constructs]]).
+- In ~-verilog~ output, a plain SystemVerilog instance in a bare
+  ~generate ... endgenerate~ region is printed verbatim without
+  shape-checking SystemVerilog-only connection forms (~.*~ and
+  implicit named ~.port~).  ~-verilog~ accepts plain module instances
+  in a bare region and rejects interface instantiations there with
+  ~mhdl::verilog-unsupported~, like module-level interface instances.
 
 ** Multiple-Driver Bit Ranges
 - Bit-range overlap is computed for constant bit selects and simple

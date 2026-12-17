@@ -480,6 +480,10 @@ struct InferredModule {
   std::vector<InferredInstance> instances;
   /// Interface instances declared in the source, in source order (Task 4).
   std::vector<InferredInterfaceInstance> interfaceInstances;
+  /// Interface instances flattened out of a bare generate region, in source
+  /// order. The region prints them verbatim, so they are not emitted at module
+  /// scope; recorded separately so Verilog-2001 lowering can reject them.
+  std::vector<InferredInterfaceInstance> verbatimInterfaceInstances;
   /// Checked FSM blocks, in source order.
   std::vector<FsmInfo> fsms;
   /// Constant generate-loop iterations, in source order (M2 A2). Lowering

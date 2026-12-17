@@ -1575,7 +1575,7 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     MISSING_DECL_UNUSED 与 MISSING_DECL_USED 之间随机变化（新旧编译器
     各重复 4 次，两种结果都出现过）。修复方向：把该视图改为 `std::string`。
     修复时各补定向测试，并重跑这两个 xdlh 模块与 sii2msi 确认。
-33. [ ] generate 内不支持 MetaHDL 的 ff/fsm 语句，其余非 MetaHDL 的
+33. [X] generate 内不支持 MetaHDL 的 ff/fsm 语句，其余非 MetaHDL 的
     SystemVerilog 语法都要支持；x16_strip 回归中 4 个模块首错为
     `mhdl::infer.generate-unsupported`（`MetaHDL 'instance' is not supported
     inside a generate region ...`）。
@@ -1602,7 +1602,37 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     if/case 分支内已支持的 ff/fsm、nonport 保持不变，只有裸 generate 区内
     的 ff/fsm 仍拒绝。
     修复计划：`docs/plans/2026-12-17-generate-plain-sv-members.md`（见下）。
-34. [ ] 纯 SystemVerilog 的 generate 构造内的未声明 net 没有推断成外层模块端口：
+    已完成（2026-12-17）：generate 内新增透传成员——`function`/`task`
+    在任何 generate 上下文（常量 for 循环体、选中或参数相关的 if/case
+    分支、裸 `generate ... endgenerate` 区）都原样输出；裸 generate 区内
+    带括号连接列表的普通 SystemVerilog 模块/接口例化只输出一次、照原样
+    写在该区内，按 SystemVerilog 连接语义只保留源码写出的连接（显式
+    命名、隐式命名 `.port`、有序实参、`.*`），省略的子端口保持未连接且
+    不再产生无用的外层端口，未声明实参仍按子端口方向/宽度推断外层端口；
+    接口例化只输出一次并在 `-verilog` 下像模块级接口例化一样以
+    `mhdl::verilog-unsupported` 拒绝；gap 遍历改为跟随 lowering 可 lower
+    性，只报告 lowering 在当前上下文真正无法合成的成员；接口实例声明标签
+    改为 `interface instance`；常量 for 循环和 if/case 分支内原有的
+    ff/fsm/nonport 支持不变。
+    Review 修正：C1 裸区接口例化重复输出（区域外不再生成第二份）；
+    I2 裸区普通例化遗漏端口产生无用外层端口（`InstanceIR::inGenerate`，
+    只保留写出的连接）；M1 `-verilog` 拒绝裸区普通例化（改走
+    `scanVerilogSyntax`）；N1 裸区接口例化名对兄弟接口连接与成员访问可见
+    （同时登记 `interfaceInstanceIRs`/`interfaceInstanceTypes`）；fix2
+    `-verilog` 拒绝裸区接口例化（`validateVerilogInterfaces` 检查
+    `verbatimInterfaceInstances`）。
+    验证：`cmake --build build -j8` 无工作；`mhdlc_tests
+    "[infer][generate]"` 127 用例/1753 断言、
+    `"[lower][generate]"` 34 用例/314 断言、`"[infer]"` 420 用例/7304
+    断言、`"[verilog]"` 55 用例/392 断言、`"[e2e]"` 47 用例/410 断言
+    全部通过；golden 58 个用例通过（含待办 34 的 `generate_inst_2`）；
+    e2e-basic 通过；用户手册 org/tex/pdf 已同步（PDF 113 页）。保留的
+    小限制：裸区接口例化与同名模块级接口例化并存时的重复声明诊断依赖
+    书写顺序（模块级在前时静默输出重复声明），相关注释措辞不准确；
+    `InterfaceArrayRegistry` 不包含裸区接口例化，其数组形状不检查；
+    `-verilog` 不检查裸区普通例化的 `.*`/隐式命名连接形式（原样输出）。
+    x16_strip 回归由合并后统一执行。
+34. [X] 纯 SystemVerilog 的 generate 构造内的未声明 net 没有推断成外层模块端口：
     用户新增 golden 用例 `syntax/golden/mhdl/generate_inst_2.mhdl`
     （`parameter LANE_CNT = 4; generate case (LANE_CNT) 4: assign o = i1 | i2;
     8: assign o = i3 | i4; endcase endgenerate`），当前编译结果是
@@ -1633,6 +1663,40 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     虚增/不重复报告；过程块和子程序站点加入 `proceduralSites`（`-verilog`
     的 reg/wire 正确）；`lintPassThroughGenerateLoops` 由模块图统一计数后
     退役或跳过，避免重复告警；分支局部声明不得成为端口。
+    已完成（2026-12-17）：新增只做推断的 pass-through 遍历：
+    `generate.cpp` 的 `inferPassThroughConstruct`/
+    `inferPassThroughScope`，由 `walkConstruct` 在
+    `!forced && !node.containsMetaHDL` 时调用。纯
+    `if`/`case` 遍历全部分支（含未选中的常量分支），循环按常量重复次数
+    并遍历符号 genvar、零次循环体；每个分支用临时 `ModuleIR` +
+    `populateGenerateScope` + `collectNetGraph`（真实回调）+
+    `solveLocalWidths` + genvar 环境，结果合并进模块图；过程块与子程序
+    语法加入 `proceduralSites`（`-verilog` 的 reg/wire 正确）；分支局部
+    声明不成为端口并按分支过滤；兄弟分支驱动使用规范化站点（互斥取
+    最大）；`lintPassThroughGenerateLoops` 退役，原 pass-through 驱动
+    计数策略保留；不设置 `planned`/`InferredGenerate`，lowering 与 ir
+    不变。
+    Review 修正：静态未选中常量分支和零次循环体内的驱动不再计入
+    multi-driver（`mergePassThroughGraph` 在策略计数为 0 时折叠到代表
+    站点，保留方向/宽度证据）。验证：`cmake --build build -j8` 无工作；
+    `mhdlc_tests "[infer][generate]"` 127 用例/1753 断言、
+    `"[lower][generate]"` 34 用例/314 断言、`"[infer]"` 420 用例/7304
+    断言、`"[verilog]"` 55 用例/392 断言、`"[e2e]"` 47 用例/410 断言
+    全部通过；golden 58 个用例通过，`generate_inst_2` 端口为
+    `i1, i2, i3, i4`（input）与 `o`（output），generate 文本与期望逐字节
+    一致；e2e-basic 通过；用户手册 org/tex/pdf 已同步（PDF 113 页）。
+    已知限制：纯分支局部名不登记到全局 `generateLocalNames`，
+    `generate-cross-block-reference` 不触发；跨分支过程/连续混合驱动取
+    第一个分支的类型；兄弟循环或模块+循环的合并驱动计数偏少；同一分支内
+    whole+slice 重叠被折叠隐藏；分支局部约束可能污染同名外层 net 的
+    宽度；零次循环/未解析边界 + 未声明 genvar 索引 net 报
+    `unresolved-width`；只在静态未选中分支引用的端口仍出现在模块上；
+    所有驱动都是非裸标识符切片 LHS 的活分支（如 `if (1)` 内两次
+    `assign o[0] = ...`、循环内两次 `assign o[k] = ...`）因策略计数为 0
+    不再报 `multi-driver`（item 34 之前的基础版本对非裸 LHS 本来也静默）；
+    死驱动借用的代表站点仍保留原 bit 区间，死整网驱动加两个不相交的外部
+    切片驱动仍会多报一次且位置可能指向外部驱动；符号或未决循环边界保持
+    静默；x16_strip 回归由合并后统一执行。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 

@@ -396,6 +396,12 @@ struct InstanceIR {
   const slang::syntax::DataDeclarationSyntax* declaration = nullptr;
   const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
   slang::SourceLocation location;
+  /// True when the instance was flattened out of a bare `generate ... endgenerate`
+  /// region. The region is printed verbatim, so the instance is neither
+  /// classified nor emitted at module scope, and its connections keep
+  /// SystemVerilog semantics: only written connections count and omitted ports
+  /// stay unconnected.
+  bool inGenerate = false;
 };
 
 /// A function or task declaration.

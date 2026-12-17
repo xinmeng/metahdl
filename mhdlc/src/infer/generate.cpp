@@ -683,6 +683,17 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    std::vector<InferredGenerate>& out, bool forced,
                    size_t constructOrder, size_t constructEnd);
 
+/// Infers a pure-SystemVerilog generate construct without planning it.
+///
+/// Every branch is walked for port, direction and width evidence, while the
+/// construct stays un-planned and on the verbatim pass-through path. Defined
+/// after the pass-through driver analyzer, which computes the repeated-driver
+/// policy this walk applies.
+void inferPassThroughConstruct(GenerateNodeIR& node, const Scope& parentScope,
+                               const ParamEnv& parentParams,
+                               const ParamEnv& parentConstantParams,
+                               GenerateInferenceContext& context);
+
 /// Derives the symbolic spelling of one constant-loop iteration's genvar.
 ///
 /// For the standard `for (gv = start; gv < N; gv = gv + step)` loop the last
@@ -851,6 +862,187 @@ std::optional<WidthExpr> deriveGenvarSpelling(
   return WidthExpr::add(init, offset);
 }
 
+/// Fills @a state's genvar environment table for one branch of @a node.
+///
+/// One environment per concrete iteration of this loop, composed with every
+/// enclosing loop's environments. A width join then evaluates genvar-bearing
+/// Max expressions under each iteration and keeps the widest value. The
+/// lookup holds a pointer to this vector, so fill it in place. Exceeding the
+/// iteration cap leaves it empty so the width stays symbolic instead of
+/// expanding combinatorially.
+void populateIterationGenvarEnvs(const GenerateNodeIR& node,
+                                 const GenerateScopeIR& branch,
+                                 const GeneratePlan& plan, bool bindGenvar,
+                                 const Scope& parentScope,
+                                 GenerateInferenceContext& context,
+                                 GenerateIterationScope& state) {
+  std::vector<int64_t> iterations;
+  if (bindGenvar && node.kind == GenerateKind::Loop &&
+      plan.mode == GeneratePlan::Mode::ConstLoop && !plan.values.empty()) {
+    iterations = plan.values;
+  }
+  else if (bindGenvar && node.kind == GenerateKind::Loop) {
+    std::vector<Diagnostic> scratch;
+    GeneratePlan folded = planGenerateImpl(node, parentScope, scratch,
+                                           &context.constantParams);
+    if (folded.mode == GeneratePlan::Mode::ConstLoop && !folded.symbolic)
+      iterations = std::move(folded.values);
+  }
+
+  const std::vector<ParamEnv>* parentGenvarEnvs = nullptr;
+  if (const auto* parentLookup = parentScope.widthLookup())
+    parentGenvarEnvs = parentLookup->findGenvarEnvironments();
+
+  const auto applyScopeSpellings =
+      [&](ParamEnv& env, const std::optional<WidthExpr>& genvarSpelling) {
+        for (const auto& [name, spelling] : context.constantParams.spellings())
+          env.bindSpelling(name, spelling);
+        if (bindGenvar) {
+          if (genvarSpelling)
+            env.bindSpelling(node.genvarName, *genvarSpelling);
+          env.markGenvar(node.genvarName);
+        }
+        for (const ParamIR& param : branch.params) {
+          const auto it = state.paramValues.find(param.name);
+          if (it != state.paramValues.end() && !it->second.isUnknown())
+            env.bindSpelling(param.name, it->second);
+        }
+      };
+
+  bool exceeded = false;
+  if (iterations.empty()) {
+    // A non-loop scope or a symbolic loop inside an enclosing concrete loop
+    // inherits every parent iteration environment, so widths depending on an
+    // outer genvar can still be folded. Bounded by the iteration cap; an
+    // overflow clears the table so inference fails closed symbolically.
+    if (parentGenvarEnvs) {
+      for (const ParamEnv& parentEnv : *parentGenvarEnvs) {
+        if (state.genvarEnvs.size() >= kMaxGenerateIterations) {
+          exceeded = true;
+          break;
+        }
+        ParamEnv env = parentEnv;
+        for (const ParamIR& param : branch.params) {
+          if (!param.defaultValue)
+            continue;
+          const std::optional<int64_t> value =
+              evaluateInterfaceIndexConstant(*param.defaultValue,
+                                             *state.scope, env);
+          if (value)
+            env.bind(param.name, WidthExpr::constant(*value));
+        }
+        applyScopeSpellings(env, std::nullopt);
+        state.genvarEnvs.push_back(std::move(env));
+      }
+    }
+  }
+  else {
+    for (size_t index = 0; index < iterations.size(); ++index) {
+      const int64_t iterationValue = iterations[index];
+      const std::optional<WidthExpr> genvarSpelling = deriveGenvarSpelling(
+          node, parentScope, index, iterations.size(), iterationValue);
+      if (parentGenvarEnvs && !parentGenvarEnvs->empty()) {
+        ParamEnv base = context.constantParams;
+        base.bind(node.genvarName, WidthExpr::constant(iterationValue));
+        base.markGenvar(node.genvarName);
+        for (const ParamEnv& parentEnv : *parentGenvarEnvs) {
+          if (state.genvarEnvs.size() >= kMaxGenerateIterations) {
+            exceeded = true;
+            break;
+          }
+          ParamEnv combined = parentEnv;
+          for (const auto& [name, value] : base.values())
+            combined.bind(name, value);
+          for (const ParamIR& param : branch.params) {
+            if (!param.defaultValue)
+              continue;
+            const std::optional<int64_t> value =
+                evaluateInterfaceIndexConstant(*param.defaultValue,
+                                               *state.scope, combined);
+            if (value)
+              combined.bind(param.name, WidthExpr::constant(*value));
+          }
+          applyScopeSpellings(combined, genvarSpelling);
+          state.genvarEnvs.push_back(std::move(combined));
+        }
+        if (exceeded)
+          break;
+      }
+      else {
+        if (state.genvarEnvs.size() >= kMaxGenerateIterations) {
+          exceeded = true;
+          break;
+        }
+        ParamEnv env = context.constantParams;
+        env.bind(node.genvarName, WidthExpr::constant(iterationValue));
+        for (const ParamIR& param : branch.params) {
+          if (!param.defaultValue)
+            continue;
+          const std::optional<int64_t> value =
+              evaluateInterfaceIndexConstant(*param.defaultValue,
+                                             *state.scope, env);
+          if (value)
+            env.bind(param.name, WidthExpr::constant(*value));
+        }
+        applyScopeSpellings(env, genvarSpelling);
+        state.genvarEnvs.push_back(std::move(env));
+      }
+    }
+  }
+  if (exceeded)
+    state.genvarEnvs.clear();
+}
+
+/// Builds the temporary ModuleIR that owns one generate branch scope for the
+/// net-graph walk: branch declarations and parameters, blocks with procedure
+/// scopes, subroutines with their body scopes, and module controls.
+void buildIterationLocalModule(const ModuleIR& module,
+                               const GenerateScopeIR& branch, Scope& localScope,
+                               size_t constructOrder, size_t constructEnd,
+                               ModuleIR& local) {
+  local.decls = branch.decls;
+  local.params = branch.params;
+  // Module-level EVAR controls apply only when their source order precedes the
+  // generated block's construct-relative order; later module controls must not
+  // apply retroactively to an earlier generate construct.
+  local.controls = module.controls;
+
+  local.instances = branch.instances;
+  for (const BlockIR& source : branch.blocks) {
+    BlockIR block;
+    block.kind = source.kind;
+    block.syntax = source.syntax;
+    block.order = constructOrder + source.order;
+    if (constructEnd > constructOrder)
+      block.order = std::min(block.order, constructEnd - 1);
+    if (block.syntax &&
+        (block.kind == BlockIR::Kind::Always || block.kind == BlockIR::Kind::Initial ||
+         block.kind == BlockIR::Kind::Final)) {
+      auto& procedural = block.syntax->as<ProceduralBlockSyntax>();
+      block.scope = createStatementScope(*procedural.statement, localScope);
+      if (!block.scope)
+        block.scope = std::make_unique<Scope>(&localScope);
+    }
+    local.blocks.push_back(std::move(block));
+  }
+  for (const SubroutineIR& source : branch.subroutines) {
+    if (!source.syntax)
+      continue;
+    SubroutineIR subroutine;
+    subroutine.kind = source.kind;
+    subroutine.name = source.name;
+    subroutine.returnType = source.returnType;
+    subroutine.syntax = source.syntax;
+    subroutine.scope = createSubroutineScope(*source.syntax, localScope);
+    if (subroutine.kind == SubroutineIR::Kind::Function &&
+        !subroutine.name.empty()) {
+      subroutine.scope->addLocal(subroutine.name, subroutine.returnType);
+    }
+    localScope.addSubroutine(subroutine.name, subroutine.returnType);
+    local.subroutines.push_back(std::move(subroutine));
+  }
+}
+
 /// Builds and infers one loop iteration or one selected if/case branch.
 ///
 /// A loop iteration binds its genvar and receives a fresh `GenerateSubst`
@@ -908,129 +1100,8 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   if (bindGenvar)
     joinParams.markGenvar(node.genvarName);
 
-  // One environment per concrete iteration of this loop, composed with every
-  // enclosing loop's environments. A width join then evaluates genvar-bearing
-  // Max expressions under each iteration and keeps the widest value. The
-  // lookup holds a pointer to this vector, so fill it in place. Exceeding the
-  // iteration cap leaves it empty so the width stays symbolic instead of
-  // expanding combinatorially.
-  {
-    std::vector<int64_t> iterations;
-    if (bindGenvar && node.kind == GenerateKind::Loop &&
-        plan.mode == GeneratePlan::Mode::ConstLoop && !plan.values.empty()) {
-      iterations = plan.values;
-    }
-    else if (bindGenvar && node.kind == GenerateKind::Loop) {
-      std::vector<Diagnostic> scratch;
-      GeneratePlan folded = planGenerateImpl(node, parentScope, scratch,
-                                             &context.constantParams);
-      if (folded.mode == GeneratePlan::Mode::ConstLoop && !folded.symbolic)
-        iterations = std::move(folded.values);
-    }
-
-    const std::vector<ParamEnv>* parentGenvarEnvs = nullptr;
-    if (const auto* parentLookup = parentScope.widthLookup())
-      parentGenvarEnvs = parentLookup->findGenvarEnvironments();
-
-    const auto applyScopeSpellings =
-        [&](ParamEnv& env, const std::optional<WidthExpr>& genvarSpelling) {
-          for (const auto& [name, spelling] : context.constantParams.spellings())
-            env.bindSpelling(name, spelling);
-          if (bindGenvar) {
-            if (genvarSpelling)
-              env.bindSpelling(node.genvarName, *genvarSpelling);
-            env.markGenvar(node.genvarName);
-          }
-          for (const ParamIR& param : branch.params) {
-            const auto it = state->paramValues.find(param.name);
-            if (it != state->paramValues.end() && !it->second.isUnknown())
-              env.bindSpelling(param.name, it->second);
-          }
-        };
-
-    bool exceeded = false;
-    if (iterations.empty()) {
-      // A non-loop scope or a symbolic loop inside an enclosing concrete loop
-      // inherits every parent iteration environment, so widths depending on an
-      // outer genvar can still be folded. Bounded by the iteration cap; an
-      // overflow clears the table so inference fails closed symbolically.
-      if (parentGenvarEnvs) {
-        for (const ParamEnv& parentEnv : *parentGenvarEnvs) {
-          if (state->genvarEnvs.size() >= kMaxGenerateIterations) {
-            exceeded = true;
-            break;
-          }
-          ParamEnv env = parentEnv;
-          for (const ParamIR& param : branch.params) {
-            if (!param.defaultValue)
-              continue;
-            const std::optional<int64_t> value =
-                evaluateInterfaceIndexConstant(*param.defaultValue,
-                                               *state->scope, env);
-            if (value)
-              env.bind(param.name, WidthExpr::constant(*value));
-          }
-          applyScopeSpellings(env, std::nullopt);
-          state->genvarEnvs.push_back(std::move(env));
-        }
-      }
-    }
-    else {
-      for (size_t index = 0; index < iterations.size(); ++index) {
-        const int64_t iterationValue = iterations[index];
-        const std::optional<WidthExpr> genvarSpelling = deriveGenvarSpelling(
-            node, parentScope, index, iterations.size(), iterationValue);
-        if (parentGenvarEnvs && !parentGenvarEnvs->empty()) {
-          ParamEnv base = context.constantParams;
-          base.bind(node.genvarName, WidthExpr::constant(iterationValue));
-          base.markGenvar(node.genvarName);
-          for (const ParamEnv& parentEnv : *parentGenvarEnvs) {
-            if (state->genvarEnvs.size() >= kMaxGenerateIterations) {
-              exceeded = true;
-              break;
-            }
-            ParamEnv combined = parentEnv;
-            for (const auto& [name, value] : base.values())
-              combined.bind(name, value);
-            for (const ParamIR& param : branch.params) {
-              if (!param.defaultValue)
-                continue;
-              const std::optional<int64_t> value =
-                  evaluateInterfaceIndexConstant(*param.defaultValue,
-                                                 *state->scope, combined);
-              if (value)
-                combined.bind(param.name, WidthExpr::constant(*value));
-            }
-            applyScopeSpellings(combined, genvarSpelling);
-            state->genvarEnvs.push_back(std::move(combined));
-          }
-          if (exceeded)
-            break;
-        }
-        else {
-          if (state->genvarEnvs.size() >= kMaxGenerateIterations) {
-            exceeded = true;
-            break;
-          }
-          ParamEnv env = context.constantParams;
-          env.bind(node.genvarName, WidthExpr::constant(iterationValue));
-          for (const ParamIR& param : branch.params) {
-            if (!param.defaultValue)
-              continue;
-            const std::optional<int64_t> value =
-                evaluateInterfaceIndexConstant(*param.defaultValue,
-                                               *state->scope, env);
-            if (value)
-              env.bind(param.name, WidthExpr::constant(*value));
-          }
-          applyScopeSpellings(env, genvarSpelling);
-          state->genvarEnvs.push_back(std::move(env));
-        }
-      }
-    }
-    if (exceeded)
-      state->genvarEnvs.clear();
-  }
+  populateIterationGenvarEnvs(node, branch, plan, bindGenvar, parentScope,
+                              context, *state);
 
   // Local declarations are signals of this iteration, never module ports.
   for (const DeclIR& decl : branch.decls) {
@@ -1129,47 +1200,8 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
     }
   }
 
-  local.decls = branch.decls;
-  local.params = branch.params;
-  // Module-level EVAR controls apply only when their source order precedes the
-  // generated block's construct-relative order; later module controls must not
-  // apply retroactively to an earlier generate construct.
-  local.controls = module.controls;
-
-  local.instances = branch.instances;
-  for (const BlockIR& source : branch.blocks) {
-    BlockIR block;
-    block.kind = source.kind;
-    block.syntax = source.syntax;
-    block.order = constructOrder + source.order;
-    if (constructEnd > constructOrder)
-      block.order = std::min(block.order, constructEnd - 1);
-    if (block.syntax &&
-        (block.kind == BlockIR::Kind::Always || block.kind == BlockIR::Kind::Initial ||
-         block.kind == BlockIR::Kind::Final)) {
-      auto& procedural = block.syntax->as<ProceduralBlockSyntax>();
-      block.scope = createStatementScope(*procedural.statement, localScope);
-      if (!block.scope)
-        block.scope = std::make_unique<Scope>(&localScope);
-    }
-    local.blocks.push_back(std::move(block));
-  }
-  for (const SubroutineIR& source : branch.subroutines) {
-    if (!source.syntax)
-      continue;
-    SubroutineIR subroutine;
-    subroutine.kind = source.kind;
-    subroutine.name = source.name;
-    subroutine.returnType = source.returnType;
-    subroutine.syntax = source.syntax;
-    subroutine.scope = createSubroutineScope(*source.syntax, localScope);
-    if (subroutine.kind == SubroutineIR::Kind::Function &&
-        !subroutine.name.empty()) {
-      subroutine.scope->addLocal(subroutine.name, subroutine.returnType);
-    }
-    localScope.addSubroutine(subroutine.name, subroutine.returnType);
-    local.subroutines.push_back(std::move(subroutine));
-  }
+  buildIterationLocalModule(module, branch, localScope, constructOrder,
+                            constructEnd, local);
 
   const size_t constraintBegin = context.constraints.size();
 
@@ -1669,10 +1701,14 @@ void walkConstruct(GenerateNodeIR& node, const GenerateSubst& parentSubst,
                    GenerateInferenceContext& context,
                    std::vector<InferredGenerate>& out, bool forced,
                    size_t constructOrder, size_t constructEnd) {
-  // Pure SystemVerilog constructs at module level stay pass-through: no scope,
-  // no local inference and no output change.
-  if (!forced && !node.containsMetaHDL)
+  // Pure SystemVerilog constructs at module level stay pass-through: they are
+  // never planned or lowered, but every branch is still walked for the ports,
+  // directions and widths of the enclosing module.
+  if (!forced && !node.containsMetaHDL) {
+    inferPassThroughConstruct(node, parentScope, parentParams,
+                              parentConstantParams, context);
     return;
+  }
 
   switch (node.kind) {
     case GenerateKind::Region:
@@ -2427,6 +2463,27 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
                                             std::vector<Diagnostic>& scratch,
                                             const ParamEnv* foldedParams);
 
+/// Drops names declared inside @a scope (recursively) from @a drivers.
+///
+/// A declaration inside a generate branch is storage of that branch, not one
+/// shared outer net: it must neither warn as a repeated driver nor count
+/// toward an outer net that happens to share its name. @a genvar names the
+/// loop identifier of @a scope, which is a parameter, never a net.
+void dropPassThroughLocals(PassThroughDriverMap& drivers,
+                           const GenerateScopeIR& scope,
+                           std::string_view genvar = {}) {
+  std::set<std::string> locals;
+  collectPassThroughScopeLocals(scope, locals);
+  if (!genvar.empty())
+    locals.insert(std::string(genvar));
+  for (auto it = drivers.begin(); it != drivers.end();) {
+    if (locals.contains(it->first))
+      it = drivers.erase(it);
+    else
+      ++it;
+  }
+}
+
 PassThroughDriverMap analyzePassThroughScope(const GenerateScopeIR& scope,
                                              const Scope& moduleScope,
                                              std::vector<Diagnostic>& scratch,
@@ -2496,11 +2553,12 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
   PassThroughDriverMap drivers;
   switch (node.kind) {
     case GenerateKind::Region:
-      for (const auto& branch : node.branches)
-        sumPassThroughDrivers(
-            drivers,
-            analyzePassThroughScope(branch.scope, moduleScope, scratch,
-                                    foldedParams));
+      for (const auto& branch : node.branches) {
+        PassThroughDriverMap branchDrivers = analyzePassThroughScope(
+            branch.scope, moduleScope, scratch, foldedParams);
+        dropPassThroughLocals(branchDrivers, branch.scope);
+        sumPassThroughDrivers(drivers, branchDrivers);
+      }
       return drivers;
     case GenerateKind::Loop: {
       // A symbolic or unresolved bound cannot state an iteration count; stay
@@ -2512,18 +2570,7 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
         return drivers;
       PassThroughDriverMap body = analyzePassThroughScope(
           node.branches.front().scope, moduleScope, scratch, foldedParams);
-      // Names declared inside the loop are per-iteration storage, not one
-      // shared outer net.
-      std::set<std::string> locals;
-      collectPassThroughScopeLocals(node.branches.front().scope, locals);
-      if (!node.genvarName.empty())
-        locals.insert(node.genvarName);
-      for (auto it = body.begin(); it != body.end();) {
-        if (locals.contains(it->first))
-          it = body.erase(it);
-        else
-          ++it;
-      }
+      dropPassThroughLocals(body, node.branches.front().scope, node.genvarName);
       sumPassThroughDrivers(drivers, body, plan.values.size());
       return drivers;
     }
@@ -2533,68 +2580,509 @@ PassThroughDriverMap analyzePassThroughNode(const GenerateNodeIR& node,
           planGenerate(node, moduleScope, scratch, foldedParams);
       if (plan.mode == GeneratePlan::Mode::SelectedIf ||
           plan.mode == GeneratePlan::Mode::SelectedCase) {
-        if (plan.branch < node.branches.size())
-          return analyzePassThroughScope(node.branches[plan.branch].scope,
-                                         moduleScope, scratch, foldedParams);
+        if (plan.branch < node.branches.size()) {
+          PassThroughDriverMap branchDrivers = analyzePassThroughScope(
+              node.branches[plan.branch].scope, moduleScope, scratch,
+              foldedParams);
+          dropPassThroughLocals(branchDrivers, node.branches[plan.branch].scope);
+          return branchDrivers;
+        }
         return drivers;
       }
       if (!plan.symbolic)
         return drivers;
       // Symbolic branches are mutually exclusive: the driver count of one
       // execution is the maximum over branches.
-      for (const auto& branch : node.branches)
-        maxPassThroughDrivers(
-            drivers,
-            analyzePassThroughScope(branch.scope, moduleScope, scratch,
-                                    foldedParams));
+      for (const auto& branch : node.branches) {
+        PassThroughDriverMap branchDrivers = analyzePassThroughScope(
+            branch.scope, moduleScope, scratch, foldedParams);
+        dropPassThroughLocals(branchDrivers, branch.scope);
+        maxPassThroughDrivers(drivers, branchDrivers);
+      }
       return drivers;
     }
   }
   return drivers;
 }
 
-void lintPassThroughGenerateLoops(const GenerateNodeIR& node,
-                                  const Scope& moduleScope,
-                                  std::vector<Diagnostic>& diagnostics,
-                                  const ParamEnv* foldedParams) {
-  if (node.containsMetaHDL)
-    return; // active inference owns every construct in this subtree
-  if (node.kind == GenerateKind::Loop) {
-    if (node.branches.empty())
-      return;
-    std::vector<Diagnostic> scratch;
-    PassThroughDriverMap drivers =
-        analyzePassThroughNode(node, moduleScope, scratch, foldedParams);
-    std::set<std::string> locals;
-    collectPassThroughScopeLocals(node.branches.front().scope, locals);
-    if (!node.genvarName.empty())
-      locals.insert(node.genvarName);
-    for (const auto& [name, info] : drivers) {
-      if (locals.contains(name) || info.count <= 1)
-        continue;
-      // An undeclared LHS in a generate block creates an implicit net that is
-      // local to that generated block, so only a declared module-level net can
-      // be multiply driven from here.
-      if (moduleScope.resolve(name) != NameClass::ModuleSignal)
-        continue;
-      diagnostics.push_back(Diagnostic::warning(
-          "mhdl::infer.multi-driver",
-          "net '" + name + "' has " + std::to_string(info.count) +
-              " drivers",
-          info.location));
-    }
-    return;
+/// Driver count of @a name in @a drivers, or zero when the map has none.
+size_t passThroughDriverCount(const PassThroughDriverMap& drivers,
+                              std::string_view name) {
+  const auto it = drivers.find(std::string(name));
+  return it == drivers.end() ? 0 : it->second.count;
+}
+
+/// Net graph and procedural driver sites of one pure generate subtree, before
+/// the merge into the module graph.
+struct PassThroughGraph {
+  NetGraph graph;
+  std::set<const void*> proceduralSites;
+};
+
+const void* passThroughDriverSite(const NetGraph::Node& node, size_t index) {
+  return index < node.driverSites.size() ? node.driverSites[index] : nullptr;
+}
+
+void copyPassThroughDrivers(NetGraph& destination, std::string_view name,
+                            const NetGraph::Node& node) {
+  for (size_t index = 0; index < node.drivers.size(); ++index) {
+    destination.addDriver(
+        name, node.drivers[index], passThroughDriverSite(node, index),
+        index < node.driverBits.size() ? node.driverBits[index]
+                                       : std::vector<BitInterval>{});
   }
-  for (const auto& branch : node.branches) {
-    for (const auto& member : branch.scope.members) {
-      if (member.node)
-        lintPassThroughGenerateLoops(*member.node, moduleScope, diagnostics,
-                                     foldedParams);
+}
+
+/// Appends one branch graph keeping every driver site: the members of one
+/// branch execute together, so their drivers add up.
+void appendPassThroughGraph(PassThroughGraph& destination,
+                            const PassThroughGraph& source) {
+  for (const auto& [name, node] : source.graph.nodes()) {
+    copyPassThroughDrivers(destination.graph, name, node);
+    for (const auto& sink : node.sinks)
+      destination.graph.addSink(name, sink);
+  }
+  destination.proceduralSites.insert(source.proceduralSites.begin(),
+                                     source.proceduralSites.end());
+}
+
+/// Appends one branch of a pure if/case to @a destination.
+///
+/// Sibling branches are mutually exclusive, so the k-th driver site of a net in
+/// every branch shares one canonical site: the direction lint then takes the
+/// per-branch maximum instead of summing branches. @a canonical holds the site
+/// slots of the sibling group.
+void appendPassThroughBranch(
+    PassThroughGraph& destination, const PassThroughGraph& branch,
+    std::map<std::string, std::vector<const void*>>& canonical) {
+  for (const auto& [name, node] : branch.graph.nodes()) {
+    std::vector<const void*> ordered;
+    std::map<const void*, size_t> ordinalOf;
+    for (size_t index = 0; index < node.drivers.size(); ++index) {
+      const void* site = passThroughDriverSite(node, index);
+      if (ordinalOf.emplace(site, ordered.size()).second)
+        ordered.push_back(site);
+    }
+    for (size_t index = 0; index < node.drivers.size(); ++index) {
+      const void* site = passThroughDriverSite(node, index);
+      const size_t ordinal = ordinalOf[site];
+      auto& slots = canonical[name];
+      if (ordinal >= slots.size())
+        slots.push_back(site);
+      destination.graph.addDriver(
+          name, node.drivers[index], slots[ordinal],
+          index < node.driverBits.size() ? node.driverBits[index]
+                                         : std::vector<BitInterval>{});
+    }
+    for (const auto& sink : node.sinks)
+      destination.graph.addSink(name, sink);
+  }
+  destination.proceduralSites.insert(branch.proceduralSites.begin(),
+                                     branch.proceduralSites.end());
+}
+
+void inferPassThroughScope(GenerateNodeIR& node, GenerateScopeIR& branch,
+                           const GenerateSubst& subst,
+                           const WidthExpr& genvarValue, bool bindGenvar,
+                           const GeneratePlan& plan, const Scope& parentScope,
+                           const ParamEnv& parentParams,
+                           const ParamEnv& parentConstantParams,
+                           GenerateInferenceContext& context,
+                           PassThroughGraph& out);
+
+/// Walks one pure generate node and appends its outer names to @a out.
+///
+/// Every branch is walked regardless of its condition; nothing is planned, so
+/// lowering keeps printing the construct verbatim.
+void walkPassThroughNode(GenerateNodeIR& node, const GenerateSubst& parentSubst,
+                         const Scope& parentScope, const ParamEnv& parentParams,
+                         const ParamEnv& parentConstantParams,
+                         GenerateInferenceContext& context,
+                         PassThroughGraph& out) {
+  std::vector<Diagnostic> scratch;
+  switch (node.kind) {
+    case GenerateKind::Region:
+      for (GenerateBranchIR& branch : node.branches) {
+        const GeneratePlan plan;
+        PassThroughGraph branchGraph;
+        inferPassThroughScope(node, branch.scope, parentSubst,
+                              WidthExpr::unknown(), /* bindGenvar */ false, plan,
+                              parentScope, parentParams, parentConstantParams,
+                              context, branchGraph);
+        appendPassThroughGraph(out, branchGraph);
+      }
+      return;
+    case GenerateKind::Loop: {
+      if (node.branches.empty())
+        return;
+      // Scratch diagnostics only: a pure construct never reports the planning
+      // errors of an active generate (unresolved bounds, no matching case).
+      const GeneratePlan plan =
+          planGenerateImpl(node, parentScope, scratch, nullptr);
+      const GeneratePlan folded =
+          planGenerateImpl(node, parentScope, scratch, &context.constantParams);
+      const bool constant = folded.mode == GeneratePlan::Mode::ConstLoop &&
+                            !folded.symbolic && !folded.values.empty();
+      const size_t savedRepeats = context.loopRepeats;
+      const bool savedExact = context.loopRepeatsExact;
+      if (constant) {
+        const size_t count = folded.values.size();
+        context.loopRepeats =
+            context.loopRepeats > std::numeric_limits<size_t>::max() / count
+                ? std::numeric_limits<size_t>::max()
+                : context.loopRepeats * count;
+      }
+      else if (folded.mode != GeneratePlan::Mode::ConstLoop || folded.symbolic) {
+        context.loopRepeatsExact = false;
+      }
+      // A zero-trip loop keeps the enclosing repetition count: its body is
+      // still emitted and name-resolved, but no iteration repeats it.
+      const GenerateSubst subst(&parentSubst, node.genvarName, std::nullopt);
+      PassThroughGraph branchGraph;
+      inferPassThroughScope(node, node.branches.front().scope, subst,
+                            WidthExpr::symbol(node.genvarName),
+                            /* bindGenvar */ true, plan, parentScope,
+                            parentParams, parentConstantParams, context,
+                            branchGraph);
+      appendPassThroughGraph(out, branchGraph);
+      context.loopRepeats = savedRepeats;
+      context.loopRepeatsExact = savedExact;
+      return;
+    }
+    case GenerateKind::If:
+    case GenerateKind::Case: {
+      if (node.branches.empty())
+        return;
+      const GeneratePlan plan =
+          planGenerateImpl(node, parentScope, scratch, nullptr);
+      std::map<std::string, std::vector<const void*>> canonical;
+      for (size_t index = 0; index < node.branches.size(); ++index) {
+        GeneratePlan branchPlan = plan;
+        branchPlan.branch = index;
+        PassThroughGraph branchGraph;
+        inferPassThroughScope(node, node.branches[index].scope, parentSubst,
+                              WidthExpr::unknown(), /* bindGenvar */ false,
+                              branchPlan, parentScope, parentParams,
+                              parentConstantParams, context, branchGraph);
+        appendPassThroughBranch(out, branchGraph, canonical);
+      }
+      return;
     }
   }
 }
 
+/// Infers one branch of a pure generate construct.
+///
+/// Mirrors the scope, width and net-graph parts of `inferScope` without any
+/// planning, instance promotion, FSM or lowering state: the branch scope and
+/// width tables stay alive in @a context until the module width fixed point,
+/// and outer names (everything not declared in this branch) are appended to
+/// @a out.
+void inferPassThroughScope(GenerateNodeIR& node, GenerateScopeIR& branch,
+                           const GenerateSubst& subst,
+                           const WidthExpr& genvarValue, bool bindGenvar,
+                           const GeneratePlan& plan, const Scope& parentScope,
+                           const ParamEnv& parentParams,
+                           const ParamEnv& parentConstantParams,
+                           GenerateInferenceContext& context,
+                           PassThroughGraph& out) {
+  // Pure scopes are never populated by buildModuleIR's active-scope walk.
+  populateGenerateScope(branch, context.db, &context.moduleScope);
+
+  auto holder = std::make_unique<GenerateIterationScope>();
+  GenerateIterationScope* state = holder.get();
+  // The branch environment survives the call: generated constraints keep a
+  // pointer to the scope and evaluate their RHS in it during the module width
+  // fixed point.
+  context.scopes.push_back(std::move(holder));
+
+  state->scope = Scope::createGenerateScope(parentScope);
+  if (bindGenvar) {
+    state->scope->addParam(node.genvarName, nullptr, nullptr);
+    state->paramValues[node.genvarName] = genvarValue;
+  }
+  state->lookup = std::make_unique<GenerateWidthLookup>(
+      state->widths, state->paramValues, parentScope.widthLookup(),
+      &state->genvarEnvs);
+  state->scope->setWidthLookup(state->lookup.get());
+
+  ParamEnv localParams = parentParams;
+  if (bindGenvar) {
+    localParams.bind(node.genvarName, genvarValue);
+    localParams.markGenvar(node.genvarName);
+  }
+  for (const ParamIR& param : branch.params) {
+    state->scope->addParam(param.name, param.defaultValue, param.type,
+                           param.local);
+    WidthExpr paramValue = WidthExpr::unknown();
+    if (param.defaultValue)
+      paramValue = evalConstant(*param.defaultValue, *state->scope);
+    state->paramValues[param.name] = paramValue;
+    localParams.bind(param.name, paramValue);
+  }
+
+  ParamEnv joinParams = parentConstantParams;
+  for (const auto& [name, value] : state->paramValues)
+    joinParams.bind(name, value);
+  if (bindGenvar)
+    joinParams.markGenvar(node.genvarName);
+
+  populateIterationGenvarEnvs(node, branch, plan, bindGenvar, parentScope,
+                              context, *state);
+
+  // Branch-local declarations are signals of this branch only; they are never
+  // module declarations or ports. The filter is per branch, so a sibling's
+  // implicit net of the same name is never suppressed.
+  std::set<std::string> branchLocals;
+  for (const DeclIR& decl : branch.decls) {
+    if (decl.name.empty())
+      continue;
+    size_t dims = 0;
+    if (decl.declarator)
+      dims = decl.declarator->dimensions.size();
+    else
+      dims = static_cast<size_t>(std::count(
+          decl.unpackedDimsText.begin(), decl.unpackedDimsText.end(), '['));
+    state->scope->addSignal(decl.name, decl.type, dims);
+    const WidthExpr width =
+        declarationWidth(decl, *state->scope, context.diagnostics);
+    state->widths.emplace(decl.name, width);
+    branchLocals.insert(decl.name);
+    if (hasExplicitWidth(decl))
+      state->explicitWidths.insert(decl.name);
+  }
+
+  ModuleIR local;
+  local.name = context.module.name;
+  local.moduleScope = std::move(state->scope);
+  struct ScopeRestore {
+    GenerateIterationScope& state;
+    ModuleIR& local;
+    ~ScopeRestore() {
+      if (!state.scope)
+        state.scope = std::move(local.moduleScope);
+    }
+  } restore{*state, local};
+  Scope& localScope = *local.moduleScope;
+  buildIterationLocalModule(context.module, branch, localScope,
+                            /* constructOrder */ 0, /* constructEnd */ 0,
+                            local);
+
+  // Interface ports inferred by earlier walks stay visible inside the branch.
+  for (const auto& [name, type] : context.interfaceInstanceTypes)
+    context.interfaceAccess.addInstance(name, type);
+  for (const auto& [name, interfacePort] : context.inferredInterfacePorts)
+    context.interfaceAccess.addPort(name, interfacePort.type,
+                                    interfacePort.modport);
+
+  const size_t constraintBegin = context.constraints.size();
+  NetGraph localGraph;
+  collectNetGraph(local, {}, localGraph, context.onAssignment,
+                  context.onSelectChain, &context.interfaceAccess,
+                  context.onInitializer);
+  const size_t constraintEnd = context.constraints.size();
+
+  solveLocalWidths(*state, context.constraints, constraintBegin, constraintEnd,
+                   joinParams, context.diagnostics);
+  // A local net with no width evidence keeps the legacy 1-bit default, exactly
+  // like a module-level untyped nonport.
+  for (auto& [name, width] : state->widths) {
+    if (width.isUnknown() && !state->explicitWidths.contains(name))
+      width = WidthExpr::constant(1);
+  }
+
+  for (const BlockIR& block : local.blocks) {
+    if (block.syntax && proceduralBlockKind(block.kind))
+      out.proceduralSites.insert(block.syntax);
+  }
+  for (const SubroutineIR& subroutine : local.subroutines) {
+    if (subroutine.syntax)
+      out.proceduralSites.insert(subroutine.syntax);
+  }
+
+  for (const auto& [name, graphNode] : localGraph.nodes()) {
+    if (branchLocals.contains(name))
+      continue;
+    copyPassThroughDrivers(out.graph, name, graphNode);
+    for (const auto& sink : graphNode.sinks)
+      out.graph.addSink(name, sink);
+  }
+
+  // Nested constructs belong to the same branch environment: their names
+  // compose with this genvar and their bounds may use it.
+  for (const GenerateMemberIR& member : branch.members) {
+    if (member.node)
+      walkPassThroughNode(*member.node, subst, localScope, localParams,
+                          joinParams, context, out);
+  }
+}
+
+/// Merges the net graph of one pure construct into the module graph.
+///
+/// @a counts is the pass-through driver policy of the construct: one driver per
+/// whole-net assignment and procedural block, sibling branches taking their
+/// maximum, loops multiplying by their constant iteration count, and locals,
+/// genvar-indexed slices and symbolic bounds staying out. The construct's own
+/// distinct sites count toward that policy total; when they fall short (a
+/// constant loop inferred once) synthetic driver sites top the count up, so a
+/// pure loop reports `net 'x' has N drivers` like an active one. Existing
+/// drivers outside the construct keep their own sites, so a net driven at
+/// module level as well does not lose its driver kind.
+void mergePassThroughGraph(const PassThroughGraph& graph,
+                           const PassThroughDriverMap& counts,
+                           GenerateInferenceContext& context) {
+  for (const void* site : graph.proceduralSites) {
+    if (std::find(context.proceduralSites.begin(),
+                  context.proceduralSites.end(), site) ==
+        context.proceduralSites.end())
+      context.proceduralSites.push_back(site);
+  }
+  for (const auto& [name, node] : graph.graph.nodes()) {
+    if (!node.drivers.empty()) {
+      std::vector<const void*> sites;
+      std::set<const void*> seen;
+      for (size_t index = 0; index < node.drivers.size(); ++index) {
+        const void* site = passThroughDriverSite(node, index);
+        if (seen.insert(site).second)
+          sites.push_back(site);
+      }
+      const size_t policy = passThroughDriverCount(counts, name);
+      const NetGraph::Node* existing = context.graph.find(name);
+      if (policy == 0) {
+        // The construct's live part drives this net nowhere (unselected
+        // constant branch, zero-trip loop): its dead drivers still give the
+        // net direction/width evidence, but they must not multiply the driver
+        // count. Collapse them all onto one representative site, reusing an
+        // outside driver's site when there is one so the dead driver adds no
+        // count at all.
+        const void* representative =
+            existing && !existing->drivers.empty()
+                ? passThroughDriverSite(*existing, 0)
+                : sites.front();
+        for (size_t index = 0; index < node.drivers.size(); ++index) {
+          context.graph.addDriver(
+              name, node.drivers[index], representative,
+              index < node.driverBits.size() ? node.driverBits[index]
+                                             : std::vector<BitInterval>{});
+        }
+      } else {
+        // An unselected constant branch must not multiply the count: sites
+        // beyond the policy count collapse onto the last kept slot.
+        const size_t kept = sites.size() > policy ? policy : sites.size();
+        bool procedural = true;
+        for (const void* site : sites)
+          procedural = procedural && graph.proceduralSites.contains(site);
+        std::set<const void*> outside;
+        if (existing) {
+          for (size_t index = 0; index < existing->drivers.size(); ++index)
+            outside.insert(passThroughDriverSite(*existing, index));
+        }
+        std::map<const void*, const void*> slotOf;
+        for (size_t index = 0; index < sites.size(); ++index)
+          slotOf[sites[index]] = index < kept ? sites[index] : sites[kept - 1];
+        for (size_t index = 0; index < node.drivers.size(); ++index) {
+          context.graph.addDriver(
+              name, node.drivers[index],
+              slotOf.at(passThroughDriverSite(node, index)),
+              index < node.driverBits.size() ? node.driverBits[index]
+                                             : std::vector<BitInterval>{});
+        }
+        const size_t total = outside.size() + kept;
+        const size_t target = std::max(policy, size_t{1});
+        for (size_t count = total; count < target; ++count) {
+          const void* synthetic = context.makeRepeatDriverSite();
+          // A repeated procedural driver stays procedural: `-verilog` must keep
+          // emitting `reg` for it.
+          if (procedural)
+            context.proceduralSites.push_back(synthetic);
+          context.graph.addDriver(name, node.drivers.front(), synthetic);
+        }
+      }
+    }
+    for (const auto& sink : node.sinks)
+      context.graph.addSink(name, sink);
+  }
+}
+
+/// True for a `generate ... endgenerate` region whose direct members
+/// buildModuleIR already flattened into the module IR.
+bool isFlattenedGenerateRegion(const GenerateNodeIR& node) {
+  return node.kind == GenerateKind::Region && node.syntax &&
+         node.syntax->kind == SyntaxKind::GenerateRegion;
+}
+
+void inferPassThroughRoot(GenerateNodeIR& node, const GenerateSubst& subst,
+                          const Scope& parentScope, const ParamEnv& parentParams,
+                          const ParamEnv& parentConstantParams,
+                          GenerateInferenceContext& context) {
+  std::vector<Diagnostic> scratch;
+  const PassThroughDriverMap counts = analyzePassThroughNode(
+      node, context.moduleScope, scratch, &context.constantParams);
+  PassThroughGraph graph;
+  walkPassThroughNode(node, subst, parentScope, parentParams,
+                      parentConstantParams, context, graph);
+  mergePassThroughGraph(graph, counts, context);
+}
+
+void inferPassThroughConstruct(GenerateNodeIR& node, const Scope& parentScope,
+                               const ParamEnv& parentParams,
+                               const ParamEnv& parentConstantParams,
+                               GenerateInferenceContext& context) {
+  // Direct members of a top-level generate region were flattened into the
+  // module IR and already walked; only nested constructs still need inference.
+  // A region nested in another region is flattened the same way.
+  if (isFlattenedGenerateRegion(node)) {
+    for (GenerateBranchIR& branch : node.branches) {
+      for (GenerateMemberIR& member : branch.scope.members) {
+        if (!member.node)
+          continue;
+        if (isFlattenedGenerateRegion(*member.node))
+          inferPassThroughConstruct(*member.node, parentScope, parentParams,
+                                    parentConstantParams, context);
+        else
+          inferPassThroughRoot(*member.node, GenerateSubst(), parentScope,
+                               parentParams, parentConstantParams, context);
+      }
+    }
+    return;
+  }
+  inferPassThroughRoot(node, GenerateSubst(), parentScope, parentParams,
+                       parentConstantParams, context);
+}
+
 } // namespace
+
+namespace {
+bool presentToken(const slang::parsing::Token& token) {
+  return !token.isMissing() && !token.rawText().empty();
+}
+} // namespace
+
+bool isPlainSVInstance(const slang::syntax::MetaHDLInstanceSyntax& syntax) {
+  if (!presentToken(syntax.instanceName) || !presentToken(syntax.openParen) ||
+      !presentToken(syntax.closeParen))
+    return false;
+  for (const auto* item : syntax.items) {
+    if (!item)
+      continue;
+    switch (item->kind) {
+      case slang::syntax::SyntaxKind::MetaHDLWildcardConnection:
+      case slang::syntax::SyntaxKind::MetaHDLOrderedConnection:
+        break;
+      case slang::syntax::SyntaxKind::MetaHDLInstanceConnection: {
+        const auto& connection = item->as<slang::syntax::MetaHDLInstanceConnectionSyntax>();
+        if (!presentToken(connection.dot))
+          return false;
+        if (presentToken(connection.openParen) != presentToken(connection.closeParen))
+          return false;
+        break;
+      }
+      default:
+        return false; // MetaHDLConnectionRule (prefix/suffix/regexp)
+    }
+  }
+  return true;
+}
 
 std::vector<InferredGenerate> inferGenerateLoops(
     ModuleIR& ir, GenerateInferenceContext& context) {
@@ -2608,58 +3096,10 @@ std::vector<InferredGenerate> inferGenerateLoops(
                   context.params, context.constantParams, context, result,
                   /* forced */ false, orderBegin, orderEnd);
   }
-  for (const GenerateMemberIR& member : ir.body) {
-    if (member.node)
-      lintPassThroughGenerateLoops(*member.node, *ir.moduleScope,
-                                   context.diagnostics,
-                                   &context.constantParams);
-  }
   return result;
 }
 
 namespace {
-
-/// Label used in `generate-unsupported` diagnostics for a member lowering
-/// cannot synthesize. Empty for a member that is printed as pass-through.
-std::string_view lowerGapLabel(const GenerateMemberIR& member) {
-  if (!member.syntax)
-    return {};
-  switch (member.syntax->kind) {
-    case SyntaxKind::MetaHDLFFStatement:
-      return "ff";
-    case SyntaxKind::MetaHDLFSMStatement:
-      return "fsm";
-    case SyntaxKind::MetaHDLFSMNCStatement:
-      return "fsm_nc";
-    case SyntaxKind::MetaHDLControlStatement:
-      return "metahdl control";
-    case SyntaxKind::MetaHDLMessageStatement:
-      return "metahdl message";
-    case SyntaxKind::MetaHDLExitStatement:
-      return "metahdl exit";
-    case SyntaxKind::MetaHDLParseStatement:
-      return "metahdl parse";
-    case SyntaxKind::MetaHDLRawCode:
-      return "rawcode";
-    case SyntaxKind::MetaHDLNonPortDeclaration:
-      return "nonport";
-    case SyntaxKind::MetaHDLForcePortDeclaration:
-      return "force port";
-    case SyntaxKind::PortDeclaration:
-      return "port declaration";
-    case SyntaxKind::MetaHDLInstance:
-      return "instance";
-    case SyntaxKind::FunctionDeclaration:
-    case SyntaxKind::TaskDeclaration:
-      return "subroutine";
-    default:
-      break;
-  }
-  // `moda u;` is a data declaration in the CST whose type names a module.
-  if (member.kind == GenerateMemberIR::Kind::Instance && member.containsMetaHDL)
-    return "instance";
-  return {};
-}
 
 GenerateGap makeGap(const GenerateMemberIR& member, std::string label) {
   GenerateGap gap;
@@ -2744,12 +3184,18 @@ bool memberLowerable(const GenerateMemberIR& member, bool loopBody,
         default:
           return true;
       }
-    case GenerateMemberIR::Kind::Instance:
+    case GenerateMemberIR::Kind::Instance: {
       if (member.containsMetaHDL && !loopBody) {
-        gap = makeGap(member, "instance");
-        return false;
+        const bool plain =
+            member.syntax && member.syntax->kind == SyntaxKind::MetaHDLInstance &&
+            isPlainSVInstance(member.syntax->as<MetaHDLInstanceSyntax>());
+        if (!plain) {
+          gap = makeGap(member, "instance");
+          return false;
+        }
       }
       return true;
+    }
     case GenerateMemberIR::Kind::Block:
       switch (member.syntax->kind) {
         case SyntaxKind::MetaHDLRawCode:
@@ -2767,12 +3213,22 @@ bool memberLowerable(const GenerateMemberIR& member, bool loopBody,
         case SyntaxKind::MetaHDLParseStatement:
           gap = makeGap(member, "metahdl parse");
           return false;
+        // ff/fsm blocks are synthesized only in an inferred loop branch.
         case SyntaxKind::MetaHDLFFStatement:
-        case SyntaxKind::MetaHDLFSMStatement:
-        case SyntaxKind::MetaHDLFSMNCStatement:
-          // ff/fsm blocks are synthesized only in an inferred loop branch.
           if (!loopBody) {
-            gap = makeGap(member, std::string(lowerGapLabel(member)));
+            gap = makeGap(member, "ff");
+            return false;
+          }
+          return true;
+        case SyntaxKind::MetaHDLFSMStatement:
+          if (!loopBody) {
+            gap = makeGap(member, "fsm");
+            return false;
+          }
+          return true;
+        case SyntaxKind::MetaHDLFSMNCStatement:
+          if (!loopBody) {
+            gap = makeGap(member, "fsm_nc");
             return false;
           }
           return true;
@@ -2780,8 +3236,7 @@ bool memberLowerable(const GenerateMemberIR& member, bool loopBody,
           return true;
       }
     case GenerateMemberIR::Kind::Subroutine:
-      gap = makeGap(member, "subroutine");
-      return false;
+      return true;
     case GenerateMemberIR::Kind::Nested:
       return false;
   }
@@ -2857,34 +3312,51 @@ void appendGenerateUnsupported(const GenerateMemberIR& member, std::string_view 
       member.syntax->getFirstToken().location()));
 }
 
-void walkGapScope(const GenerateScopeIR& scope, std::vector<Diagnostic>& diagnostics);
+void walkGapScope(const GenerateScopeIR& scope, bool loopBody,
+                  std::vector<Diagnostic>& diagnostics);
 
 void walkGapNode(const GenerateNodeIR& node, std::vector<Diagnostic>& diagnostics) {
   if (generateNodeLowerable(node))
     return;
-  if ((node.kind == GenerateKind::If || node.kind == GenerateKind::Case) &&
-      node.planned && !node.symbolic) {
-    if (node.plannedBranch < node.branches.size())
-      walkGapScope(node.branches[node.plannedBranch].scope, diagnostics);
-    return;
+  switch (node.kind) {
+    case GenerateKind::Region:
+      for (const GenerateBranchIR& branch : node.branches)
+        walkGapScope(branch.scope, /* loopBody */ false, diagnostics);
+      return;
+    case GenerateKind::Loop:
+      for (const GenerateBranchIR& branch : node.branches)
+        walkGapScope(branch.scope, /* loopBody */ true, diagnostics);
+      return;
+    case GenerateKind::If:
+    case GenerateKind::Case:
+      if (node.planned && !node.symbolic) {
+        if (node.plannedBranch < node.branches.size())
+          walkGapScope(node.branches[node.plannedBranch].scope,
+                       /* loopBody */ true, diagnostics);
+        return;
+      }
+      for (const GenerateBranchIR& branch : node.branches)
+        walkGapScope(branch.scope, /* loopBody */ true, diagnostics);
+      return;
   }
-  for (const GenerateBranchIR& branch : node.branches)
-    walkGapScope(branch.scope, diagnostics);
 }
 
-void walkGapScope(const GenerateScopeIR& scope, std::vector<Diagnostic>& diagnostics) {
+void walkGapScope(const GenerateScopeIR& scope, bool loopBody,
+                  std::vector<Diagnostic>& diagnostics) {
   for (const GenerateMemberIR& member : scope.members) {
     if (!member.syntax)
       continue;
-    std::string_view label = lowerGapLabel(member);
-    if (label.empty() && scope.interfaceInstance == member.syntax)
-      label = "interface instance";
-    if (!label.empty()) {
-      appendGenerateUnsupported(member, label, diagnostics);
+    if (scope.interfaceInstance == member.syntax) {
+      appendGenerateUnsupported(member, "interface instance", diagnostics);
       continue;
     }
-    if (member.node)
+    if (member.node) {
       walkGapNode(*member.node, diagnostics);
+      continue;
+    }
+    GenerateGap gap;
+    if (!memberLowerable(member, loopBody, gap))
+      appendGenerateUnsupported(member, gap.label, diagnostics);
   }
 }
 
