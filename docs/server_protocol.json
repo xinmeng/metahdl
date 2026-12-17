@@ -1,0 +1,325 @@
+{
+  "name": "slang-mhdlc-py server protocol",
+  "protocol_version": 1,
+  "purpose": "Resident elaboration/analysis/netlist query service. A design is compiled once at server start; agents send line-delimited JSON-RPC-like requests over a Unix socket (optionally TCP) to inspect hierarchy, ports, parameters, connections, drivers/loads, macros and source locations without re-elaborating.",
+  "audience": "LLM agents, shell scripts, editor integrations",
+
+  "transport": {
+    "kind": "unix_domain_socket",
+    "optional_tcp": "--listen HOST:PORT exposes the same protocol over TCP",
+    "encoding": "UTF-8, newline-delimited JSON (NDJSON): exactly one JSON object per line in each direction",
+    "max_request_line_bytes": 16777216,
+    "oversize_request": "a request line longer than 16 MiB is discarded (drained through its newline) and answered with {ok:false, error.code:'invalid_params', id:null}; the connection stays usable",
+    "socket_permissions": "socket file mode 0600, parent directory mode 0700",
+    "stale_socket": "an existing non-live socket is removed at startup; an existing path that is not a socket is refused (server exits 1)"
+  },
+
+  "lifecycle": {
+    "start": "slang-mhdlc-py <slang-driver-args> --server --socket PATH [--listen HOST:PORT] [--allow-eval] [--black-box NAME]...",
+    "example": "slang-mhdlc-py --single-unit -I $SRC -f design.f --top top --ignore-unknown-modules --server --socket /tmp/design.sock",
+    "ready_event": {
+      "event": "ready",
+      "socket": "/abs/path/design.sock",
+      "pid": 12345,
+      "protocol": 1
+    },
+    "ready_note": "The server prints the ready object as one line on stdout after compilation and netlist build finish, then serves requests until shutdown.",
+    "shutdown": "send method 'shutdown'; response {id,ok:true,result:{ok:true}} is flushed, then the process exits 0 and unlinks the socket",
+    "signals": "SIGINT/SIGTERM stop the server cleanly, remove the socket and exit 0",
+    "compile_args": "all arguments except the slang-mhdlc-py options are forwarded to the slang driver (-f filelist, --top, --single-unit, +incdir+/-I, +define+, --allow-hierarchical-const, --ignore-unknown-modules, --allow-use-before-declare, -j/--threads, ...)"
+  },
+
+  "wire_format": {
+    "request": {
+      "id": "any JSON scalar, echoed back; may be null or omitted",
+      "method": "string, see 'methods'",
+      "params": "object, optional; defaults to {}"
+    },
+    "success": {
+      "id": "<request id>",
+      "ok": true,
+      "result": "<method-specific object>"
+    },
+    "error": {
+      "id": "<request id>",
+      "ok": false,
+      "error": {
+        "code": "invalid_params | not_found | unavailable | eval_disabled | internal",
+        "message": "human-readable text"
+      }
+    },
+    "malformed_json": "answered with ok:false, code:'invalid_params', id:null when the id could not be parsed; the connection stays open"
+  },
+
+  "error_codes": {
+    "invalid_params": "unknown method, wrong/missing parameters, malformed JSON, oversize line",
+    "not_found": "no node, instance or source file matches the request",
+    "unavailable": "query needs a compiled AST but the server was started with --load-netlist",
+    "eval_disabled": "method 'eval' used without --allow-eval",
+    "internal": "unexpected server-side exception (message carries the reason)"
+  },
+
+  "targets": {
+    "shape": "an object identifying a netlist node: {\"path\": \"top.u.port\"} or {\"id\": 1234}; an optional \"range\": [upper, lower] (descending, e.g. [7,0]) restricts bit-sliced lookups where the method supports it",
+    "path_matching": "wildcards: '*' matches within one hierarchical segment (does not cross '.'), '**' and '...' cross segments; a literal path selects exactly that node; substring fragments match descendant paths (e.g. 'top.cpu' also matches 'top.cpu.alu.x')",
+    "id_matching": "graph node IDs are stable within one server process but are NOT preserved by --load-netlist deserialization",
+    "node_ref": {
+      "id": "integer node id",
+      "kind": "NodeKind name, e.g. Port | State | Variable | Assignment | Constant",
+      "path": "hierarchical path or null for unnamed nodes",
+      "bounds": "[upper, lower] or null",
+      "location": {"file": "path", "file_index": 0, "line": 1, "column": 1}
+    },
+    "edge_ref": {
+      "source": "<node_ref>",
+      "target": "<node_ref>",
+      "symbol": {"name": "symbol name", "path": "symbol path"},
+      "bounds": "[upper, lower] or null",
+      "edge_kind": "EdgeKind name",
+      "disabled": false
+    }
+  },
+
+  "pagination": {
+    "default_limit": 1000,
+    "usage": "pass limit and offset; responses carry 'truncated': true when more items remain",
+    "design_sized_queries": "an SoC-scale design can exceed 1000 instances/nodes; pass limit=10000+ for full hierarchy dumps"
+  },
+
+  "concurrency": {
+    "model": "one global lock per server: requests are serialized; a long query delays other clients",
+    "clients": "multiple simultaneous clients are allowed (threaded socket server), but only one request executes at a time",
+    "eval": "method 'eval' executes arbitrary Python inside the server process under the same lock; only enable with --allow-eval on trusted sockets"
+  },
+
+  "methods": {
+    "status": {
+      "params": {},
+      "result": {
+        "protocol": 1,
+        "tool_version": "slang-netlist package version or 'unknown'",
+        "top": ["top"],
+        "ast_available": true,
+        "counts": {"nodes": 0, "edges": 0},
+        "build_options": {"resolve_assign_bits": true, "prop_cuts_across_ports": true, "expand_operations": false, "black_boxes": []},
+        "timings": {"options": 0.0, "parsing": 0.0, "elaboration": 0.0, "analysis": 0.0, "netlist": 0.0},
+        "elapsed_seconds": 0.0
+      },
+      "requires_ast": false,
+      "notes": "Call this first; it also verifies the protocol version (clients refuse a mismatch)."
+    },
+    "find": {
+      "params": {"pattern": "wildcard string (exactly one of pattern/regex)", "regex": "Python regex, full match", "scope": "optional path prefix", "kind": "optional NodeKind name filter", "limit": 1000, "offset": 0},
+      "result": {"nodes": ["<node_ref>"], "truncated": false},
+      "requires_ast": false
+    },
+    "node": {
+      "params": {"target": "<target>"},
+      "result": {"node": "<node_ref>", "in_edges": ["<edge_ref>"], "out_edges": ["<edge_ref>"]},
+      "requires_ast": false
+    },
+    "drivers": {
+      "params": {"target": "<target>", "range": "[upper,lower] optional", "dedup": false, "limit": 1000, "offset": 0},
+      "result": "dedup=false: {bits:[{bounds:[upper,lower], driver:<node_ref>}], truncated}; dedup=true: {drivers:[<node_ref>], truncated}",
+      "requires_ast": false,
+      "notes": "Bit-accurate driver lookup on the netlist graph; driver may be a port, state element, assignment or constant."
+    },
+    "loads": {
+      "params": {"target": "<target>", "cone": false, "limit": 1000, "offset": 0},
+      "result": "cone=false: {loads:[{node:<node_ref>, edges:[<edge_ref>]}], truncated}; cone=true behaves like fan_out",
+      "requires_ast": false
+    },
+    "fan_out": {
+      "params": {"target": "<target>", "scope": "optional path prefix", "limit": 1000, "offset": 0},
+      "result": {"nodes": ["<node_ref>"], "truncated": false},
+      "requires_ast": false,
+      "notes": "Combinational fan-out cone, deduplicated, stops at registers/black boxes."
+    },
+    "fan_in": {
+      "params": {"target": "<target>", "scope": "optional path prefix", "limit": 1000, "offset": 0},
+      "result": {"nodes": ["<node_ref>"], "truncated": false},
+      "requires_ast": false
+    },
+    "path": {
+      "params": {"from": "<target>", "to": "<target>", "comb_only": false},
+      "result": {"path": [{"node": "<node_ref>", "edge": "<edge_ref>|null"}]},
+      "requires_ast": false,
+      "notes": "First step has edge=null; later steps carry the edge used to reach the node."
+    },
+    "sensitivity": {
+      "params": {"target": "<target>"},
+      "result": {"sources": [{"node": "<node_ref>", "edge_kind": "PosEdge|NegEdge|..."}]},
+      "requires_ast": false
+    },
+    "constant_drivers": {
+      "params": {"target": "<target>"},
+      "result": {"constants": [{"value": "0", "width": 1, "node": "<node_ref>"}]},
+      "requires_ast": false
+    },
+    "comb_loops": {
+      "params": {"limit": 1000, "offset": 0},
+      "result": {"loops": [["<node_ref>"]], "truncated": false},
+      "requires_ast": false
+    },
+    "registers": {
+      "params": {"scope": "optional path prefix", "name": "optional wildcard on path", "limit": 1000, "offset": 0},
+      "result": {"nodes": ["<node_ref>"], "truncated": false},
+      "requires_ast": false,
+      "notes": "Lists State nodes (registers, memories, loop variables)."
+    },
+    "ports": {
+      "params": {"instance": "instance path; defaults to the single top instance"},
+      "result": {"ports": [{"name": "clk", "path": "top.clk", "direction": "In|Out|InOut|Ref", "width": 1, "bounds": [0, 0], "type": "logic", "connected": true, "node": "<node_ref>|null"}]},
+      "requires_ast": true,
+      "notes": "With --load-netlist (no AST) falls back to graph Port nodes: type=null and connected is derived from graph edges."
+    },
+    "params": {
+      "params": {"instance": "instance path; defaults to the single top instance"},
+      "result": {"params": [{"name": "WIDTH", "value": "8", "type": "int", "is_overridden": false, "is_local": false, "is_port_param": true, "is_body_param": false}]},
+      "requires_ast": true
+    },
+    "connections": {
+      "params": {"instance": "instance path; defaults to the single top instance"},
+      "result": {"connections": [{"port": "clk", "direction": "In", "actual": "clk_i", "location": {"file": "...", "line": 1, "column": 1}, "iface": null}]},
+      "requires_ast": true,
+      "notes": "actual is the expression text written at the instantiation site (implicit assignment/conversion wrappers unwrapped); iface names the interface symbol for interface ports."
+    },
+    "hierarchy": {
+      "params": {"scope": "optional instance path to root the walk", "depth": "optional max depth below scope", "include_interfaces": true, "limit": 1000, "offset": 0},
+      "result": {"instances": [{"path": "top.u", "definition": "mid", "is_interface": false, "depth": 0}], "truncated": false},
+      "requires_ast": true,
+      "notes": "Depth-first order. Depth is relative to the walked roots. Traverses generate blocks and arrays; interface instances are included unless include_interfaces=false. Pass a large limit for whole-design dumps."
+    },
+    "macros": {
+      "params": {"file": "optional wildcard on file path"},
+      "result": {"macros": [{"name": "FOO", "file": "...", "line": 1, "column": 1, "text": "`define FOO 1"}]},
+      "requires_ast": true,
+      "notes": "Only file-defined macros; built-in predefined macros are filtered out."
+    },
+    "scan_macro_uses": {
+      "params": {"pattern": "wildcard or regex depending on match", "match": "wildcard|regex (default wildcard)", "file": "optional wildcard on file path", "nested": "exclude|only|include (default exclude)", "limit": 1000, "offset": 0},
+      "result": {"uses": [{"name": "FOO", "call_site": {"file": "...", "line": 1, "column": 1}, "definition": {"file": "...", "line": 1, "column": 1}, "call_text": "`FOO(x)", "nested": false, "enclosing_macro": null}], "truncated": false},
+      "requires_ast": true,
+      "notes": "nested=include also reports uses inside expanded macro bodies (derived from the expanded definition tokens)."
+    },
+    "macro_expansion_at": {
+      "params": {"file": "source file path", "line": 1, "column": 0},
+      "result": {"is_macro": true, "chain": [{"macro": "FOO", "call_site": {"file": "...", "line": 1, "column": 1}, "expanded_at": {"file": "...", "line": 1, "column": 1}, "call_text": "`FOO", "definition": {"file": "...", "line": 1, "column": 1}}]},
+      "requires_ast": true,
+      "notes": "Resolves the file position to the innermost macro invocation and returns its chain."
+    },
+    "where": {
+      "params": {"target": "<target>"},
+      "result": {"node": "<node_ref>", "source": {"file": "...", "line": 1, "column": 1}, "macro": "null or expansion chain as in macro_expansion_at"},
+      "requires_ast": false,
+      "notes": "Maps a netlist node back to source; without AST returns the graph location and macro=null."
+    },
+    "source_at": {
+      "params": {"file": "source file path", "line": 1, "column": 0, "radius": 0},
+      "result": {"text": "source lines around line"},
+      "requires_ast": true
+    },
+    "print_syntax": {
+      "params": {"scope": "optional instance path", "expand_macros": true},
+      "result": {"text": "preprocessed / expanded SystemVerilog text"},
+      "requires_ast": true
+    },
+    "eval": {
+      "params": {"expr": "Python expression"},
+      "result": {"result": "JSON-serializable value, otherwise repr()"},
+      "requires_ast": false,
+      "notes": "Disabled unless the server was started with --allow-eval. Namespace: s (DesignSession), graph, compilation, analysis_manager, driver, queries."
+    },
+    "shutdown": {
+      "params": {},
+      "result": {"ok": true},
+      "requires_ast": false,
+      "notes": "Replies first, then the server process exits and unlinks the socket."
+    }
+  },
+
+  "agent_recipes": [
+    {
+      "goal": "Survey design structure",
+      "steps": [
+        "status -> verify protocol=1, ast_available=true, top names",
+        "hierarchy {\"include_interfaces\": false, \"limit\": 20000} -> all module instances with depth",
+        "aggregate client-side: instance count, distinct definition names, depth histogram, modules ranked by instance count",
+        "ports {\"instance\": \"<top>\"} -> port list of the top module",
+        "params {\"instance\": \"<top>\"} -> top-level parameters"
+      ]
+    },
+    {
+      "goal": "Module dependency graph",
+      "steps": [
+        "hierarchy {\"include_interfaces\": false, \"limit\": 20000}",
+        "for each row with depth>0 add edge (previous row at depth-1).definition -> row.definition, counting instances",
+        "optionally prune building blocks: in_degree>=4 or total_instances>=20"
+      ]
+    },
+    {
+      "goal": "Trace a signal",
+      "steps": [
+        "find {\"pattern\": \"top.<signal>\", \"kind\": \"Port\"} to learn node ids/paths",
+        "drivers {\"target\": {\"path\": \"top.<signal>\"}} for bit-accurate sources",
+        "where {\"target\": {\"path\": \"top.<signal>\"}} for source file:line and macro chain",
+        "loads or fan_out to walk forward"
+      ]
+    },
+    {
+      "goal": "Inspect instantiation connections",
+      "steps": [
+        "connections {\"instance\": \"top.u_mid\"} -> per-port actual expression text + location",
+        "params {\"instance\": \"top.u_mid\"} -> parameter overrides (is_overridden=true)"
+      ]
+    },
+    {
+      "goal": "Investigate macros",
+      "steps": [
+        "macros {\"file\": \"*defs.svh\"}",
+        "scan_macro_uses {\"pattern\": \"*\", \"nested\": \"include\"}",
+        "macro_expansion_at {\"file\": \"...\", \"line\": 123}"
+      ]
+    }
+  ],
+
+  "client": {
+    "cli_oneshot": "slang-mhdlc-py --attach PATH <method> '<json params>'",
+    "cli_repl": "slang-mhdlc-py --attach PATH --interactive [--plain]",
+    "python": "from slang_mhdlc_py.client import RemoteSession; r = RemoteSession(path); r.hierarchy(limit=20000); r.close()",
+    "protocol_check": "RemoteSession calls status on connect and raises RpcError('internal', 'protocol mismatch: ...') if versions differ"
+  },
+
+  "examples": [
+    {
+      "request": {"id": 1, "method": "status", "params": {}},
+      "response": {"id": 1, "ok": true, "result": {"protocol": 1, "top": ["top"], "ast_available": true, "counts": {"nodes": 1234, "edges": 2345}}}
+    },
+    {
+      "request": {"id": 2, "method": "hierarchy", "params": {"include_interfaces": false, "limit": 20000}},
+      "response": {"id": 2, "ok": true, "result": {"instances": [{"path": "top", "definition": "top", "is_interface": false, "depth": 0}], "truncated": false}}
+    },
+    {
+      "request": {"id": 3, "method": "drivers", "params": {"target": {"path": "top.q", "range": [7, 0]}}},
+      "response": {"id": 3, "ok": true, "result": {"bits": [{"bounds": [7, 0], "driver": {"id": 42, "kind": "Assignment", "path": "top.q_ff", "bounds": [7, 0], "location": null}}], "truncated": false}}
+    },
+    {
+      "request": {"id": 4, "method": "connections", "params": {"instance": "top.u_mid"}},
+      "response": {"id": 4, "ok": true, "result": {"connections": [{"port": "clk", "direction": "In", "actual": "clk", "location": {"file": "top.sv", "line": 12, "column": 7}, "iface": null}]}}
+    },
+    {
+      "request": {"id": 5, "method": "shutdown", "params": {}},
+      "response": {"id": 5, "ok": true, "result": {"ok": true}}
+    }
+  ],
+
+  "limits_and_notes": [
+    "The server holds the compilation, AnalysisManager and netlist graph in memory; queries do not re-elaborate.",
+    "Queries requiring AST fail with code 'unavailable' when the server was started with --load-netlist.",
+    "Netlist graph nodes exist only for named design objects (ports, state variables, interface variables, assignments, constants); plain local variables may have no node.",
+    "Node ids are process-local; do not cache them across server restarts or --load-netlist round trips.",
+    "Range tuples use descending order [upper, lower] everywhere (target.range, node_ref.bounds, edge_ref.bounds).",
+    "hierarchy depth is relative to the requested scope; generate blocks/arrays appear as path segments in instance paths.",
+    "Use limit/offset pagination ('truncated') for whole-design queries; default limit is 1000."
+  ]
+}

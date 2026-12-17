@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core", "nanobind>=3", "nanobind-backend>=1.0"]
+build-backend = "scikit_build_core.build"
+
+[project.scripts]
+slang-mhdlc-py = "slang_mhdlc_py.cli:main"
+
+[tool.scikit-build]
+wheel.packages = ["python/slang_mhdlc_py"]
+
+[tool.scikit-build.cmake.define]
+CMAKE_BUILD_TYPE = "Release"
+CMAKE_INSTALL_LIBDIR = "."
+BUILD_DOCS = "OFF"
+ENABLE_PY_BINDINGS = "ON"
+
+[project]
+name = "slang-netlist"
+version = "0.12.0"
+description = "Python bindings for analysing the source-level static connectivity of a SystemVerilog design"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["nanobind-backend>=1.0"]

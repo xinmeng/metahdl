@@ -1,5 +1,18 @@
-*~
-*.log
-gmon.out
-mhdlc/src/*.o
-mhdlc/test/rtl/*.v
+/tests/
+/build/*
+!/build/README.md
+!/build/build.sh
+!/build/check_dependency.sh
+__pycache__/
+*.pyc
+
+# Local user-manual build scaffolding (not part of the repository)
+/docs/user_manual/org/Makefile
+/docs/user_manual/org/Makefile.local
+/docs/user_manual/org/metahdl_doc.pdf
+/docs/user_manual/org/metahdl_doc.tex.bak
+/docs/user_manual/org/notes
+
+# Planning and design artifacts are kept local, not in the repository
+/docs/plans/
+/docs/specs/

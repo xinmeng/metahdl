@@ -1,0 +1,3200 @@
+#+title: MetaHDL Manual
+#+author: xinmeng@hotmail.com
+#+latex_class: mxbookphv
+
+#+include: "notes/org/export_header.org"
+
+* Introduction
+:PROPERTIES:
+:CUSTOM_ID: sec:intro
+:END:
+MetaHDL (shorted as "mhdl" in this document) is an HDL aims at
+synthesizable digital VLSI designs (commonly known as RTL designs).
+mhdl selectively inherits SystemVerilog
+syntax, eliminates unnecessary variants, extends existing
+synthesizable language structures and adds new grammars to simplify
+RTL coding.  Designers will find it quite intuitive and flexible when
+using mhdl.  A compiler named ~mhdlc~ is implemented to translate mhdl
+to SystemVerilog or Verilog
+
+** Features
+1. Comprehensive Preprocessor
+
+2. Flexible declarations
+
+3. Port inference and automatic variable declarations
+
+4. Enhanced instantiation syntax
+
+5. New syntax for ff and fsm
+
+6. Parameter tracing
+
+7. Automatic dependency resolving
+
+8. Lightweight lint checking
+
+9. Independent Verilog Parser to support IP integration
+
+10. Rich user control syntax
+
+11. Re-indent the generated sv/v
+
+** Document Organization
+:PROPERTIES:
+:CUSTOM_ID: document-organization
+:END:
+In the reset of this manual, mhdl syntax and usage will be documented in
+detail, following is the organization of this document:
+
+- [[id:f2f5658d-1945-43b7-a88c-681fcf2e89ff][Basic Concepts]] gives many basic and important concepts behind
+  mhdl.  All readers are expected to read this chapter carefully,
+  otherwise, later chapters are difficult to understand.
+
+- [[id:237209ff-3d5c-49c2-856d-7b29aceff439][Syntax]] gives major syntax explanations and sample codes. After
+  reading this chapter, readers can develop complex chips with
+  powerful capabilities provided by mhdl.
+
+- [[id:073de3e5-37a1-4eb2-8e38-962cf499beb3][Preprocessor]] describes preprocessor in mhdlc and support
+  directives. Designers can achieve script-like code configurations by
+  using this build-in preprocessor, instead of writing dozens of
+  one-time scripts.
+
+- [[id:abe43d11-89e0-4c42-8502-9d9c56580fd2][User Control]] lists various user control
+  variables that alter compiler execution.
+
+- [[id:9daf9027-b8f6-452d-8c3e-0015e8ae6288][Command Line Options]] documents all command line options accepted by
+  mhdlc.
+
+- [[id:53a9a0e1-9bc3-4db3-9b87-a9f2d556c12e][For VPerl Designers]] provides additional information for those who
+  originally use vperl for daily coding.
+  Differences with vperl are summarized there.
+
+- [[id:c1506cb5-e57b-4141-99e0-7126132bca5d][formal syntax]] is the complete formal syntax of mhdl.
+
+** download and bug report
+~mhdlc~ is publically available at https://github.com/xinmeng/metahdl.
+if you find any bug of mhdlc, ambiguous contents or typo in this
+document, please file issue at github. 
+
+* Basic Concepts
+:properties:
+:id:       f2f5658d-1945-43b7-a88c-681fcf2e89ff
+:end:
+RTL designs are not like other programming, there are few local
+variables.  In addition to physical resources occupation semantics,
+RTL variables also represent nets or connections.  Physical elements
+are connected via variables.  Normally, there is no floating net
+inside modules, which means every net should have source and sinks.
+if a net has no source, it should be module input port, which will be
+fed by external drivers.  If it has no sink, it should be module
+output port, which will drive external modules' signal.  If it has
+both source and sinks, it is most probably an internal net.  These are
+basic rules of port inference in mhdl.  Designers can override these
+rules by adding explicit port declarations.
+
+Module ports are automatically inferred by compiler, and designers can
+ask compiler to perform port validation (or port checking) against
+designers' explicit declaration.  In this scenario, golden ports are
+declared by designers, compiler compares the inferred ports and
+declared ports, any missing or newly emerging ports are reported as
+error.
+
+In mhdl world, there are *only* four types of building blocks in
+synthesizable rtl designs:
+
+1. combinational logic
+2. sequential logic (mostly flip-flop)
+3. module instantiation
+4. FSM.  Technically, FSM is essentially a mixture of combinational
+   and sequential logic, because it is so commonly used, we promote it
+   to a basic structure.
+
+They are called /code block/ in the rest of this document.  Any
+modules, no matter how complex it is, can be decomposed to these four
+structures.  Module is treated as a physical resources wrapper with
+parameters to be overridden upon instantiation.
+
+mhdl RTL designing is a process in which designers describe
+functionalities using code blocks.  ~mhdlc~ connects nets with same
+name and infers ports according to designers' declarations.
+Parameters are recognized and ports/nets are parameterized
+automatically.
+
+mhdl also allows designers to embed script-like code configurations
+(via preprocessor) in RTL in a reuse oriented design.  Module logic
+can be fine-grain tuned before translating mhdl to SystemVerilog.
+Ports and variable declarations are dynamically updated according to
+logic configuration.
+
+* Syntax
+:properties:
+:id:       237209ff-3d5c-49c2-856d-7b29aceff439
+:end:
+mhdl selectively inherits synthesizable syntax of SystemVerilog,
+eliminates unnecessary variants, extends module instantiation syntax,
+add new syntax for flip-flop and FSM.  Verilog or SystemVerilog
+designers will find it quite intuitive to use mhdl syntax.  In the rest
+of this chapter, major syntax are presented with examples, refer to
+[[id:c1506cb5-e57b-4141-99e0-7126132bca5d][Formal Syntax]] for complete syntax.
+
+
+** Compilation Unit
+:properties:
+:id: syntax-compilation-unit
+:end:
+A ~.mhdl~ file contains one module body.  There is no ~module~ header
+and no ~endmodule~: the module name is the file base name, and it can
+be overridden by the ~modname~ control variable (see
+[[id:abe43d11-89e0-4c42-8502-9d9c56580fd2][User Control]]).  Ports,
+nets and registers are inferred from the code blocks, so most files
+need no declarations at all.
+
+The body is a sequence of members in any order: declarations,
+continuous assignments, combinational and sequential code blocks,
+module instantiations, generate constructs, raw code and compiler
+commands.  The preprocessor runs first and produces the source text
+that the body parser sees; `include pulls another file into the token
+stream, `define and the MetaHDL directives expand in place (see
+[[id:073de3e5-37a1-4eb2-8e38-962cf499beb3][Preprocessor]]), and
+~metahdl parse "..."~ splices additional source text into the body.
+
+#+caption: A complete mhdl module
+#+begin_src verilog -n
+// file stage.mhdl: module "stage" is implicit
+parameter WIDTH = 8;
+
+input                clk;
+input                rst_n;
+input  [WIDTH-1:0]   din;
+input                valid;
+output [WIDTH-1:0]   dout;
+output               ready;
+
+assign ready = valid;
+
+ff clk, rst_n;
+  dout, din, '0;
+endff
+#+end_src
+
+** Declarations
+:properties:
+:id: syntax-declarations
+:end:
+Declarations are optional and constrain inference.  A declared signal
+keeps the declared direction, type and width; a signal that is never
+declared gets its direction from how it is used (read, written or
+both) and its width from the expressions connected to it.
+A net that is never declared is sized from the selects applied to it.  A
+standalone bit-select such as ~flags[3]~ establishes at least four bits
+(the highest selected index is 3), and a part-select such as
+~data[31:24]~ establishes the highest selected index plus one.  The
+single bit-select rule applies to plain selects too (not only part-selects),
+so downstream indexing such as ~flags[3]~ never sees a one-bit net.  A net
+selected only at index 0 is emitted as a one-bit packed vector ~[0:0]~
+rather than a scalar so the select stays legal in strict tools.
+Automatic declarations make most RTL code shorter, while explicit
+declarations document intent and are required for port validation.
+
+*** Port declarations
+Ports are declared with ~input~, ~output~ or ~inout~, followed by an
+optional data type and optional packed dimensions.  One declaration
+may name several signals separated by commas.
+
+#+caption: Port declarations
+#+begin_src verilog -n
+input                clk, rst_n;
+input  [7:0]         din;
+input  [1:0][7:0]    lanes;          // multidimensional packed
+output logic [15:0]  dout;
+inout  wire          pad;
+#+end_src
+
+*** Internal signals
+~nonport~ declares an internal signal that must never become a port,
+with optional packed dimensions.  Without ~nonport~ a signal with both
+a driver and a sink would already be internal; the declaration fixes
+the width and documents that the signal is not part of the interface.
+
+#+caption: Internal signals
+#+begin_src verilog -n
+nonport              idle;           // one bit
+nonport [3:0]        state;          // four bits
+nonport [1:0][15:0]  lanes;          // multidimensional packed
+
+assign idle = (state == 4'd0);
+#+end_src
+
+*** Forced port declarations
+Inference decides a port direction from usage: a signal that is only
+read inside the module is an input, a signal that is only written is
+an output.  When the intended direction differs, ~force~ fixes it
+before an ordinary port declaration.
+
+#+caption: Forced port direction
+#+begin_src verilog -n
+nonport [7:0] status;
+
+force output [7:0] status_out;
+assign status_out = status;
+#+end_src
+
+*** Data types and arrays
+mhdl accepts the synthesizable SystemVerilog type system: the
+four-state ~logic~ and ~reg~, the two-state ~bit~, integer types, net
+types such as ~wire~, user types from ~typedef~, packages and
+interfaces.  Packed dimensions follow the type; unpacked dimensions
+follow the signal name.  Both may be multidimensional, and every
+element can be selected or sliced in an expression.
+
+#+caption: Types and arrays
+#+begin_src verilog -n
+typedef logic [7:0] byte_t;
+
+byte_t              quad;            // user type
+byte_t              taps [0:7];      // unpacked array of byte_t
+logic  [1:0][7:0]   lanes;           // packed, two dimensions
+
+assign quad     = lanes[0];
+assign taps[2]  = {lanes[1], lanes[0]};
+#+end_src
+
+An array of a named type can feed a typed port element by element.  A
+connection that selects one complete element with a chain of single bit
+selects covering every declared packed and unpacked dimension (for
+example ~ack[i]~) matches a port of the element typedef, both at module
+scope and inside a generate loop.  The dimension may follow the type
+(~frame_s [CNT-1:0] ack;~) or the name (~frame_s ack [CNT-1:0];~).  A
+partial or range select, a member select, a select on a scalar typed
+net, or a chain with too few or too many selectors is rejected with
+~mhdl::infer.type-mismatch~; the declared array keeps its typedef in
+the generated source.
+
+*** Struct and union member references
+A signal declared with a named packed struct or union type can be
+referenced member by member: ~signal.field~ selects one member,
+~signal.hdr.sub~ walks a nested type, and a packed selection may
+precede the member (~frames[i].hdr.len~).  The reference contributes
+the packed width of the selected member, so it sizes the logic it
+feeds exactly like a plain net.
+
+An unpacked struct or union is accepted with the warning
+~mhdl::infer.unpacked-type~, which recommends declaring the type as
+packed.  Width inference follows the packed rules: a struct is the sum
+of its member widths and a union is as wide as its widest member,
+including nested records and repeated declarator names.  The type has
+no packed layout, however, so a whole-object assignment only accepts
+another value of the same unpacked type.  A packed-style value
+(~'0~, a literal, a cast, a concatenation or an assignment pattern),
+a compound or increment operator, or a packed select on an unpacked
+value is rejected with ~mhdl::infer.unpacked-assignment~; member
+assignment remains legal.  Packed dimensions on an unpacked type are
+rejected with ~mhdl::infer.unsupported-decl-width~.
+
+#+caption: Unpacked struct whole copy and member assignment
+#+begin_src verilog -n
+typedef struct {
+  logic [7:0] hdr;
+  logic [7:0] body;
+} frame_t;
+
+input  frame_t di;
+output frame_t dout;
+
+assign dout      = di;       // same unpacked type: allowed
+assign dout.hdr  = di.hdr;   // member assignment: allowed
+#+end_src
+
+Member widths are resolved from the type layout recorded in the
+module database: nested named and inline struct, union and enum
+members and package-scoped types all contribute.  The base signal
+must be declared with a named type the database knows; an undeclared
+net carries no type declaration and the reference passes through
+without width evidence (see
+[[#sec:known-limitations][Known Limitations]]).  Member references
+are emitted verbatim, on the right-hand side and as assignment
+targets alike; every member write counts as a driver of the base net
+for the multiple-driver check.
+
+#+caption: Packed struct types (package and module in ~msg_sink.sv~)
+#+begin_src verilog -n
+package msg_pkg;
+  typedef enum logic [1:0] { IDLE = 2'd0, RUN = 2'd1 } state_e;
+  typedef struct packed {
+    logic [15:0] addr;
+    logic [7:0]  len;
+  } hdr_t;
+  typedef struct packed {
+    hdr_t    hdr;
+    state_e  state;
+    logic    last;
+  } msg_t;
+endpackage
+
+module msg_sink
+  import msg_pkg::*;
+  (
+  input  msg_t  msg,
+  output hdr_t  echo
+);
+endmodule
+#+end_src
+
+#+caption: Reading nested members (~struct_demo.mhdl~)
+#+begin_src verilog -n
+input  msg_pkg::msg_t msg_in;
+output msg_pkg::hdr_t echo;
+
+msg_sink u (
+  .msg(msg_in),
+  .echo(echo)
+);
+
+nonport [15:0] addr;               // width of msg_in.hdr.addr
+nonport [1:0]  state;              // width of msg_in.state
+
+assign addr  = msg_in.hdr.addr;
+assign state = msg_in.state;
+#+end_src
+
+*** Parameters
+~parameter~ and ~localparam~ declare compile-time constants.  Their
+values participate in port, net and instance width expressions; a
+parameterized module keeps the expressions symbolic and a wrapper
+traces the widths through the instance connections.
+
+#+caption: Parameters
+#+begin_src verilog -n
+parameter  WIDTH  = 16;
+parameter  DEPTH  = 1024;
+localparam ADDR_W = 10;
+
+input  [ADDR_W-1:0] addr;
+output [WIDTH-1:0]  data;
+#+end_src
+
+Constant expressions in declaration ranges and parameter values are
+evaluated through slang.  A call to a user-defined constant function
+whose arguments are all constant folds, as do the IEEE 1800 constant
+system calls ~$clog2~, ~$bits~, ~$floor~ and ~$ceil~, concatenations
+and deep conditional expressions; a parameter with a declared packed
+width contributes that width (for example ~$bits(P)~).  A standard
+system call that cannot be evaluated reports warning
+~mhdl::infer.constant-call-unevaluable~ once per call site instead of
+guessing a value or substituting a default parameter value.  Widths
+that depend on an overridable parameter stay symbolic.  When
+several width candidates of an undeclared signal depend on parameters,
+each candidate is evaluated with the parameter values in effect (the
+declared defaults) and the widest one is kept; an equally wide candidate
+that references a parameter is kept over a constant, so the width stays
+parameterized where possible (for example ~ATU_BASE_WD~ over an equally
+wide constant).  Because the choice uses the default values, an
+instance that overrides a parameter does not make the signal wider, so
+the compiler reports warning ~mhdl::infer.parameterized-width-inferred~
+once per signal whose width was selected this way; declare the width of
+the signal explicitly when the result is not intended.  A maximum that
+cannot be evaluated at all has no range spelling and is reported as
+error ~mhdl::infer.unresolved-width~.
+
+** Packages
+A ~package ... endpackage~ declaration in the body is copied to the
+generated file before the module, as are top-level ~module~ and
+~interface~ declarations embedded in the source; ~import pkg::*;~ and
+~import pkg::item;~ statements are accepted.  Imported ~localparam~
+constants fold into declaration ranges, parameter values and traced
+instance widths; an ambiguous wildcard name stays unbound.  A
+qualified constant such as ~cfg_pkg::WIDTH~ is usable without an
+import and keeps its qualified spelling in the generated range, while
+an imported name is printed bare with the synthesized ~import~.
+
+Package typedefs are usable as declaration types.  An ~import pkg::*;~
+or ~import pkg::type;~ makes the package typedefs (enum, struct and
+union types) visible by their unqualified name in the module scope; a
+named import exposes only the named type.  A local typedef of the same
+name shadows an imported name, and an ambiguous wildcard name (two
+imported packages defining the type) reports
+~mhdl::infer.unknown-type~.  Package typedefs declared in a ~.v~ or
+~.sv~ input, or in the SystemVerilog file of an instantiated module
+dependency, resolve through the same import lookup.  A module that
+mentions a type owned by a package (a package-qualified declaration
+or a typed instance port) receives one ~import <package>::*;~ per
+owning package in the generated source, and the declarations print
+the unqualified type name.  The package declaration itself must be
+visible: keep it in the SystemVerilog file of an instantiated module
+(the module lookup loads that file) or list the source file on the
+command line.
+
+#+caption: Package constants and an import (package in the same file)
+#+begin_src verilog -n
+package cfg_pkg;
+  localparam WIDTH = 8;
+endpackage
+
+import cfg_pkg::*;
+
+input  [WIDTH-1:0] din;
+output [WIDTH-1:0] dout;
+
+assign dout = din;
+#+end_src
+
+The generated module keeps the package declaration, re-emits the
+import inside the module body and folds ~WIDTH~ to 8 in the port
+ranges.  Package-scoped struct and enum types follow the same rule;
+the struct example above shows the synthesized
+~import msg_pkg::*;~.
+
+A package that is declared in another ~.mhdl~ file of the same
+compilation is available in full: its constants, ~$bits~ of its
+constants, its functions and its typedefs resolve in importing files
+exactly as when the package is declared in the same file.  A package
+is known because its file is included or listed on the command line;
+the compiler does not search for packages.  A package declared in a
+SystemVerilog input file is known by name only; widths that need its
+functions or typedefs stay unresolved.
+
+Every ~import pkg::item;~ and ~import pkg::*;~ statement in an
+~.mhdl~ source is checked during compilation.  The imported package
+must already be parsed: it is declared in the same ~.mhdl~ file
+(including an explicit ~`include~ expansion), declared in an earlier
+~.mhdl~ input file (that file does not have to compile successfully;
+its packages are visible for import as soon as the file has been
+parsed), or loaded from a ~.v~ or ~.sv~ input or instantiated module
+dependency.  Otherwise compilation fails with
+~mhdl::infer.unknown-package~ and writes no output; the message tells
+the user to explicitly ~`include~ the file that declares the package
+or add that file to the command line.  For separate ~.mhdl~ package
+files, list the package file before the importer; ~.v~ and ~.sv~
+inputs are parsed before ~.mhdl~ inputs regardless of command-line
+order.  Duplicate imports of the same missing package report one error
+per package per source file.
+
+** Combinational Logic
+:properties:
+:id: combinational-logic
+:end:
+There are two and *only two* code blocks in mhdl for combinational
+logic:
+
+1. the ~assign~ statement
+2. the ~always_comb~ statement
+
+Both use SystemVerilog expressions and statements.  A signal assigned
+in a combinational block is inferred as an output if it has no other
+sink, or as an internal signal if it feeds other logic.
+
+#+caption: Combinational logic
+#+begin_src verilog -n
+always_comb
+  if (!enabled)
+    o1 = 1'b0;
+  else if (sel == 2'd0)
+    o1 = i1;
+  else if (sel == 2'd1)
+    o1 = i2;
+  else
+    o1 = i3;
+
+assign o2 = enabled ? i1 : i2;
+#+end_src
+
+Multiple drivers are checked by bit range, not only by net name.  A
+driver site is one continuous assignment, one net declaration
+initializer, one procedural block (~always_comb~, ~always_ff~ or
+~always~), one ~ff~/~fsm~ block, one instance or one subroutine
+body.  Repeated writes from the same site are deduplicated, so several
+assignments inside one ~always_comb~ block
+do not conflict with each other.  The compiler warns with
+~mhdl::infer.multi-driver~ when two different sites drive overlapping
+bits, and reports how many driver sites participate in the overlap.
+Constant bit selects such as ~lane_en[0]~ and simple packed ranges such
+as ~lane_en[3:2]~ are compared by inclusive bit interval, so disjoint
+writes to ~lane_en[0]~, ~lane_en[1]~ and ~lane_en[3:2]~ are accepted.
+A whole-net write overlaps every bit.  Selectors whose bounds do not
+fold to constants (runtime indices and genvar-indexed selects) and
+unsupported selector forms (indexed part-selects ~+:~/~-:~,
+multi-dimensional selects and member writes) fall back to whole-net
+coverage, so they overlap every other driver on the net.
+
+** Sequential Logic
+There are two code blocks for sequential logic:
+
+1. ~always_ff @(...)~, the SystemVerilog form
+2. ~ff-endff~, introduced by mhdl
+
+The ~ff-endff~ block removes the repetition of the register name
+between the reset branch and the data branch.  The header optionally
+names the clock and the reset; when they are omitted, the EVARs
+~clock~ and ~reset~ are used (defaults ~clock~ and ~reset_n~, see
+[[id:abe43d11-89e0-4c42-8502-9d9c56580fd2][User Control]]).  Each item
+has a target expression, a data expression and an optional reset
+value.  An item without a reset value is not reset.
+
+#+caption: ff-endff and the generated always_ff
+#+begin_src verilog -n
+ff clk, rst_n;
+  count,    count + 1'b1,         8'd0;
+  valid_ff, valid;
+  flags_ff[1:0], {flags_ff[0], flag_in}, 2'b00;
+endff
+
+// generated SystemVerilog
+always_ff @(posedge clk or negedge rst_n)
+  if (!rst_n) begin
+    count    <= 8'd0;
+    flags_ff <= 2'b00;
+  end
+  else begin
+    count    <= count + 1'b1;
+    valid_ff <= valid;
+    flags_ff <= {flags_ff[0], flag_in};
+  end
+#+end_src
+
+A target may be a whole signal, a select, a slice or a concatenation,
+so a single item can update several bits of a register.  ~always_ff~
+remains available for designs that prefer the explicit always block.
+
+** FSM
+FSM code blocks keep the state encoding out of the source.  The header
+names the FSM and optionally the clock and reset:
+
+#+caption: FSM code in mhdl
+#+begin_src verilog -n
+fsm state_ctrl, clk, rst_n;
+
+grant = 1'b0;                 // prologue: default outputs
+
+IDLE: begin
+  if (req) begin
+    grant = 1'b1;
+    goto BUSY;
+  end
+  else begin
+    goto IDLE;
+  end
+end
+
+BUSY: begin
+  grant = 1'b1;
+  if (done) begin
+    goto IDLE;
+  end
+  else begin
+    goto BUSY;
+  end
+end
+
+endfsm
+#+end_src
+
+The combinational prologue before the first state holds default
+assignments.  Each state is an identifier followed by a colon and a
+statement; ~goto~ transfers to the named state and is only valid
+inside an FSM block.  For an FSM named ~state_ctrl~ the compiler
+generates:
+
+- a one-hot state register ~state_ctrl_cs~ and a next-state register
+  ~state_ctrl_ns~, both as wide as the number of states;
+- a one-hot constant per state (~IDLE~, ~BUSY~, ...) and an index
+  constant per state (~_IDLE_~, ~_BUSY_~, ...);
+- an ~always_ff~ that resets to the first state and loads the next
+  state;
+- an ~always_comb~ with a ~unique case (1'b1)~ over the state bits and
+  a default next-state value of ~'x~.
+
+~fsm_nc~ generates only the combinational part; the designer writes the
+state registers manually.  The manual sequential block must follow the
+~fsm_nc~ block, because the state signals appear after the block.  The
+~relaxedfsm~ EVAR selects whether dead or unreachable states are
+warnings (the default) or errors.
+If the source itself declares a symbol with one of the synthesized names
+(a state constant, an ~_STATE_~ index, or ~<fsm>_cs~/~<fsm>_ns~), the user
+declaration takes precedence and the compiler omits its synthesized
+declaration for that name.
+
+#+caption: Generated state machine
+#+begin_src verilog -n
+const logic [1:0] IDLE = 2'b01;
+const logic [1:0] BUSY = 2'b10;
+const int         _IDLE_ = 0;
+const int         _BUSY_ = 1;
+logic [1:0]       state_ctrl_cs;
+logic [1:0]       state_ctrl_ns;
+
+always_ff @(posedge clk or negedge rst_n)
+  if (!rst_n)
+    state_ctrl_cs <= IDLE;
+  else
+    state_ctrl_cs <= state_ctrl_ns;
+
+always_comb begin
+  grant = 1'b0;
+  unique case (1'b1)
+    state_ctrl_cs[_IDLE_]: begin
+      if (req) begin
+        grant = 1'b1;
+        state_ctrl_ns = BUSY;
+      end
+      else
+        state_ctrl_ns = IDLE;
+    end
+    state_ctrl_cs[_BUSY_]: begin
+      grant = 1'b1;
+      if (done)
+        state_ctrl_ns = IDLE;
+      else
+        state_ctrl_ns = BUSY;
+    end
+    default: state_ctrl_ns = 2'hX;
+  endcase
+end
+#+end_src
+
+** Module Instantiation
+mhdl supports the four IEEE Std 1800-2017 §23.3.2 port connection forms
+in an instance connection list:
+
+- *Ordered connections* list actual expressions in the order the child
+  module declares its ports.  Trailing ports may be omitted; an omitted
+  port uses its declared default value when present, otherwise it remains
+  unconnected.  Extra actuals report ~mhdl::infer.ordered-port-count~ once
+  per instance.  A plain identifier as the first ordered actual must be
+  parenthesized, as in ~moda u ((a), (b), (out))~; see
+  [[#sec:known-limitations][Known Limitations]].
+- *Explicit named connections* ~.port(actual)~ follow SystemVerilog.  An
+  empty ~.port()~ uses the port default value when present, otherwise it
+  leaves the port unconnected.
+- *Implicit named connections* ~.name~ (without parentheses) connect
+  child port ~name~ to an existing declaration of the same name and
+  compatible type in the instantiation scope.  They do not create an
+  implicit net: a missing declaration reports
+  ~mhdl::infer.implicit-named-port-undeclared~.  Each implicit connection
+  emits warning ~mhdl::infer.implicit-named-port~ whose text contains
+  ~implicit named port connection detected~, because the syntax can hide
+  a missing or misspelled signal.
+- *Wildcard connections* ~.*~ connect every child port whose name matches
+  a declaration in the instantiation scope.  Explicit named and implicit
+  named connections override the wildcard regardless of their position in
+  the list.  A child port with no matching declaration uses its declared
+  default value when present, otherwise it remains unconnected; this is
+  not an unknown-port error.  An unmatched interface port is not turned
+  into a new interface port of the enclosing module; it stays unconnected
+  unless a same-name interface instance or explicit interface port exists.
+  When ~.*~ leaves a child interface port unmatched, inference reports
+  warning ~mhdl::infer.unconnected-interface-port~; lowering still emits
+  an empty ~.port()~ connection, which downstream SystemVerilog
+  elaboration rejects (see [[#sec:known-limitations][Known Limitations]]).
+  ~.*~ may appear at most once per instance, otherwise
+  ~mhdl::infer.duplicate-wildcard~ is reported.
+
+Ordered connections cannot be mixed with named connections (explicit
+named, implicit named or wildcard) or with MetaHDL connection rules in
+one instance; such a list reports one ~mhdl::infer.mixed-connections~
+error.  The three named forms may be mixed freely.  Connecting the same
+port more than once in one instance reports ~mhdl::infer.duplicate-port~.
+When every repeated connection has the identical actual text (including
+repeated empty ~.port()~ or repeated implicit ~.name~), the diagnostic is
+a warning and only one connection is kept.  When the repeated actuals
+differ (including mixing ~.name~ with an explicit ~.port(...)~), the
+diagnostic is an error and the instance connections are cleared.
+Lowering emits standard SystemVerilog named connections.
+
+mhdl additionally extends instantiation so that common cases need less
+typing.  The instance name and the connection list are optional, and
+connection rules can fill the list from port names:
+
+1. ~module;~ instantiates with the default instance name ~x_<module>~
+   and connects every port to the net of the same name.
+2. An explicit instance name and named connections follow
+   SystemVerilog.
+3. A prefix rule connects port ~p~ to ~<prefix>p~; a suffix rule
+   connects it to ~p<suffix>~.
+4. A regular-expression rule rewrites the port name with ~s///~.
+   Backslash sequences in the rule string (~\d~, ~\b~, ~\U~, ~\L~,
+   ...) are taken verbatim from the source text; they are not
+   SystemVerilog string escapes and do not raise unknown-escape warnings.
+   See [[id:regex-connection-rules][Regular Expression Connection Rules]] for
+   the complete rule and regex syntax.
+5. Connections may omit the dot (~port(expr)~), a bare ~port~ is the
+   same-name connection, and the list may separate items with commas
+   or semicolons.
+
+#+caption: Instantiation forms
+#+begin_src verilog -n
+ram u_ram;                                  // default name and connections
+ram u_bank (.addr(addr), .din(din), .we(we), .dout(dout));
+ram u_order ((addr), (din), (we), (dout));  // ordered; first identifier parenthesized
+ram u_imp  (.addr, .din, .we, .dout);       // implicit named (.name warning)
+ram u_wild (.*);                            // wildcard from local declarations
+ram u_wmix (.*, .addr(addr));               // wildcard with explicit override
+ram x_pref ( ram_ + );                      // port addr -> net ram_addr
+ram x_suff ( + _buf );                      // port addr -> net addr_buf
+ram x_map  ( "s/^ram_//" );                 // port ram_addr -> net addr
+ram u_flat ( addr(addr), .din(din), we; dout(dout) );
+#+end_src
+
+Parameters are overridden in the usual named form
+~module #(.NAME(value)) inst (...);~; positional overrides are also
+accepted.  The compiler resolves the instantiated module through the
+search path (~-mb~, ~-ib~ and ~-I~), so directions and widths are
+known and connection widths are traced into the wrapper.
+
+An instance may be an array, with one or more dimensions; the array
+form is preserved in the generated source.  An instance array supports
+only explicit ~.port(actual)~ connections (including an empty
+~.port()~).  MetaHDL connection rules (prefix, suffix or regex),
+dotless or bare connection items, implicit default expansion, and the
+§23.3.2 ordered, implicit named or wildcard forms inside an instance
+array all require element expansion and are rejected with
+~mhdl::lower.instance-array~; no output is produced.  Expand such an
+array into scalar instances or spell every connection explicitly.
+Interface instances are declared and connected explicitly:
+
+#+caption: Instance arrays and interfaces
+#+begin_src verilog -n
+ram bank[1:0]       (.addr(addr), .din(din), .we(we), .dout(dout));
+ram quad[1:0][2:0]  (.addr(addr), .din(din), .we(we), .dout(dout));
+
+bus_if bus();
+dma u_dma (.bus(bus), .req(req), .ack(ack));
+#+end_src
+
+The default instance name is ~x_<module>~; repeated default names
+receive a numeric suffix (~x_ram_2~, ...) so the generated names stay
+unique.
+
+** Regular Expression Connection Rules
+:properties:
+:id: regex-connection-rules
+:end:
+A regex connection rule is a quoted string in an instance connection
+list.  It uses a substitution form:
+
+#+begin_example
+"s<delim>pattern<delim>replacement<delim>"
+#+end_example
+
+The leading ~s~ is literal.  ~<delim>~ is any single character chosen as
+the delimiter, usually ~/~; pick another delimiter such as ~#~ or ~|~
+when the pattern or replacement contains ~/~.  A backslash does not
+escape the delimiter.  The pattern runs from the first delimiter to the
+next one; the replacement runs to the next delimiter or to the end of
+the string.  Text after the optional closing delimiter (for example ~g~
+in ~"s/a/b/g"~) is accepted and ignored; in particular a trailing flag
+such as ~i~ does not enable case-insensitive matching (use the inline
+pattern modifier ~(?i)~ described below).  All non-overlapping,
+non-empty matches are replaced.
+
+Rules are compiled and evaluated with Boost.Regex in its default Perl
+syntax mode (~boost::regex~).  The pattern and replacement syntax below
+is the Boost.Regex Perl syntax supported by mhdlc.  Rules are applied
+in source order: before the list is processed every non-interface port
+has a default same-name connection; a rule rewrites the current net
+name of every connection that has one, including explicit connections
+written earlier in the list.  An explicit connection written after a
+rule replaces the current connection of that port, so it overrides the
+rule result.  Unconnected ports, ports rewritten to an empty name, and
+interface ports are skipped by later rules.
+
+#+caption: Regex rule forms
+#+begin_src verilog -n
+moda u1 ( "s/^ram_//" );                // ram_addr -> addr
+moda u2 ( "s/(.*)_buf$/$1/" );          // addr_buf -> addr
+moda u3 ( "s/(.*)/n_$1/" );             // i1 -> n_i1
+moda u4 ( "s/(.*)/\U$1/" );             // i1 -> I1
+moda u5 ( .i1(i_phy), "s/^i_//" );      // i_phy -> phy (rule after explicit)
+#+end_src
+
+*** Pattern syntax
+Patterns follow the Boost.Regex Perl regular expression grammar.  The
+characters ~.~, ~[~, ~{~, ~}~, ~(~, ~)~, ~\~, ~*~, ~+~, ~?~, ~|~, ~^~,
+and ~$~ are special; any other character matches itself.  A
+metacharacter preceded by a backslash matches itself literally.
+
+- Wildcard and anchors:
+  - ~.~ matches any single character (connection names contain no
+    newlines);
+  - ~^~ and ~$~ match the start and end of a line; ~\A~ and ~\z~ match
+    the start and end of the whole name; ~\Z~ matches at the end or
+    before trailing newlines;
+  - ~\G~ matches the end of the previous match (or the start of the
+    text).
+- Groups and extended patterns:
+  - ~(...)~ is a marked (capturing) sub-expression and ~(?:...)~ is a
+    non-marking group;
+  - ~(?<NAME>...)~ or ~(?'NAME'...)~ creates a named sub-expression;
+    refer to it in the pattern with ~\k<NAME>~ or ~\g{NAME}~ and in the
+    replacement with ~$+{NAME}~;
+  - ~(?|...)~ is a branch-reset group (sub-expression numbers restart
+    in each ~|~ branch); ~(?>...)~ is an independent (atomic) group
+    that never backtracks into its body;
+  - ~(?=...)~ and ~(?!...)~ are positive and negative lookahead;
+    ~(?<=...)~ and ~(?<!...)~ are positive and negative lookbehind
+    (the lookbehind pattern must have fixed length);
+  - ~(?imsx-imsx...)~ changes inline pattern modifiers and
+    ~(?imsx-imsx:pattern)~ applies them to one pattern: ~i~ ignores
+    case, ~m~ makes ~^~ and ~$~ match at line boundaries, ~s~ lets ~.~
+    match newline, ~x~ ignores unescaped whitespace and ~#~ comments in
+    the pattern; letters after ~-~ turn the corresponding modifier off;
+  - ~(?#...)~ is a pattern comment;
+  - recursion: ~(?R)~ or ~(?0)~ recurses to the whole pattern, ~(?N)~
+    to sub-expression N, ~(?-N)~ or ~(?+N)~ to a relative
+    sub-expression, and ~(?&NAME)~ to a named sub-expression;
+  - conditionals: ~(?(condition)yes-pattern|no-pattern)~ and
+    ~(?(condition)yes-pattern)~; the condition may be a lookahead
+    assertion, a numbered or named sub-expression that has matched, a
+    recursion test (~(?(R)...)~, ~(?(R1)...)~, ~(?(R&NAME)...)~), or
+    ~(?(DEFINE)...)~ to define sub-expressions that are never executed;
+  - backtracking control verbs supported by Boost.Regex: ~(*PRUNE)~,
+    ~(*SKIP)~, ~(*THEN)~, ~(*COMMIT)~, ~(*FAIL)~, and ~(*ACCEPT)~;
+    ~(*MARK)~ is not supported.
+- Repetition:
+  - greedy quantifiers: ~*~, ~+~, ~?~, ~{n}~, ~{n,}~, ~{n,m}~;
+  - lazy quantifiers: ~*?~, ~+?~, ~??~, ~{n,}?~, ~{n,m}?~;
+  - possessive quantifiers: ~*+~, ~++~, ~?+~, ~{n,}+~, ~{n,m}+~;
+  - ~{~ and ~}~ are ordinary literals when they do not form a valid
+    repeat; a quantifier without a repeatable atom is an invalid
+    pattern.
+- Alternation and character sets:
+  - ~|~ separates alternatives; alternatives may be empty (for example
+    ~(|i1)~), and ~(?:)~ matches the empty string;
+  - ~[abc]~, ~[a-z]~, and ~[^a-c]~ match a member, a range, and the
+    complement of a set; all the forms below can be combined inside one
+    set;
+  - POSIX character classes have the form ~[[:name:]]~ (for example
+    ~[[:digit:]]~, ~[[:lower:]]~, ~[[:upper:]]~, ~[[:space:]]~,
+    ~[[:word:]]~); ~[[:^name:]]~ matches the complement;
+  - collating elements ~[.col.]~ and equivalence classes ~[=col=]~ are
+    accepted; their behavior depends on the platform locale;
+  - escape sequences that match a single character or a class are
+    allowed inside a set; inside a set ~\b~ means backspace, not a word
+    boundary.
+- Character escapes and classes:
+  - single-character escapes: ~\a~ (bell), ~\e~ (escape), ~\f~,
+    ~\n~, ~\r~, ~\t~, ~\cX~ (control character), ~\xDD~,
+    ~\0ddd~ (octal), and ~\N{name}~ (Boost's single-byte symbolic name
+    table, for example ~\N{one}~, ~\N{zero}~, ~\N{NUL}~, or
+    ~\N{right-curly-bracket}~; any other escaped character matches that
+    character literally);
+  - character classes: ~\d~ (digit), ~\l~ (lower case), ~\s~ (space),
+    ~\u~ (upper case), ~\w~ (word), ~\h~ (horizontal whitespace), and
+    ~\v~ (vertical whitespace); the upper-case forms ~\D~, ~\L~, ~\S~,
+    ~\U~, ~\W~, ~\H~, and ~\V~ match the complement.  In a pattern,
+    ~\l~, ~\L~, ~\u~, and ~\U~ are character classes; the case
+    conversion markers ~\L~ and ~\U~ apply only in the replacement;
+  - character properties: ~\pX~ and ~\p{Name}~ match the property,
+    ~\PX~ and ~\P{Name}~ match its complement (equivalent to
+    ~[[:X:]]~ and ~[[:^X:]]~);
+  - word boundaries: ~\<~ (start of word), ~\>~ (end of word), ~\b~
+    (word boundary), and ~\B~ (not a word boundary);
+  - buffer boundaries: ~\A~ and ~\`~ (start of the matched text),
+    ~\z~ and ~\'~ (end of the matched text), and ~\Z~ (end, ignoring
+    trailing newlines);
+  - quoting: ~\Q...\E~ treats every character up to ~\E~ as a literal
+    (or to the end of the pattern if ~\E~ is missing); ~\R~ matches any
+    line ending, ~\C~ matches one code point, ~\X~ matches a combining
+    character sequence, and ~\K~ resets the start of the reported match
+    so text to its left is kept out of the replacement;
+  - backreferences: ~\1~ to ~\9~ refer to marked sub-expressions;
+    ~\g1~, ~\g{1}~, ~\g{-1}~, and ~\g{NAME}~ are general forms;
+    ~\k<NAME>~ refers to a named sub-expression.
+- Operator precedence, from tightest to loosest: collation symbols
+  (~[::]~, ~[..]~, ~[==]~), escapes, character sets, grouping,
+  quantifiers, concatenation, anchors, and alternation.
+
+A pattern is searched anywhere inside the connection net name unless it
+is anchored; matching is case-sensitive unless the pattern enables
+~(?i)~.  Empty matches are ignored: ~"s/(.*)/n_$1/"~ matches the whole
+name once and does not append ~n_~ again at the end of the name.
+
+*** Replacement syntax
+Replacement text uses the Boost.Regex Perl format string syntax.
+Characters other than ~$~ and backslash are copied literally.
+
+- Placeholders:
+  - ~$&~, ~$MATCH~, and ~${^MATCH}~ insert the whole match;
+  - ~$1~ to ~$n~ and ~${n}~ insert the corresponding captured group;
+  - ~$+~ and ~$LAST_PAREN_MATCH~ insert the last marked sub-expression;
+  - ~$^N~ and ~$LAST_SUBMATCH_RESULT~ insert the last sub-expression
+    that actually matched;
+  - ~$`~, ~$PREMATCH~, and ~${^PREMATCH}~ insert the text before the
+    match; ~$'~, ~$POSTMATCH~, and ~${^POSTMATCH}~ insert the text
+    after the match;
+  - ~$$~ inserts a literal dollar sign, and ~$+{NAME}~ inserts the named
+    sub-expression ~NAME~;
+  - any other ~$~ sequence is copied literally as ~$~.
+- Escapes:
+  - ~\a~ (bell), ~\e~ (escape), ~\f~, ~\n~, ~\r~, ~\t~, ~\v~
+    (vertical tab), ~\cX~ (control character), and ~\xDD~ insert the
+    corresponding character;
+  - ~\1~ to ~\9~ insert the corresponding captured group;
+  - ~\l~ lower-cases the next character and ~\u~ upper-cases the next
+    character;
+  - ~\L~ lower-cases all following text until ~\E~, ~\U~ upper-cases
+    all following text until ~\E~, and ~\E~ ends the conversion;
+  - ~\\~ inserts a literal backslash; any other escaped character
+    inserts the escaped character itself.
+
+For example, ~"s/^(PHY)(_RX0_P)$/\L$1\E_\U$2\E/"~ produces
+~phy__RX0_P~; literal text may precede or separate marked runs.
+
+#+caption: Regex replacement examples
+#+begin_src verilog -n
+moda u1 ( "s/^ram_//" );                 // ram_addr -> addr
+moda u2 ( "s/(.*)_buf$/$1/" );           // addr_buf -> addr
+moda u3 ( "s/(.*)/n_$&/" );              // i1 -> n_i1
+moda u4 ( "s/(.*)/\U$1/" );              // i1 -> I1
+moda u5 ( "s/(?i)o_([a-z]+)$/\U$1\E/" ); // O_foo -> FOO
+moda u6 ( .i1(i_phy), "s/^i_//" );       // i_phy -> phy (rule after explicit)
+#+end_src
+
+*** Result handling and diagnostics
+A rewrite that yields an empty name leaves the port unconnected:
+~"s/o_m_.*//"~ generates ~.port()~ and adds no net.  A rewrite whose
+result starts with a decimal digit is treated as a literal constant:
+~"s/i_m_.*/0/"~ generates ~.port(0)~ and ~"s/i1/1'b0/"~ generates
+~.port(1'b0)~.  Otherwise the result is the connected net name.  A
+pattern that does not match leaves the current net name unchanged.
+
+Rule strings are not ordinary SystemVerilog string literals for
+backslash handling: only ~\"~ is unescaped to ~"~; every other backslash
+is kept verbatim before the pattern is compiled.  This allows regex
+escapes such as ~\d~, ~\b~, and ~\Q...\E~ as well as replacement case
+markers such as ~\U~, ~\L~, and ~\E~ without unknown-escape warnings.
+A malformed rule (not starting with ~s~ or missing the second delimiter)
+reports ~mhdl::infer.bad-connection-rule~; an invalid pattern reports
+the same diagnostic code with the compiled pattern in the message.
+
+*** Unsupported regex forms
+The following Boost.Regex or MetaHDL rule spellings are not supported
+by mhdlc in this build:
+
+- Braced hexadecimal escapes ~\x{DDDD}~ in the pattern or replacement:
+  the SystemVerilog string lexer rejects ~\x{~ with
+  ~InvalidHexEscapeCode~.  Use ~\xDD~ (two hexadecimal digits) instead.
+- Long Unicode symbolic character names in ~\N{name}~, such as
+  ~\N{LATIN CAPITAL LETTER A}~: in a pattern, the byte-mode Boost.Regex
+  table only accepts its short symbolic names such as ~\N{zero}~ or
+  ~\N{NUL}~.  An unknown name is reported as
+  ~mhdl::infer.bad-connection-rule~.
+- The backtracking verb ~(*MARK)~: Boost.Regex does not implement it,
+  and the rule is rejected as an invalid regex.
+
+** Interfaces
+SystemVerilog interfaces connect a group of related signals between
+modules.  The interface definition stays in SystemVerilog; the
+compiler reads it through the module database (an ~-ib~ tree) or from
+a source file listed on the command line, and validates the modport a
+consumer requires.  The definition must be reachable: keep it in the
+file named after an instantiated module (the lookup finds a module by
+its source file stem), or pass the interface source explicitly.
+
+An interface instance is declared with the interface type, with or
+without parentheses: ~bus_if bus;~ or ~bus_if bus();~.  Interface and
+module instances use the same syntax: the compiler resolves the type
+name against the module database first and then against interface
+declarations, and it defers an unresolved instance type until module
+sources reachable from generate constructs have been loaded.  An
+interface definition may therefore live in the compilation unit of a
+module instantiated inside a generate loop (for example in a header
+included by that module), not only in the parent's own source file.
+The instance is emitted before the module instances.  A connection is
+an instance name, either explicit (~.bus(bus)~) or through the default
+same-name rule; a name that is not declared is not an error: the
+connection propagates upward as an enclosure interface port carrying
+the child port's type and modport, so the enclosing module exposes
+~bus_if.slave_mp bus;~ and an upper level connects or propagates it
+further.
+
+An interface instance may carry an unpacked array dimension on the
+declaration: ~bus_if bus[3:0]();~, or with module parameters,
+~bus_if bus[CNT-1:0]();~; the brace-less form ~bus_if bus[3:0];~ is
+equivalent.  Declaration dimensions are constant-folded with module
+parameters for shape validation, while the source expression is
+preserved in the generated SystemVerilog so a parameterized array stays
+parameterized (~bus_if bus[CNT-1:0]();~); an unfoldable dimension is
+rejected with ~mhdl::infer.interface-array-unresolved~.  Without an
+explicit dimension, an instance connected to an arrayed child interface
+port is sized from that port's folded dimension.  A whole-array
+connection (~.bus(bus)~) connects every element; connecting an arrayed
+instance to a scalar interface port, or conflicting array shapes, is
+rejected with ~mhdl::infer.interface-array-unresolved~.
+
+A connection may also select one array element with bit indices, such
+as ~.bus(bus[i])~ inside a generate loop.  The index expression is
+preserved in the generated connection.  Element selection requires an
+arrayed interface instance declaration or an arrayed explicit interface
+port; indexing a scalar explicit interface port reports
+~mhdl::infer.interface-port-conflict~, and connecting an array element
+to a child arrayed interface port is rejected with the same code.  An
+undeclared indexed actual reports ~mhdl::infer.unresolved-interface~
+with a hint to declare the array instance.  A scalar instance or port
+connection requires a scalar child port.  An indexed actual selects an
+element (a chain of bit selects such as ~bus[i][j]~); compound actuals
+such as ~bus[i].req~ or ~bus[i][3:0]~ are rejected with
+~mhdl::infer.unresolved-interface~.
+
+Element indices are bounds-checked against the folded declared array
+range.  A constant index (including a parameter expression folded with
+module defaults), and every iteration value of a constant or
+parameter-default-folded generate loop, must stay within the matching
+dimension's declared range; an out-of-range use is rejected with
+~mhdl::infer.interface-array-out-of-bounds~.  For example, a loop
+~for (i = 0; i < 9; i++)~ indexing ~bus[CNT-1:0]~ with ~CNT = 5~
+reports the first offending index 5 against range ~4:0~.  An index or
+loop bound that cannot be folded statically is left to downstream
+elaboration rather than guessed.
+
+A module may also declare its own interface port directly with a
+non-ANSI-style source declaration: ~bus_if.slave_mp bus;~, with an
+optional unpacked array dimension after the name (for example
+~bus[7:0]~).  In the generated SystemVerilog a scalar interface port is
+listed in the non-ANSI module header and declared in the declaration
+section.  When the module has any arrayed interface port, the entire port
+list is emitted in ANSI form in the module header instead (for example
+~bus_if.slave_mp bus [7:0]~ in the header); the separate body port
+declarations are omitted, and package imports needed by header port types
+are moved to file scope above the module.  This ANSI form is accepted by
+strict tools such as Verilator, which reject arrayed interface ports in a
+non-ANSI port list.  The port can be connected to a child interface port
+by explicit name or through the default same-name rule; the child port's
+interface type, modport and folded array dimension are validated against
+the declaration (mismatches report
+~mhdl::infer.interface-type-mismatch~, ~mhdl::infer.modport-mismatch~ or
+~mhdl::infer.interface-port-conflict~).  When such a port is used only
+for instance port connections and is not assigned or driven through
+~assign~ or ~always~, it is a pass-through port of the enclosing
+module: the generated module exposes the port and passes it straight
+to the child without inventing a local interface instance or logic
+net.  An arrayed explicit port keeps its source unpacked dimension
+expression in the generated declaration; the folded shape is only used to
+validate connections.  An arrayed explicit port accepts a whole-array
+connection or an indexed element connection; a scalar explicit port
+rejects an indexed connection with
+~mhdl::infer.interface-port-conflict~.
+
+A member of a declared instance is referenced hierarchically,
+~bus.req~.  IEEE Std 1800-2017 25.10 makes that access legal
+regardless of the modport, so only the member name is checked.
+Through an inferred or explicitly declared interface port the modport
+is enforced instead: reading a member the modport declares ~input~ and
+writing one it declares ~output~ are allowed; the opposite directions
+are rejected with ~mhdl::infer.interface-member-direction~.  One member
+level is resolved, and the interface declaration supplies the member's
+width (see [[#sec:known-limitations][Known Limitations]] for the
+remaining boundaries).
+
+#+caption: Interface definition and consumer (~bus_user.sv~)
+#+begin_src verilog -n
+interface bus_if;
+  logic req;
+  logic ack;
+
+  modport slave_mp  (input  req, output ack);
+  modport master_mp (output req, input  ack);
+endinterface
+
+module bus_user (bus_if.slave_mp bus);
+endmodule
+#+end_src
+
+#+caption: Declared interface instance (~iface_demo.mhdl~)
+#+begin_src verilog -n
+bus_if bus;
+
+bus_user u ();
+
+assign bus.req = req;
+assign ack = bus.ack;
+#+end_src
+
+#+caption: Propagated interface port (~iface_prop.mhdl~)
+#+begin_src verilog -n
+bus_user u ();
+
+assign req_seen = bus.req;        // slave_mp input: readable
+assign bus.ack  = ack_drv;        // slave_mp output: writable
+#+end_src
+
+#+caption: Explicit pass-through interface port (~iface_port.mhdl~)
+#+begin_src verilog -n
+bus_if.slave_mp bus;
+
+bus_user u ();
+
+assign ack = bus.ack;
+#+end_src
+
+The first top declares its own instance and drives the modport input
+hierarchically; the second declares nothing, so the generated module
+exposes ~bus_if.slave_mp bus;~ and the modport directions apply.  The
+third declares its own interface port and passes it to the child; the
+generated module lists ~bus~ in its header and emits
+~bus_if.slave_mp bus;~ as a port declaration, with no local interface
+instance.  The Verilog-2001 output mode cannot represent interface
+ports (see [[#sec:known-limitations][Known Limitations]]).
+
+#+caption: Arrayed interface instance indexed by a generate loop (~iface_array_loop.mhdl~)
+#+begin_src verilog -n
+parameter CNT = 3;
+genvar i;
+
+loop_bus_if bus[CNT-1:0] ();
+
+for (i = 0; i < CNT; i++) begin : g
+  if_loop_ip #(.N(CNT)) u (.bus(bus[i]));
+end
+#+end_src
+
+The declaration keeps its parameterized dimension
+~loop_bus_if bus[CNT-1:0]();~ (the folded value ~2:0~ is used only for
+shape validation), and the generated loop keeps the element connection
+~.bus(bus[i])~ verbatim.  The
+interface type and the scalar-port module may be defined in the
+compilation unit of the instantiated module; the generate dependency
+walk loads that unit before the module-level declaration is validated.
+
+** Generate Constructs
+:properties:
+:id: generate-constructs
+:end:
+Generate constructs follow SystemVerilog: a ~generate ... endgenerate~
+region, ~for~ loops, ~if~ and ~case~ constructs, and ~genvar~
+declarations.  mhdl members, including declarations, instances,
+ff/fsm blocks and nested generate constructs, may appear inside a
+generate block.
+
+Plain SystemVerilog members are accepted everywhere inside a generate
+construct.  A ~function~ or ~task~ declaration is kept verbatim in the
+emitted block: inside a constant ~for~ loop body, inside the selected
+~if~ or ~case~ branch, in both branches of a parameter-dependent ~if~
+or ~case~, and directly inside a bare ~generate ... endgenerate~
+region.
+
+A plain SystemVerilog module or interface instantiation written with a
+parenthesized connection list directly inside a bare
+~generate ... endgenerate~ region is emitted once, as written, inside
+the region (for example ~moda u (.i1(i), .o1(o));~ or ~bus_if bus();~).
+It uses SystemVerilog connection semantics: only the connections
+written in the source count (explicit named ~.port(expr)~ or
+~.port()~, implicit named ~.port~, ordered actuals and wildcard ~.*~),
+every omitted child port stays unconnected and never becomes an
+enclosure port, and undeclared actuals still infer enclosing module
+ports and widths from the child port directions.  In ~-verilog~ output
+a plain module instance in a bare region is accepted like a
+module-level one, while an interface instantiation there is rejected
+with ~mhdl::verilog-unsupported~, like a module-level interface
+instance.
+
+A generate construct that contains a MetaHDL member is processed by
+lowering; members lowering cannot synthesize in that context are
+rejected with ~mhdl::infer.generate-unsupported~, reporting only that
+member: ~rawcode~, ~metahdl~ control/message/exit/parse statements,
+port declarations and ~force input~ / ~force output~, interface
+instance declarations (~iface inst;~, labelled ~interface instance~),
+MetaHDL-only instance forms written directly in a bare
+~generate ... endgenerate~ region (an omitted instance name or
+connection list, dotless ~port(expr)~ or bare ~port~ items, connection
+rules and ~moda u;~), and ~ff~, ~fsm~, ~fsm_nc~ or ~nonport~ blocks
+directly inside a bare ~generate ... endgenerate~ region.  ~ff~, ~fsm~
+and ~nonport~ members inside constant ~for~ loops and ~if~/~case~
+branches stay supported as before.  Such a construct whose condition
+or loop bound cannot be resolved is reported with
+~mhdl::infer.generate-bounds-unresolved~; ~generate-unsupported~ is
+reserved for members lowering cannot synthesize in context.
+
+An ~ff~ or ~fsm~ block inside a generate construct resolves the
+~clock~, ~reset~ and ~relaxedfsm~ controls at the generate construct's
+own source position.  A ~metahdl~ control written after the construct
+does not apply retroactively to blocks inside it; it only affects
+constructs and module-level blocks that follow it.
+
+A generate loop is part of the language semantics, not a textual macro
+loop.  The compiler keeps the loop and the genvar symbolic and emits
+them verbatim: the header ~for (genvar lane = 0; ...) begin : g_lane~
+is preserved, and a name written ~lane_bus~ is emitted as ~lane_bus~,
+never renamed to a constant form.  Widths that mention the genvar stay
+symbolic.  A signal declared inside the block belongs to that block
+instance, so every iteration owns a distinct net.
+
+#+caption: Generate loop with local declarations
+#+begin_src verilog -n
+for (genvar lane = 0; lane < 4; lane++) begin : g_lane
+  nonport [lane:0] lane_bus;
+  assign lane_bus = din[lane:0];
+  delay_cell u_cell (.din(lane_bus), .dout(lane_out));
+end
+#+end_src
+
+For a generate construct that contains a MetaHDL member, constant
+conditions are resolved at compile time: a zero-trip loop emits
+nothing, a constant ~if~ emits only the taken branch, and a
+constant ~case~ emits only the matching item.  Conditions that depend
+on parameters remain symbolic and every branch is emitted.  A pure
+SystemVerilog construct is printed verbatim instead, so a constant
+condition or zero-trip loop keeps its branches (see
+[[id:pure-generate-constructs][Pure SystemVerilog generate constructs]]).
+The elaborator creates one copy of the block per iteration, so a
+module-level net driven inside the loop is driven once per iteration;
+the compiler reports the repeated drive as a multi-driver warning.
+A loop that only drives genvar-indexed slices does not add synthetic
+repeat drivers, and loops with symbolic bounds stay silent because
+their iteration count is unknown.  When a genvar-indexed slice is
+compared with another site, its symbolic selector falls back to
+whole-net coverage under the bit-range rules described in
+[[id:combinational-logic][Combinational Logic]].
+
+When a generate condition or loop bound of a construct that contains
+a MetaHDL member cannot be folded to a value, compilation fails with
+~mhdl::infer.generate-bounds-unresolved~.  The
+diagnostic names the construct kind (~if generate~, ~case generate~ or
+~for generate~), the genvar name when present (for example
+~genvar 'k'~), the bound or condition category (~if condition~,
+~case selector~, ~case item~, ~start value~, ~stop condition~,
+~step~ or ~loop header~), the offending expression as written in the
+source, and the evaluated width text when available or ~unknown~
+otherwise.  A missing loop header component is printed as
+~<missing>~, and a zero step prints evaluated ~0~ while asking for a
+non-zero constant step.  The source location points at the offending
+expression, or at the construct when the header is incomplete.  For a
+loop comparison such as ~k < count~, the printed stop-condition
+expression is the unresolved bound (~count~).
+
+#+caption: Repeated drive of a module-level net
+#+begin_src verilog -n
+output dup;
+
+for (genvar k = 0; k < 2; k++) begin : g_dup
+  assign dup = din[k];       // warning: net 'dup' has 2 drivers
+end
+#+end_src
+
+*** Variable scope and port inference
+Where a variable is declared decides whether it can become a port.
+A module-level declaration takes part in the single module-wide width
+and direction inference: one net backs every block instance, its
+width joins the constraints of all iterations, and it appears in the
+port list exactly like a signal that never enters a generate block.
+A declaration inside a generate block belongs to the block instance
+instead.  It is emitted inside the block (a ~nonport~ becomes a
+~logic~ there), every iteration owns a distinct net, its width may
+mention the genvar, and it never appears in the module port list.
+Referencing such a name from outside its block is rejected with
+~mhdl::infer.generate-cross-block-reference~: the outside reference
+would otherwise create an unrelated implicit net next to the
+per-iteration one.  An undeclared ff target inside a loop is
+iteration-local storage too; it is declared inside the block and
+never becomes a port.
+
+#+caption: Module-level and block-local declarations
+#+begin_src verilog -n
+parameter N = 4;
+
+genvar i;
+
+input  [7:0] din;
+input        en;
+output [7:0] q;
+
+nonport [N-1:0] picked;            // module-level net, shared
+
+for (i = 0; i < N; i++) begin : g_lane
+  nonport seen;                    // one net per block instance
+  assign seen = din[i] & en;
+  assign picked[i] = seen;
+end
+
+assign q = picked;
+#+end_src
+
+The generated module has the ports ~din~, ~en~ and ~q~ only; ~picked~
+is an internal module-level net and ~seen~ is declared inside
+~g_lane~, once per iteration.
+
+Undeclared instance-connection nets inside a loop follow a middle
+rule.  They start as iteration-local storage; when the local width
+solve proves that the width and packed shape do not mention the
+genvar, the net is promoted to the enclosing module and ordinary
+direction inference turns it into a port shared by every iteration.
+A genvar-dependent width, such as the output of a parameterized
+child, cannot be spelled outside the block and keeps the net
+block-local.  A generate ~if~ or ~case~ branch outside a loop is a
+single instance, so its undeclared connection nets always infer
+enclosing module ports.
+
+#+caption: Promoted and block-local connection nets
+#+begin_src verilog -n
+parameter N = 4;
+
+genvar i;
+
+input  [7:0] din;
+output [7:0] q;
+
+for (i = 0; i < N; i++) begin : g_lane
+  lane_cell u (.din(cell_en), .dout());
+  lane_cell #(.W(i + 1)) v (.din(din[i:0]), .dout(lane_q));
+  assign q[i] = lane_q[i] & cell_en;
+end
+#+end_src
+
+Here ~cell_en~ is a scalar net independent of the genvar, so the
+enclosing module gains the input port ~cell_en~; ~lane_q~ has the
+genvar-dependent width ~W = i + 1~ and stays a ~logic [i:0]~ inside
+the block.  Declaring a connection net at module level always wins:
+the declaration is used, no promotion is attempted, and no duplicate
+net is created.
+
+Undeclared names used by plain ~assign~ or procedural code in an
+emitted loop or branch are inferred like module-level ones: a read
+becomes an input port, a write becomes an output port, and a name
+that is both written and read becomes an internal ~logic~
+declaration.  A pure SystemVerilog construct infers every branch,
+including branches that are never elaborated (see
+[[id:pure-generate-constructs][Pure SystemVerilog generate constructs]]).
+Declare a net at module level for a shared or exported net, or inside
+the block for per-iteration storage (see
+[[#sec:known-limitations][Known Limitations]]).
+
+#+caption: A generated local cannot cross its block
+#+begin_src verilog -n
+for (i = 0; i < N; i++) begin : g_lane
+  nonport seen;
+  assign seen = din[i];
+end
+
+assign q[0] = seen;      // error: generated name referenced outside its block
+#+end_src
+
+*** Pure SystemVerilog generate constructs
+:properties:
+:id: pure-generate-constructs
+:end:
+A pure SystemVerilog generate construct has only plain SystemVerilog
+members (~assign~, ~always*~, declarations and ~function~/~task~
+declarations); it contains no MetaHDL member.  It is emitted verbatim,
+and its undeclared nets are inferred like module-level assignments and
+procedural blocks.  Every branch is traversed, including a statically
+unselected constant ~if~ or ~case~ branch and a zero-trip loop body,
+because Verilator resolves names in every emitted branch.  Port
+direction, width and parameterized widths therefore come from every
+branch: ~assign a[k] = d[k]~ in a loop with ~k < 2~ gives
+~logic [1:0]~, and a loop with ~k < N~ gives ~logic [N - 1:0]~.  A
+declaration inside a branch stays branch-local and never becomes a
+port; a name referenced only in a statically unselected branch still
+appears on the module.
+
+Sibling ~if~/~case~ branches are mutually exclusive for multi-driver
+counting: a net assigned in several sibling branches is not reported
+as multiple drivers.  Drivers that exist only in a statically
+unselected constant branch or in a zero-trip loop body are not counted,
+a loop body multiplies its drivers by the constant iteration count,
+and a loop with a symbolic or unresolved bound contributes no repeated
+drivers.  The construct is never planned, so a symbolic or unresolved
+condition or bound is emitted as written without a bounds diagnostic.
+
+#+caption: Pure generate case branches infer every branch's ports
+#+begin_src verilog -n
+parameter LANE_CNT = 4;
+
+generate
+  case (LANE_CNT)
+    4: begin
+      assign o = i1 | i2;
+    end
+    8: begin
+      assign o = i3 | i4;
+    end
+  endcase
+endgenerate
+#+end_src
+
+The construct stays verbatim and the module has the ports ~i1~, ~i2~,
+~i3~, ~i4~ (inputs) and ~o~ (output); the two branches are siblings, so
+~o~ is not reported as multiply driven.
+
+** Parameter Tracing
+mhdl enables designers to creates parameterized module in two ways:
+1. Write parameterized module in MetaHDl from draft.
+2. Build parameterized module by instantiating parameterized modules.
+
+To use parameter in mhdl source code, designers declare parameters,
+and use them in ports or net.  ~mhdlc~ will automatically parameterize
+ports in generated declarations.  If a module to be instantiated is a
+parameterized module, ~mhdlc~ can trace parameter usage in port
+connections and automatically parameterize nets in wrapper
+module. Here are some examples. 
+
+
+In autoref:code:modc_mhdl, ~modc~ is created in mhdl with parameters.
+autoref:code:modc_v is the generated SystemVerilog.  Ports and nets
+are properly parameterized. 
+
+#+ATTR_LATEX: :options label={code:modc_mhdl}
+#+caption: Coding ~modc~ in mhdl with parameters
+#+begin_src verilog -n
+parameter A = 4;
+parameter B = 5;
+parameter C = A + B;
+
+assign o1[C-1:0] = {~i1[A-1:0], i2[B-1:0]};
+#+end_src
+
+#+ATTR_LATEX: :options label={code:modc_v}
+#+caption: Generated modc.v with parameters
+#+begin_src verilog -n 
+module modc
+  ( i1, i2, o1);
+
+   parameter A = 4; 
+   parameter B = 5; 
+   parameter C = 4 + 5;
+
+   input [A - 1:0] i1; 
+   input [B - 1:0] i2; 
+   output [C - 1:0] o1;
+
+   logic [A - 1:0]  i1; 
+   logic [B - 1:0]  i2; 
+   logic [C - 1:0]  o1;
+
+   assign o1[C - 1:0] = {~i1[A - 1:0], i2[B - 1:0]};
+
+endmodule
+#+end_src
+
+
+In autoref:code:inst_modc_mhdl, ~modc~ is instantiated several times
+to demonstrate parameter tracing. 
+
+#+ATTR_LATEX: :options label={code:inst_modc_mhdl}
+#+caption: Instantiate ~modc~ in mhdl with parameter override
+#+begin_src verilog -n
+parameter SETA = 8;
+parameter SETB = 9;
+
+modc #(.A(2)) x0_modc ( x0_ + );
+
+modc #(.A (SETA), .B (SETB)) x1_modc ( x1_ + );
+
+modc #(.A (SETA)) x2_modc (x2_ +, .o1 (x2_o1[10:0]));
+#+end_src
+
+#+ATTR_LATEX: :options label={code:inst_modc_v}
+#+caption: Genrated wrapper with parameter tracing
+#+begin_src verilog -n 
+module modwrapper
+  ( x0_i1, x0_i2, x0_o1, x1_i1, x1_i2, x1_o1, x2_i1, x2_i2, x2_o1);
+
+parameter SETA = 8; 
+parameter SETB = 9;
+
+   input  [1 :0]                x0_i1;
+   input [4 :0]                 x0_i2;
+   output [6 :0]                x0_o1;
+   input [SETA - 1:0]           x1_i1;
+   input [SETB - 1:0]           x1_i2;
+   output [SETA + SETB - 1:0]   x1_o1;
+   input [SETA - 1:0]           x2_i1;
+   input [4 :0]                 x2_i2;
+   output [10 :0]               x2_o1;
+
+   logic [1 :0]                 x0_i1;
+   logic [4 :0]                 x0_i2;
+   logic [6 :0]                 x0_o1;
+   logic [SETA - 1:0]           x1_i1;
+   logic [SETB - 1:0]           x1_i2;
+   logic [SETA + SETB - 1:0]    x1_o1;
+   logic [SETA - 1:0]           x2_i1;
+   logic [4 :0]                 x2_i2;
+   logic [10 :0]                x2_o1;
+
+   modc #( .A( 2 ), 
+           .B( 5 ), 
+           .C( 2 + 5 ) ) 
+   x0_modc
+     ( .i1 (x0_i1),
+       .i2 (x0_i2), 
+       .o1 (x0_o1) );
+   
+   modc #( .A( SETA ), 
+           .B( SETB ), 
+           .C( SETA + SETB ) ) 
+   x1_modc
+     ( .i1 (x1_i1), 
+       .i2 (x1_i2),
+       .o1 (x1_o1) );
+
+   modc #( .A( SETA ), 
+           .B( 5 ), 
+           .C( SETA + 5 ) ) 
+   x2_modc
+     ( .i1 (x2_i1), 
+       .i2 (x2_i2),
+       .o1 (x2_o1[10:0]) );
+
+endmodule
+#+end_src
+
+
+** Raw Code and Compiler Commands
+~rawcode ... endrawcode~ passes text through to the generated file
+unchanged.  It is intended for constructs that the compiler does not
+need to understand, such as technology primitives, attributes or
+vendor-specific declarations.  The text is not parsed by mhdl, so any
+syntax error is reported by the target tool.
+
+#+caption: Verbatim raw code
+#+begin_src verilog -n
+rawcode
+  (* keep = "true" *) wire spare;
+endrawcode
+#+end_src
+
+*** Compiler commands
+Compiler commands share the form ~metahdl ...;~.  They may be
+written at the compilation-unit level or among the members of a module,
+and the preprocessor expands macros inside them before the parser sees
+them, so they can be selected with conditional compilation.  Commands
+are not supported inside a generate construct: an activated generate
+body rejects them with ~mhdl::infer.generate-unsupported~, and a
+pass-through branch copies them into the generated source verbatim
+(see [[#sec:known-limitations][Known Limitations]]).
+
+#+ATTR_LATEX: :environment longtable  :align |l|p{.58\textwidth}|
+#+caption: Compiler commands  \label{tab:com_cmds}
+|-----------------------------+-------------------------------------------------------------------------------------------------|
+| Form                        | Behavior                                                                                        |
+|-----------------------------+-------------------------------------------------------------------------------------------------|
+| metahdl message "text";     | Print ~text~ on stdout with the source location and continue.                                   |
+| metahdl exit;               | Stop compilation at this statement; the process exits with code 1.                              |
+| metahdl parse "text";       | Parse ~text~ as mhdl source and splice its members into the module body at this position.       |
+|                             | Macros and include paths of the containing file apply inside the injected text.                 |
+| metahdl var = value;        | Assign control variable ~var~.  An MVAR assignment applies to the whole module (the last         |
+|                             | assignment wins); an EVAR assignment takes effect from this point on.                           |
+| metahdl var value;          | Same as ~metahdl var = value;~; the ~=~ is optional (legacy spelling).                          |
+| metahdl + var;              | Enable a boolean control variable; same as ~metahdl var = true;~.                              |
+| metahdl - var;              | Disable a boolean control variable; same as ~metahdl var = false;~.                            |
+| metahdl var default;        | Reset ~var~ to its compiler default: the base file name for ~modname~ / ~outfile~, the          |
+|                             | built-in names for ~clock~ / ~reset~, the documented value otherwise, and the command-line      |
+|                             | value for ~annotate_macro~ / ~include_mode~.  The ~=~ is optional here too.                     |
+| metahdl var;                | Accepted but does nothing; the compiler warns ~mhdl::infer.control-noop~.                       |
+|-----------------------------+-------------------------------------------------------------------------------------------------|
+
+The complete variable list is below; meaning, defaults and the
+MVAR/EVAR scoping rules are described in
+[[id:abe43d11-89e0-4c42-8502-9d9c56580fd2][User Control]].
+
+#+ATTR_LATEX: :environment longtable  :align |l|c|c|p{.5\textwidth}|
+#+caption: Control variables  \label{tab:com_ctrl_vars}
+|-------------------+-------+----------------+------------------------------------------------------------------------------------|
+| Name              | Scope | Type           | Accepted values                                                                    |
+|-------------------+-------+----------------+------------------------------------------------------------------------------------|
+| modname           | MVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| outfile           | MVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| portchk           | MVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| hierachydepth     | MVAR  | positive int   | An integer greater than zero.                                                      |
+| clock             | EVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| reset             | EVAR  | string         | Non-empty scalar: a string literal or an identifier.                               |
+| relaxedfsm        | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| exitonwarning     | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| exitonlintwarning | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.                                                      |
+| annotate_macro    | EVAR  | boolean        | ~true~, ~false~, ~1~ or ~0~.  Turn the macro-expansion comments of                                |
+|                   |       |                | [[#sec:compiler-usage][Compiler Usage]] on or off from this point on.                              |
+| include_mode      | EVAR  | enum           | ~inline~ or ~preserve~.  Per include, from this position on: keep ~`include~ directives in the    |
+|                   |       |                | generated output instead of inlining the included text; ~inline~ is the default                 |
+|                   |       |                | (see [[#macros-and-includes][Macros and Includes]]).                                                              |
+|-------------------+-------+----------------+------------------------------------------------------------------------------------|
+
+Misuse is reported as a warning and compilation continues:
+~mhdl::driver.unknown-control~ for a name that is not in the table,
+~mhdl::driver.control-type~ when ~+~ or ~-~ is applied to a non-boolean
+variable or when a value is not a scalar,
+~mhdl::driver.control-value~ for a boolean, integer or enum value
+outside the accepted set or for an empty string, and
+~mhdl::infer.control-noop~ for a bare ~metahdl var;~ statement.
+
+The bare keyword ~default~ is accepted as the value of every variable:
+~metahdl clock default;~ restores the value the compiler uses without
+any source control (for the EVARs this happens at the statement's
+position, like any other assignment).  Because ~default~ is a
+SystemVerilog keyword it is written without quotes; a quoted
+~"default"~ is still an ordinary string value.
+
+Scalar values may also be written as string literals: ~metahdl clock =
+"clk_a";~, ~metahdl portchk = "true";~ and ~metahdl include_mode =
+"preserve";~ are equivalent to the unquoted forms.
+
+#+caption: Using compiler commands
+#+begin_src verilog -n
+`if WIDTH > 64
+metahdl message "width exceeds the supported range";
+metahdl exit;
+`endif
+
+metahdl + portchk;
+metahdl relaxedfsm = false;
+metahdl hierachydepth = 32;
+
+metahdl parse "nonport spare; assign spare = din[0];";
+#+end_src
+
+* Preprocessor
+:PROPERTIES:
+:ID:       073de3e5-37a1-4eb2-8e38-962cf499beb3
+:END:
+The preprocessor runs before the parser.  It works on one line at a
+time: it handles directives, expands macros and MetaHDL variables, and
+selects the source text that survives conditional compilation.  The
+result is the token stream that the parser sees.  Directives may appear
+anywhere in a file, but a directive occupies one line unless it is
+continued by a backslash or it is part of a macro body.
+
+Standard SystemVerilog directives are accepted with their usual
+meaning: ~`define~, ~`undef~, ~`undefineall~, ~`include~, ~`ifdef~,
+~`ifndef~, ~`elsif~, ~`else~, ~`endif~, ~`line~, ~`timescale~,
+~`default_nettype~, ~`resetall~, ~`celldefine~, ~`endcelldefine~,
+~`begin_keywords~, ~`end_keywords~, ~`pragma~, ~`unconnected_drive~ and
+~`nounconnected_drive~.  The protected-envelope directives are accepted
+and ignored.  MetaHDL adds integer variables, ~`let~, ~`if~, ~`for~,
+~`foreach~, ~`while~ and ~`switch~.
+
+** Macros and Includes
+:PROPERTIES:
+:CUSTOM_ID: macros-and-includes
+:END:
+A macro is defined with ~`define~ and used as ~`name~; function-like
+macros take arguments in the SystemVerilog form.  ~`undef~ removes one
+macro, ~`undefineall~ removes every macro, and ~`include~ searches the
+include path: the ~-I~ directories in command-line order, then the
+~-mb~ and ~-ib~ trees with all their subdirectories, then the
+directories listed in ~METAHDL_SEARCH_PATH~.  Macros may also be
+defined from the command line with ~-D~.  In generated code a
+remaining expansion can be annotated with the original call (see
+Section [[#sec:compiler-usage][Compiler Usage]]): ~--annotate-macro 1~
+enables the annotation for the whole compilation, and the
+~metahdl annotate_macro~ control turns it on or off from its position
+in the source.
+
+#+caption: Macros and include
+#+begin_src verilog -n
+`define WIDTH 8
+`define MAX(a, b) (((a) > (b)) ? (a) : (b))
+
+`include "defs.vh"
+
+input [`WIDTH-1:0] din;
+assign dout = `MAX(din, `WIDTH'd0);
+#+end_src
+
+The ~include_mode~ control chooses how an ~`include~ directive appears
+in the generated code.  In the default ~inline~ mode the included file
+is expanded during parsing and its constructs are lowered together with
+the module.  In ~preserve~ mode the generated file keeps one
+~`include "file"~ line at the top for the directive, comment lines
+directly above the directive are kept with it, and constructs parsed
+from the included buffers (parameters, typedefs, functions, instances
+and statements) are not printed again; macros and typedefs from those
+files are still visible to the compiler itself.  A preserved include
+may contain parameters, typedefs, functions, instances and statements,
+but module port, net, variable and ~nonport~ declarations are rejected
+with ~mhdl::lower.preserved-include~ and no output is produced, because
+replaying the directive at file scope would duplicate the declarations
+lowering synthesizes into the module.
+The mode applies per directive (EVAR semantics): each include uses the
+value in effect at its own source position, so a later
+~metahdl include_mode inline;~ or ~metahdl include_mode default;~ only
+affects the includes that follow it.  The ~--include-mode~ command-line
+option sets the default; a control in the source overrides it from its
+position on, and ~default~ returns to the command-line value.
+
+#+caption: Preserving include directives in the generated code
+#+begin_src verilog -n
+metahdl include_mode preserve;
+`include "defs.vh"
+
+input [`WIDTH-1:0] din;
+
+metahdl include_mode default;
+`include "params.vh"
+#+end_src
+
+** Conditional Compilation
+~`ifdef~, ~`ifndef~, ~`elsif~, ~`else~ and ~`endif~ select source text
+from macro definitions, exactly as in SystemVerilog.  MetaHDL adds
+~`if~ for expression conditions.  Its branch is taken when the integer
+part of the expression is non-zero; the ~`else~ branch is optional and
+there is no ~`elsif~ form.  Standard ~`ifdef~ chains nest normally
+inside either form.
+
+#+caption: Conditional compilation
+#+begin_src verilog -n
+`ifdef FAST
+  nonport mode;
+  assign mode = 1'b1;
+`elsif LOW_POWER
+  nonport mode;
+  assign mode = 1'b0;
+`else
+  `include "mode_default.mhdl"
+`endif
+
+`let WIDTH = `WIDTH_DEFAULT * 2
+`if `WIDTH > 64
+metahdl message "width exceeds 64";
+`else
+nonport [7:0] narrow;
+`endif
+#+end_src
+
+** MetaHDL Variables
+~`let~ declares an integer or real variable:
+~`let name = expression~.  A trailing semicolon is optional.  The
+variable is referenced as ~`name~ and expands to its numeric value.
+In ordinary source text a ~`name~ token is first resolved as a
+~`define~ macro; if no macro matches, it expands as a MetaHDL
+variable.  Variable names may also be written without the leading
+backtick inside directive headers and expressions.
+
+#+caption: `let and the expression functions
+#+begin_src verilog -n
+`let WIDTH  = 8
+`let LANES  = LOG2(16)
+`let HALF   = ROUND(`WIDTH / 2.0)
+`let MSB    = MAX(`WIDTH - 1, 0)
+`let IS_ODD = ODD(`WIDTH)
+
+input [`WIDTH-1:0] din;
+assign msb_bit = din[`MSB];
+#+end_src
+
+The directive expression language accepts:
+
+- decimal integer literals and real literals, with optional ~_~
+  separators inside digits;
+- identifiers naming a ~`define~ macro or a MetaHDL variable;
+- parentheses for grouping;
+- unary plus (~+~), minus (~-~), logical NOT (~!~) and bitwise
+  complement;
+- binary ~**~, ~*~, ~/~, ~%~, ~+~, ~-~, ~<<~, ~>>~, ~<~, ~<=~, ~>~,
+  ~>=~, ~==~, ~!=~, ~&~, ~^~, ~|~, ~&&~ and ~||~;
+- the functions ~LOG2(x)~, ~CEIL(x)~, ~FLOOR(x)~, ~ROUND(x)~,
+  ~MAX(a, b)~, ~MIN(a, b)~, ~ABS(x)~, ~ODD(x)~ and ~EVEN(x)~.
+
+Division and modulo by zero, ~LOG2~ of a non-positive value, an
+undefined name, a function called with the wrong number of arguments
+and an expression that cannot be parsed are reported as errors.
+Integral results print without a fractional part; other results print
+six fractional digits.  Macro expansion depth is limited to 16 levels.
+
+** Repeat Directives
+~`for~ repeats a region of source:
+~`for (variable = init; condition; step) ... `endfor~.  The variable
+is assigned before the first iteration, the condition is checked before
+every iteration and the step is applied after it.  The step may be
+~++~, ~--~, ~+= expression~, ~-= expression~ or ~= expression~.
+
+#+caption: `for builds parameterized signal groups
+#+begin_src verilog -n
+`let LANES = 4
+`let LAST  = `LANES - 1
+
+`for (i = 0; i <= `LAST; i += 1)
+  assign lane_sum_`i = din[`i*8 +: 8];
+`endfor
+#+end_src
+
+~`foreach~ iterates over a list of values:
+~`foreach variable (value, value, ...) ... `endfor~.  A value is a
+token sequence, so it may be a number or a symbolic name such as
+~byte~ or ~word~.  The body is replayed once per value and the
+variable is replaced textually, both as a bare identifier and as a backticked reference.  The
+loop variable keeps its last value after the loop.
+
+#+caption: `foreach over a value list
+#+begin_src verilog -n
+`foreach T (byte, word, dword)
+  assign port_`T::_valid = valid_`T;
+`endfor
+#+end_src
+
+~`while~ repeats while its condition is true:
+~`while (condition) ... `endwhile~.  The condition is re-evaluated
+before every iteration.
+
+#+caption: `while with a `let counter
+#+begin_src verilog -n
+`let n = 3
+`while (`n > 0)
+  localparam STAGE_`n = `n;
+  `let n = `n - 1
+`endwhile
+#+end_src
+
+~`for~ and ~`foreach~ share the ~`endfor~ terminator; ~`while~ ends
+with ~`endwhile~.  Loops can be nested and can contain conditionals;
+the collector counts nested openers, so an inner terminator never
+closes the outer loop.  A single loop may run at most 1,000,000
+iterations; exceeding the limit is an error.
+
+** Switch Directive
+~`switch (expression) ... `endswitch~ selects one group of source
+lines.  The body consists of ~`case~ labels, an optional ~`default~
+label and ~`breaksw~ separators.  A ~`case~ label lists one or more
+comma-separated values and an optional colon.  The first matching
+~`case~ is selected; if none matches, the ~`default~ group is selected.
+Selected code continues through following items until a ~`breaksw~ is
+reached, so consecutive labels share one group.  ~`breaksw~ outside a
+switch is an error.  Label expressions are evaluated with the current
+variables.
+
+#+caption: `switch selects an implementation
+#+begin_src verilog -n
+`switch (`MODE)
+`case 0
+  assign dout = din;
+`breaksw
+`case 1, 2
+  assign dout = din >> 1;
+`breaksw
+`default
+  assign dout = '0;
+`breaksw
+`endswitch
+#+end_src
+
+** Token Concatenation
+MetaHDL keeps the legacy ~::~ concatenation operator.  An unescaped
+~::~ between a token produced by a macro or variable expansion (or by
+an earlier paste) and the following token concatenates the two into one
+token; a plain ~pkg::name~ is left alone because ~pkg~ was not
+expanded.  ~\::~ is the escaped literal ~::~ and never concatenates.
+Adjacent text is also pasted when a macro expansion touches an
+identifier and the result is a single token.
+
+The double backtick ~``~ is the explicit lexer-boundary paste: it marks
+the end of one expanded token and the start of the next, pasting them
+into a single identifier.  This lets a prefix, a macro expansion and a
+suffix concatenate into one name, as in ~i_`A``_i~:
+
+#+caption: Lexer-boundary paste with ``
+#+begin_src verilog -n
+`define A 3
+
+assign i_`A``_i = 1;       // assign i_3_i = 1;
+#+end_src
+
+Here the prefix ~i_~ and the expansion of ~`A~ form ~i_3~, and ~``~
+ends that expanded token before the suffix ~_i~ starts, so the result
+is the single identifier ~i_3_i~.
+
+#+caption: Concatenating an expansion with `::
+#+begin_src verilog -n
+`let idx = 1
+
+output y_`idx::_out;                 // y_1_out
+assign y_`idx::_out = din[3:0];
+#+end_src
+
+** Limits and Diagnostics
+MetaHDL directives are recognized only at the beginning of a line; a
+~`name~ elsewhere in the line is a macro or variable expansion.  Loop
+and switch bodies are collected lexically, so a directive terminator
+inside a disabled ~`ifdef~ branch still counts as a terminator.
+Expansion depth is limited to 16 and each loop to 1,000,000
+iterations.  Malformed headers, missing terminators, unbalanced
+~`case~, ~`default~ or ~`breaksw~ tokens, and invalid expressions are
+reported with the source location of the directive.  A numeric literal
+with an invalid digit names both the digit and the literal as written,
+for example ~expected binary digit '7' in constant '3'b7'~ or
+~expected octal digit '8' in constant '4'o8'~ (the same holds for
+decimal and hexadecimal bases).
+
+* User Control
+:PROPERTIES:
+:ID:       abe43d11-89e0-4c42-8502-9d9c56580fd2
+:END:
+mhdl provides control syntax start with keyword ~metahdl~, which
+interfaces with and controls the runtime behavior of compiler.
+Designers' controls are passed to compiler via variable assignments
+embedded in RTL code, this variable settings are also preceded by
+keyword ~metahdl~.  Boolean variables inside compiler are set via ~+~
+or ~-~ preceded by variable name, where ~+~ means "enable" and ~-~
+means "disable".
+
+There are two special form of control syntax: ~exit~ syntax, and
+~message~ syntax.  The former is used to command compiler exit when
+the statement is encountered.  The latter is used to print messages on
+~stdout~.  They are usually used with preprocessor to guarantee
+correct configuration settings.  
+
+Working scope of all variables can be /Modular/ or /Effective/.
+Modular variables (MVAR) take effect on entire module and are used
+when parsing is finished.  Designers can set MVAR anywhere in source
+code and get the same effect.  If an MVAR is assigned multiple times,
+last assignment wins.  MVAR can have different values in different
+files, so file is the minimum granularity of MVAR.
+
+Effective variables (EVAR) take effect from the point the variable is
+assigned and are used /during/ parsing.  Designers can set different
+values for same EVAR in different sections of source code, and make
+compiler treat sections differently.  So the minimum granularity of
+EVAR is section divided by EVAR assignments.
+
+EVAR values are resolved at the construct each check applies to, not at
+the end of the module: ~clock~, ~reset~, ~relaxedfsm~ and
+~annotate_macro~ use the construct's own position, each ~`include~
+uses the ~include_mode~ value in effect at the directive, and
+~exitonwarning~ / ~exitonlintwarning~ use the construct that causes the
+diagnostic (the assignment for a width conflict, the last
+participating driver for a multi-driver lint) even when the message is
+reported on an earlier declaration.  An ~ff~ or ~fsm~ block inside a generate construct uses
+the generate construct's own source position, so a later ~metahdl~
+control does not apply retroactively to it.
+
+** Variable List
+Following is the complete list of all compiler variables can be assigned
+by user control syntax, variable type (boolean or string) and variable
+scope (MVAR or EVAR) are listed with variable name.  Every variable also
+accepts the bare keyword ~default~ (~metahdl var default;~), which
+restores its compiler default value.
+
+#+ATTR_LATEX: :environment longtable  :align |l|c|c|l|p{.45\textwidth}|
+#+caption: Compiler Control variables  \label{tab:com_ctrl} 
+|-------------------+-------+---------------+----------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Name              | Scope | Type          | Default        | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+|-------------------+-------+---------------+----------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| modname           | MVAR  | string        | Base file name | Set the generated module name. Often used with preprocessor to distinguish modules with different configurations.                                                                                                                                                                                                                                                                                                                                                        |
+| outfile           | MVAR  | string        | Base file name | Set the generated Synthesizable file base name (a file name without path components; absolute paths or path separators fail with ~mhdl::driver.outfile~). Often used with preprocessor to distinguish module definition files with different configurations.                                                                                                                                                                                   |
+| portchk           | MVAR  | boolean       | false          | Enable/Disable port validation for module.                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| hierachydepth     | MVAR  | postitive int | 300            | Maximum level of module instantiation.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| clock             | EVAR  | string        | clock          | Default clock name used for ~ff-endff~ and ~fsm-endfsm~                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| reset             | EVAR  | string        | reset_n        | Default reset name used for ~ff-endff~ and ~fsm-endfsm~                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| relaxedfsm        | EVAR  | boolean       | true           | Set severity of connectivity/reachability error checked in FSM. If it is true, relaxed FSM programming mode is enabled, all dead states or unreachable states are acceptable, compiler only reports warning when such states are encountered, and continues processing. if it is false, FSM programming is in strict mode, any dead state or unreachable state is considered to be fatal error, compiler will report error and stop processing if such state is checked. |
+| exitonwarning     | EVAR  | boolean       | false          | Set severity of /normal parsing warning/, such as width mismatch. If it is true, compiler exits on any warning.                                                                                                                                                                                                                                                                                                                                                          |
+| exitonlintwarning | EVAR  | boolean       | false          | Warning from port validation, multiple driver checking are categorized as lint warning. If this variable is set to true, compiler will exit on any lint warning.                                                                                                                                                                                                                                                                                                         |
+| include_mode      | EVAR  | enum          | inline         | Per include, from its source position on: keep ~`include~ directives in the generated code instead of inlining the included text. Values are ~inline~ (default) and ~preserve~.                                                                                                                                                                                                                                                                                        |
+|-------------------+-------+---------------+----------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+
+
+** Example
+demonstrates user control syntax with code configuration.
+
+- Line 1 enables port validation in this module.
+- Line 3 checks value of macro ~`WIDTH`, forces compilation exit upon
+  illegal values.
+- Line 16 and 17 alter module name and output file name according to
+  target device.
+- Any warning between 19 and 29 makes compiler exit.  To be more
+  specific, width mismatch between ~b_ff~ and ~b~ is considered to be
+  fatal error.
+- Different clock and reset names are used for different code sections. 
+
+#+begin_src verilog -n
+metahdl + portchk;
+
+`if WIDTH > 64
+metahdl ``width can not exceed 64!'';
+metahdl exit;
+`endif
+
+assign data[`WIDTH-1:0] = `WIDTH'd0;
+
+`ifdef FPGA
+ `define target fpga
+`else
+ `define target asic
+`endif
+
+metahdl modname = top_`target;
+metahdl outfile = top_`target;
+
+metahdl + exitonwarning;
+
+metahdl clock = clk_125M;
+metahdl reset = pclk_rst_n;
+
+ff;
+a_ff, a, 1'b0;
+b_ff[1:0], b, 1'b0;
+endff
+
+metahdl - exitonwarning;
+
+metahdl clock = clk_250M;
+metahdl reset = dclk_rst_n;
+
+ff;
+c_ff, c, 1'b0;
+d_ff, d, 1'b0;
+endff
+
+ff;
+e_ff, e, 1'b0;
+g_ff, g, 1'b0;
+endff
+#+end_src
+
+
+* Compiler Usage
+:PROPERTIES:
+:ID:       9daf9027-b8f6-452d-8c3e-0015e8ae6288
+:CUSTOM_ID: sec:compiler-usage
+:END:
+~mhdlc~ is the compiler executable.  It has two working modes:
+compiler mode translates MetaHDL sources to SystemVerilog or Verilog,
+and design-analysis mode hands the command line to the Python netlist
+analysis package.
+
+** Working Modes
+#+begin_example
+mhdlc [options] file [file ...]
+mhdlc design-analysis-mode [--python PATH] [args ...]
+#+end_example
+
+Compiler mode is the default.  It requires a MetaHDL base directory
+(~-mb~), compiles every ~.mhdl~ input and loads explicit ~.v~ / ~.sv~
+inputs as IP modules.  Design-analysis mode is selected by the literal
+first argument ~design-analysis-mode~; it replaces the process with
+~<python> -m slang_mhdlc_py~ and passes every remaining argument
+through.  Compiler-only type rules, including the unpacked
+struct/union warning and assignment restrictions, do not apply in
+design-analysis mode.
+
+** Compiler Mode
+The compiler mode command line is:
+
+#+begin_example
+mhdlc [options] file [file ...]
+#+end_example
+
+At least one input file or file list must be given, and ~-mb~ must be
+specified exactly once.  File names may be given directly or listed in
+a file passed with ~-f~; listed files are one per line, and blank
+lines and lines starting with ~#~ are ignored.  Inputs ending in
+~.mhdl~ are compiled; inputs ending in ~.v~ or ~.sv~ are parsed as IP
+and are available for instantiation.  Any other extension is an
+error.
+
+All input files of one invocation share a single preprocessing
+session, processed in command-line (and file-list) order: macros
+created with `` `define `` and MetaHDL variables created with
+`` `let `` in an earlier file remain visible in later files, exactly
+as with the legacy compiler, until redefined or removed with
+`` `undef ``.  A common definitions file can therefore be listed once
+before the files that use it; alternatively each file can include it
+with `` `include `` and guard the contents with `` `ifndef ``.
+
+Generated files are written under the ~-o~ directory (default the
+current directory), mirroring the source directory structure below
+~-mb~.  The output file name comes from the source file name or the
+~outfile~ control variable; the module name inside the generated file
+comes from the ~modname~ control variable or the file base name.  The
+~outfile~ value must be a file name without path components: an
+absolute path, a name containing ~/~ or ~\~, or the names ~.~ or ~..~
+fails compilation with ~mhdl::driver.outfile~ and writes no file outside
+the ~-o~ directory.  Comments and blank lines preceding a
+declaration or a consumed compiler command are preserved in the
+generated code at the construct's source position, even when the
+declaration itself is synthesized in the declaration section.  Comments
+embedded in a module instance's port connection list (before or after a
+connection, between the port name and its parentheses, inside the
+parentheses, or between connections) are also preserved.  The
+compiler exits with status 0 on success, 1 when an error, a fatal
+warning or ~metahdl exit~ stopped the run, and 2 for a command-line
+usage error.
+
+All messages the compiler prints for the user, including diagnostics, are
+written to standard output, so they can be redirected together with
+~mhdlc ... > log.txt~.  On an interactive terminal the severity label
+(~error~, ~warning~, ~note~) is colored.  When standard output is redirected
+to a file or piped to another program the colors are removed automatically,
+and the environment variable ~NO_COLOR~ turns them off as well.
+
+When a compilation produces many errors, ~--max-allowed-errors N~ stops it
+early: once more than ~N~ errors have been reported, no further file is
+parsed and the compiler exits with code 1 after printing
+~Fatal: Too many errors (M > N)~ as its last line, where ~M~ is the number
+of errors reported in this run: with ~--max-allowed-errors 5~ and 14 errors
+reported, the last line is ~Fatal: Too many errors (14 > 5)~.  Warnings are
+not counted, and the file in which the limit is crossed still reports all
+of its own errors.
+
+The recognized options are listed below.  Options are case sensitive;
+~-l~ and ~-L~ are different options.
+
+#+ATTR_LATEX: :environment longtable :align |l|l|p{.62\textwidth}|
+|----------------------+-------------+----------------------------------------------------------------------------------|
+| Option               | Argument    | Description                                                                      |
+|----------------------+-------------+----------------------------------------------------------------------------------|
+| ~-I~                 | directory   | Add one MetaHDL/SystemVerilog include search path.                                |
+| ~-mb~               | directory   | MetaHDL base directory; all subdirectories are searched. May be given only once.  |
+| ~-ib~               | directory   | IP base directory; all subdirectories are searched. May be repeated.              |
+| ~-D~                 | name[=value]| Define a preprocessor macro, as in GCC or VCS. Can be repeated.                   |
+| ~-f~                 | file        | Read additional input paths from a file list.                                     |
+| ~-o~                 | directory   | Output base directory (default: current directory).                              |
+| ~-l~                 | file        | Append the interface summary of loaded IP modules and the source file resolved for each instantiation to a log file. |
+| ~-C~                 |             | Copy every ~.v~ / ~.sv~ source touched by the compiler into the output tree.      |
+| ~-CL~                |             | Emit source line directives that map generated code back to the .mhdl source.           |
+| ~-L~                 |             | Do not emit source line directives; overrides ~-CL~.                                    |
+| ~-F~                 |             | Fast dependency resolving: the first matching module source wins.                 |
+| ~-E~                 |             | Accepted for compatibility; currently has no effect.                              |
+| ~-d~                 | phase       | Accepted for compatibility (~pp~, ~parse~, ~infer~, ~emit~); no effect.           |
+| ~-verilog~           |             | Generate Verilog-2001 instead of SystemVerilog.                                   |
+| ~--propagate-case-modifier~ |      | Keep ~unique~ / ~priority~ case modifiers in Verilog output (default).            |
+| ~--macro-case-modifier~ |          | Wrap ~unique~ / ~priority~ case statements in an ~ifdef USE_UNIQUE~ block.        |
+| ~--eliminate-case-modifier~ |      | Remove ~unique~ / ~priority~ case modifiers from Verilog output.                  |
+| ~--force-width-output~ |           | Attach an explicit range to every generated signal, even when the source omits it. |
+| ~--warn-width-mismatch~ |         | Report assignments whose right-hand side is wider than the selected left-hand side (~mhdl::infer.width-mismatch~). This is the compiler-mode default. |
+| ~--no-warn-width-mismatch~ |      | Disable the width-mismatch truncation warning.                                    |
+| ~--preserve-postpp-file~ |         | Write the post-preprocessed source as ~<source>.postpp~ next to the output.       |
+| ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
+| ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it from its source position on (see [[#macros-and-includes][Macros and Includes]]). |
+| ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
+| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and ~Fatal: Too many errors (M > N)~ is printed as the last line before the compiler exits, where ~M~ is the number of errors reported in this run. The default is ~-1~: every error is reported. |
+| ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
+| ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
+| ~--version~          |             | Print the compiler version, e.g. ~version 2.0 (slang 11.0.0)~.                     |
+| ~-h~                 |             | Print the usage message.                                                          |
+|----------------------+-------------+----------------------------------------------------------------------------------|
+
+The log file name may be attached to the option (~-lcompile.log~) or
+passed as the next argument.  Each loaded module appends a summary line
+~<module> <source> ports=<N> params=<N>~.  While a MetaHDL source is
+compiled, every instantiation statement it contains (including those
+nested in generate blocks) appends a line
+~instance <name> <source> <file>:<line>:<col>~, where ~<name>~ is the
+instantiated module or interface, ~<source>~ is the source file the
+compiler resolved for it (a ~.mhdl~, ~.sv~ or ~.v~ file in the usual
+resolution order, or the file that defines an already loaded module or
+interface) and the last field is the location of the instantiated name.
+~<source>~ is ~<unresolved>~ when no source or loaded definition
+matches the name; the matching ~mhdl::driver.missing-module~ or
+~mhdl::driver.ambiguous-module~ diagnostic explains why.  The
+preprocessor include path is built in a
+fixed order: the ~-I~
+directories in command-line order, then the ~-mb~ tree and every ~-ib~
+tree with all their subdirectories (sorted), then the directories in
+the ~METAHDL_SEARCH_PATH~ environment variable (space separated).
+Invalid directories in that variable produce a warning and are
+skipped.  The ~-env~ option displays the environment variables that
+the legacy compiler used; ~METAHDL_OUTPUT_PATH~ is reported but the
+output directory is selected by ~-o~.
+
+An assignment is context-determined: a right-hand side wider than the
+selected left-hand side silently truncates the value.  Compiler mode
+reports these truncations by default as warning
+~mhdl::infer.width-mismatch~, including when the left-hand side width
+comes from its select uses (~assign a[7:0] = 16'hdead;~) or a narrower
+selected slice (~assign w[0+:2] = 8'hff;~); a whole-net conflict with an
+explicitly declared net is already covered by the legacy
+~width-conflict~ warning.  ~--no-warn-width-mismatch~ disables the
+width-mismatch reports and ~--warn-width-mismatch~ restores them.
+Instances and concatenation targets are never reported: their widths
+are connection-checked or per-operand.
+
+With ~--annotate-macro 1~ every macro expansion that survives into the
+generated code is preceded by a block comment with the original call
+and its location: ~/*[file.mhdl:line] `MACRO(args) */~.  The call text
+is collapsed to a single line, nested expansions are attributed to the
+outermost call, and only the first token of an expansion carries the
+comment.  Annotations are off by default (~--annotate-macro 0~).
+
+The ~metahdl annotate_macro~ control variable refines the setting from
+inside the source: it is an EVAR, so each assignment applies from its
+own position to the rest of the file.  The command-line value is only
+the default for sections that no control precedes, which means a source
+can ~metahdl annotate_macro true;~ even when the compilation started
+with ~0~ (and turn it back off later):
+
+#+caption: Enabling annotations for one section
+#+begin_src verilog -n
+assign o = a[`MSB:`LSB];          // no comment with --annotate-macro 0
+metahdl annotate_macro true;
+assign p = a[`MSB:`LSB];          // /*[top.mhdl:3] `MSB */ ...
+metahdl annotate_macro false;
+assign q = a[`MSB:`LSB];          // plain again
+#+end_src
+
+The ~=~ in ~metahdl var = value;~ may be omitted (~metahdl annotate_macro
+true;~); ~metahdl + annotate_macro;~ and ~metahdl - annotate_macro;~
+are accepted as well.  The controls themselves never appear in the
+generated code.
+
+#+caption: Compiler mode examples
+#+begin_src shell -n
+# Compile one module from the rtl tree into build/
+mhdlc -mb rtl -o build rtl/top.mhdl
+
+# Compile a whole file list with IP libraries and macros
+mhdlc -mb rtl -ib ip -I include -D FPGA -o build -f files.lst
+
+# Generate Verilog-2001 with case modifiers removed
+mhdlc -mb rtl -o build -verilog --eliminate-case-modifier rtl/top.mhdl
+
+# Keep `line directives so tool messages point at the .mhdl source
+mhdlc -mb rtl -o build -CL rtl/top.mhdl
+#+end_src
+
+** Design Analysis Mode
+Design-analysis mode is a launcher for the Python package shipped with
+mhdlc.  The package builds a netlist once and answers repeated
+queries from an interactive shell or an NDJSON server.
+
+#+begin_example
+mhdlc design-analysis-mode [--python PATH] <python arguments ...>
+#+end_example
+
+The ~--python~ option selects the interpreter.  Without it, the
+~SLANG_MHDLC_PYTHON~ environment variable is used, and when that is
+unset the launcher uses ~python3~.  The launcher executes
+
+#+begin_example
+<python> -m slang_mhdlc_py <python arguments ...>
+#+end_example
+
+and its exit status is the exit status of the Python process; a
+failure to start the interpreter exits with status 127.  The Python
+arguments are the package's own command line:
+
+#+ATTR_LATEX: :environment longtable :align |l|p{.68\textwidth}|
+|-------------------+--------------------------------------------------------------------------------|
+| Argument          | Description                                                                    |
+|-------------------+--------------------------------------------------------------------------------|
+| compile arguments | SystemVerilog files and slang driver options (file lists, ~+define~, ~+incdir+~, ~-j~ / ~--threads~, ...). |
+| ~--interactive~   | After the build, open a local REPL over the design session.                    |
+| ~--plain~         | Use the plain Python REPL instead of IPython.                                  |
+| ~--history~ file  | Readline history file for the interactive shell.                               |
+| ~--server~        | Serve queries over an NDJSON socket instead of a REPL.                         |
+| ~--socket~ path   | Unix socket path for ~--server~ or ~--attach~.                                 |
+| ~--listen~ host:port | Additionally listen on a TCP address.                                       |
+| ~--allow-eval~    | Allow arbitrary evaluation requests on the server.                             |
+| ~--attach~ path   | Attach to a running server, interactively or for one method call.              |
+| ~--load-netlist~ file | Load a serialized netlist instead of rebuilding from source.                |
+| ~--black-box~ name | Treat the module as a black box. Can be repeated.                             |
+| ~--no-resolve-assign-bits~ | Disable assign-bit resolution in the netlist.                          |
+| ~--no-prop-cuts-across-ports~ | Disable propagation cuts across ports.                              |
+| ~--expand-operations~ | Expand operations into primitive nodes.                                     |
+|-------------------+--------------------------------------------------------------------------------|
+
+#+caption: Design-analysis mode examples
+#+begin_src shell -n
+# Build a design and open an interactive REPL
+mhdlc design-analysis-mode -f files.lst --interactive
+
+# Run the NDJSON server on a Unix socket
+mhdlc design-analysis-mode top.sv --server --socket /tmp/netlist.sock
+
+# Call one method on the running server
+mhdlc design-analysis-mode --attach /tmp/netlist.sock status
+#+end_src
+
+** For VPerl Designers
+:PROPERTIES:
+:ID:       53a9a0e1-9bc3-4db3-9b87-a9f2d556c12e
+:END:
+
+1. ~&Depend~ is no longer needed since automatically resolves
+   dependency.
+
+2. ~vpmake -depend~ is not needed anymore, just give top level file and
+   search path.
+
+3. All ~&Force~ should be converted to standard declarations, including
+   2D array.
+
+4. ~&ConnRule~ and ~&Connect~ should be converted according to port
+   connect syntax.
+
+5. ~&Instance~ should be converted to instantiation syntax.
+
+6. ~c-sky vperl_off~ and ~c-sky vperl_on~ should be converted to
+   ~rawcode~ and ~endrawcode~.
+
+7. File extension is ~.mhdl~, not ~.vp~ .
+
+
+* Known Limitations
+:PROPERTIES:
+:CUSTOM_ID: sec:known-limitations
+:END:
+The constructs below are outside the current support envelope.  Each
+item states whether the compiler rejects it with a diagnostic or lets
+it pass through without the usual inference and validation guarantees.
+
+** Port and Interface Inference
+- Ordered port connections are supported when the connection list starts
+  with a non-identifier expression or a parenthesized actual, for example
+  ~moda u ((a), (b), (out))~ or ~moda u (1'b0, a, b)~.  MetaHDL still
+  treats a leading bare identifier as the legacy same-name connection
+  item (~port~ means ~.port(port)~), so a list such as
+  ~moda u (a, b, out)~ is not interpreted positionally and reports
+  ~mhdl::infer.unknown-port~ for each name that is not a port of the
+  child module.  Similarly, an identifier-led expression such as a
+  select ~a[0]~ or ~a + b~ cannot start ordered mode and fails to parse
+  (~ExpectedToken~); parenthesize the first actual or start with a
+  literal, a concatenation, a parenthesized expression, or an expression
+  whose first token is not an identifier (for example ~!a~ or ~-a~).
+  Once ordered mode has started, later bare identifiers
+  (~moda u (1'b0, a, b)~) are positional actuals.
+- Instance arrays support only explicit named ~.port(actual)~ or
+  ~.port()~ connections.  Ordered, implicit named ~.name~ and wildcard
+  ~.*~ forms (as well as MetaHDL rules and dotless or bare items) are
+  rejected with ~mhdl::lower.instance-array~ because element expansion
+  would be required; expand the array into scalar instances or spell
+  every connection explicitly.
+- An interface connection accepts a declared interface instance or
+  explicit interface port name, or an array element selected by bit
+  indices such as ~.bus(bus[k])~ or ~.bus(bus[k][j])~.  Any other
+  compound actual (for example ~.bus(bus[k].req)~ or a part-select
+  ~.bus(bus[k][3:0])~) is rejected with
+  ~mhdl::infer.unresolved-interface~ ("requires an interface instance
+  name or array element").  An indexed actual must select an element
+  of an instance declared with an array dimension or of an arrayed
+  explicit interface port; indexing a scalar instance or port reports
+  ~mhdl::infer.interface-array-unresolved~ or
+  ~mhdl::infer.interface-port-conflict~, and an element connection to
+  a child arrayed interface port is rejected with
+  ~mhdl::infer.interface-port-conflict~.  Element indices are
+  bounds-checked when they fold to constants or to constant iteration
+  values of enclosing generate loops whose bounds fold; an
+  out-of-range index such as ~.bus(bus[4])~ on ~bus[3:0]~ reports
+  ~mhdl::infer.interface-array-out-of-bounds~ ("interface array 'bus'
+  connection 'bus [ 4 ]' uses index 4, which is out of bounds for
+  declared range [3:0] (dimension 1 allows 0 to 3)"), while an index
+  that stays symbolic is not bounds-checked at compile time.
+- A genuinely unconnected interface port (for example a child interface
+  port not matched by ~.*~) stays unconnected instead of inferring an
+  enclosing interface port.  An unmatched interface port under ~.*~
+  reports warning ~mhdl::infer.unconnected-interface-port~; lowering
+  emits an empty ~.port()~ connection, which downstream SystemVerilog
+  elaboration rejects (~InterfacePortNotConnected~ or an equivalent
+  Verilator connection error).
+- Interface array dimensions must fold to constants for shape
+  validation: on a child module's interface port after substituting the
+  instance parameter overrides, on an explicit ~.mhdl~ interface port
+  declaration (which may use a module parameter and keeps its source
+  expression in generated SystemVerilog), and on an explicit arrayed
+  interface instance declaration.  A dimension that does not fold in
+  the module parameter context, or a child dimension/parameter default
+  that references only a package localparam, is rejected with
+  ~mhdl::infer.interface-array-unresolved~ instead of being propagated
+  symbolically.  An instance override that references a parent module
+  parameter does not fold even when that parameter has a default:
+  ~parameter CNT = 4; bus_if bus[CNT-1:0](); if_array_ip #(.N(CNT)) u
+  (.bus(bus));~ reports "interface port 'bus' of module 'if_array_ip'
+  requires the array dimension 'N-1:0', but it does not fold to
+  constants after substituting the instance parameters"; use a literal
+  or constant expression such as ~#(.N(4))~.  Package localparams in a
+  child port dimension (with ~import pkg::*;~) or in a parameter
+  default likewise fail to fold and report the same diagnostic.
+- Interface type and modport validation requires the interface
+  definition to be reachable through the normal module lookup (for
+  example from an ~-ib~ root or a loaded dependency).  If an explicit
+  ~.mhdl~ interface port names an unknown interface
+  (~missing_if.slave_mp bus;~), the declaration is accepted without a
+  diagnostic and accesses through it are not validated.  Declaring an
+  interface instance of an unknown type (~missing_if bus();~) fails
+  with ~mhdl::driver.missing-module~ ("cannot find MetaHDL or
+  SystemVerilog source for module 'missing_if'").  Connecting a known
+  interface instance or explicit port to a child port with a different
+  type reports ~mhdl::infer.interface-type-mismatch~, and a child port
+  whose interface definition or modport cannot be resolved reports
+  ~mhdl::infer.modport-mismatch~.
+- An interface port must name its interface type and modport explicitly
+  in the source module; the type is never inferred from how the port is
+  connected.  The supported form in ~.mhdl~ is the non-ANSI interface
+  port declaration ~iface.modport name;~ (optional unpacked dimensions
+  are allowed, for example ~bus_if.slave_mp bus[7:0]~).  Without a
+  modport, ~iface name;~ is classified as an interface instance
+  declaration ~iface name();~ rather than a port.  Wrapping the
+  interface type in a variable port such as ~input bus_if bus;~ is not
+  recognized and reports ~mhdl::infer.unknown-type~; if that signal is
+  also connected to an interface port, the connection reports
+  ~mhdl::infer.unresolved-interface~ ("... is connected to 'bus', which
+  is declared as a signal; declare `bus_if bus();` instead").
+- An interface instance declared inside a generate block with the
+  parenthesized form (~iface inst();~) is a plain SystemVerilog
+  instantiation: it is emitted once, verbatim, inside the block, it
+  does not create an enclosure interface port, and its type, modport
+  and array dimension are not checked.  Its name and interface type
+  stay visible inside the block, so sibling interface-port connections
+  and member accesses resolve against it.  The ~-verilog~ output
+  rejects it with ~mhdl::verilog-unsupported~.  The parenless
+  declaration form (~iface inst;~) inside a generate block is rejected
+  with ~mhdl::infer.generate-unsupported~ (~interface instance~).
+  Declare interface instances at module scope to get validated
+  connections and upward propagation.
+- Interface member access (~bus.req~) resolves against the interface
+  definition.  A member absent from the definition is rejected with
+  ~mhdl::infer.interface-member-unknown~ ("interface 'access_if' has no
+  member 'unknown' (accessed through 'bus')"), whether accessed through
+  an explicit or inferred interface port or a declared interface
+  instance.  Writing a member that the modport of an explicit or
+  inferred interface port declares ~input~ is rejected with
+  ~mhdl::infer.interface-member-direction~, and a member not listed in
+  that modport is rejected with
+  ~mhdl::infer.interface-member-not-accessible~.  Access through a
+  declared interface instance is hierarchical and is not restricted by
+  modports (IEEE Std 1800-2017, 25.10).  Only one member level is
+  resolved: a deeper chain such as ~bus.frame.sub~ contributes no
+  width evidence and is not checked, and interfaces whose bodies the
+  header parser cannot model (no recorded signal table) skip the
+  member and direction checks.
+- An interface signal declared with an unpacked struct or union type
+  participates in typed inference and follows the unpacked assignment
+  rules: same-type whole-object copies are accepted, while packed-style
+  whole-object assignments (for example ~assign bus.sig = '0;~) and
+  packed selects (for example ~assign bus.sig[0] = 1'b0;~) are rejected
+  with ~mhdl::infer.unpacked-assignment~.  Accessing such an interface
+  signal emits warning ~mhdl::infer.unpacked-type~ ("unpacked
+  struct/union type ... is supported with packed-rule width inference;
+  use a packed struct/union type instead"); casts and assignment
+  patterns report ~mhdl::infer.unpacked-assignment~ or
+  ~mhdl::infer.m2-unsupported~ ("cast to unpacked type ... has no packed
+  layout; unpacked struct/union casts and assignment patterns are not
+  supported").  Declarator unpacked dimensions on an interface signal
+  are not recorded in the header signal table: selecting an element such
+  as ~bus.mem[0]~ is passed through; a read emits warning
+  ~mhdl::infer.m2-unsupported~ ("struct member access 'bus . mem [ 0 ]'
+  is not a simple member chain") and a write emits no diagnostic.
+- An explicit modport actual in an instance connection (for example
+  ~.try_port(t.sendmode)~) is rejected with
+  ~mhdl::infer.unresolved-interface~ ("interface port 'try_port' of
+  module 'try_ip' requires an interface instance name or array element,
+  got 't . sendmode'"); the actual must be an interface instance or port
+  name, or an array element.
+- An interface that declares its own ports (~interface name (input
+  ...);~) is instantiated with an empty connection list: the actual
+  connections are dropped from the generated source without a
+  diagnostic, producing ~name inst();~.
+- An undeclared net referenced by a plain ~assign~ or procedural
+  statement inside an emitted generate loop or branch is inferred like
+  a module-level one: a read becomes an input port, a write becomes an
+  output port, and a net that is both driven and read becomes an
+  internal ~logic~ declaration.  An active construct infers only the
+  selected branch and the constant loop iterations it emits; a pure
+  SystemVerilog construct infers every branch, so a name used only in
+  a statically unselected branch or a zero-trip loop body still
+  appears on the module.  A named generate-local signal (for example
+  ~nonport q_k;~ inside a loop) referenced after the block is rejected
+  with ~mhdl::infer.generate-cross-block-reference~ ("generated name
+  'q_k' is referenced outside its generate block; declare it at module
+  level or keep the reference inside the block").  Undeclared
+  instance-connection nets inside a loop are promoted to the enclosing
+  module when their width does not use the genvar (see
+  [[id:generate-constructs][Generate Constructs]]).
+
+The examples below use small child modules from the test fixtures:
+~moda~ has ports ~i1~, ~i2~ and ~o1~; ~if_ip~ has a
+~bus_if.slave_mp bus~ interface port; ~if_array_ip #(N)~ has an arrayed
+~bus_if.slave_mp bus[N-1:0]~ port; ~access_if~ declares modport
+~slave_mp~ with ~input req~ and ~output ack~ plus an unlisted ~spare~
+member; ~unpacked_if~ carries unpacked struct/union signals; ~vec_if~
+carries an unpacked array signal ~mem[3:0]~; ~ports_if~ declares its own
+input port ~clk~; and ~try_if~/~try_ip~ provide a modport actual.
+Assume each interface definition is visible through the normal module
+lookup unless an example states otherwise.
+
+*** Ordered port connections
+#+caption: Ordered connections with parenthesized actuals
+#+begin_src verilog -n
+input a, b;
+output y;
+
+moda u ((a), (b), (y));
+#+end_src
+
+Parenthesizing the first identifier selects ordered mode and generates
+~.i1((a))~, ~.i2((b))~ and ~.o1((y))~.  Starting with a literal, such as
+~moda u (1'b0, b, y)~, also selects ordered mode, after which bare
+identifiers are positional actuals.  An identifier-led expression such
+as ~moda u (a[0], b, y)~ fails to parse (~ExpectedToken~) because it
+does not match a legacy same-name item; parenthesize the first actual.
+
+#+caption: Ordered connections: leading bare identifier keeps legacy same-name meaning
+#+begin_src verilog -n
+input a, b;
+output y;
+
+moda u (a, b, y);       // error: mhdl::infer.unknown-port
+#+end_src
+
+The leading bare identifier is a legacy same-name connection item, so
+the instance is lowered as ~.a(a)~, ~.b(b)~, ~.y(y)~.  The compiler
+reports error "module 'moda' has no port 'a'" (and similarly for each
+actual that is not a port of ~moda~).  Ordered connections themselves
+are supported; only the leading bare identifier is ambiguous with the
+legacy form, so start the list with a parenthesized actual, a literal,
+or a non-identifier expression when port order differs from signal
+names.
+
+*** Instance arrays
+#+caption: Instance array with wildcard connection rejected
+#+begin_src verilog -n
+input i1, i2;
+output o1;
+
+moda u[1:0] (.*);       // error: mhdl::lower.instance-array
+#+end_src
+
+The compiler reports error "instance array 'u' uses non-explicit
+connection forms (rules, ordered, implicit named, wildcard, or omitted
+ports); expand it into scalar instances or use explicit .port(actual)
+connections" and writes no output.
+
+#+caption: Instance array with explicit named connections
+#+begin_src verilog -n
+input i1, i2;
+output o1;
+
+moda u[1:0] (.i1(i1), .i2(i2), .o1(o1));
+#+end_src
+
+The explicit form is accepted and the generated source preserves the
+array form ~moda u[1:0] (...)~ with the same connections.
+
+*** Interface compound actuals
+#+caption: Interface compound actual rejected
+#+begin_src verilog -n
+bus_if bus();
+
+if_ip u (.bus(bus.req)); // error: mhdl::infer.unresolved-interface
+#+end_src
+
+The compiler reports error "interface port 'bus' of module 'if_ip'
+requires an interface instance name or array element, got 'bus . req'".
+
+#+caption: Interface instance actual accepted
+#+begin_src verilog -n
+bus_if bus();
+
+if_ip u (.bus(bus));
+#+end_src
+
+An interface instance name or array element (for example
+~.bus(bus[k])~) is accepted; this example emits ~.bus(bus)~.
+
+#+caption: Out-of-bounds interface array element rejected
+#+begin_src verilog -n
+bus_if bus[3:0]();
+
+if_ip u (.bus(bus[4])); // error: mhdl::infer.interface-array-out-of-bounds
+#+end_src
+
+The compiler reports error "interface array 'bus' connection
+'bus [ 4 ]' uses index 4, which is out of bounds for declared range
+[3:0] (dimension 1 allows 0 to 3)".
+
+#+caption: Explicit modport actual rejected
+#+begin_src verilog -n
+try_if t();
+
+try_ip u (.try_port(t.sendmode)); // error: mhdl::infer.unresolved-interface
+#+end_src
+
+The compiler reports error "interface port 'try_port' of module
+'try_ip' requires an interface instance name or array element, got
+'t . sendmode'".
+
+*** Unconnected interface ports under wildcard
+#+caption: Wildcard leaves an interface port unconnected
+#+begin_src verilog -n
+if_ip u (.*); // warning: mhdl::infer.unconnected-interface-port
+#+end_src
+
+No local signal matches ~bus~, so the compiler reports warning
+"interface port 'bus' of module 'if_ip' is not connected by wildcard
+'.*' and stays unconnected; lowering emits '.port()', which downstream
+SystemVerilog elaboration rejects".  The generated instance contains an
+empty ~.bus()~ connection.
+
+#+caption: Wildcard connects a matching interface instance
+#+begin_src verilog -n
+bus_if bus();
+
+if_ip u (.*);
+#+end_src
+
+The local interface instance matches the port name, so the generated
+connection is ~.bus(bus)~ and no warning is emitted.
+
+*** Interface array dimension folding
+#+caption: Unfoldable interface array dimension on an instance
+#+begin_src verilog -n
+bus_if bus[DEPTH:0]();          // DEPTH is not a module parameter
+
+if_array_ip #(.N(4)) u (.bus(bus));
+// error: mhdl::infer.interface-array-unresolved
+#+end_src
+
+The compiler reports error "interface instance 'bus' has the unpacked
+array dimension 'DEPTH:0', which does not fold to constants in the
+module parameter context".
+
+#+caption: Unfoldable interface array dimension after parameter substitution
+#+begin_src verilog -n
+bus_if bus();
+
+if_array_ip #(.N(W)) u (.bus(bus)); // W has no constant value
+// error: mhdl::infer.interface-array-unresolved
+#+end_src
+
+When the child port dimension does not fold after substituting the
+instance parameters, the compiler reports error "interface port 'bus'
+of module 'if_array_ip' requires the array dimension 'N-1:0', but it
+does not fold to constants after substituting the instance parameters".
+
+#+caption: Foldable interface array dimension
+#+begin_src verilog -n
+parameter CNT = 4;
+
+bus_if bus[CNT-1:0]();
+
+if_array_ip #(.N(4)) u (.bus(bus));
+#+end_src
+
+~CNT-1:0~ folds to ~3:0~ for shape validation, matching the child's
+~N-1:0~ with ~N = 4~, and the generated declaration keeps the source
+expression ~bus_if bus[CNT-1:0]();~.  An explicit interface port with an
+unfoldable dimension such as ~DEPTH:0~ reports the same diagnostic with
+~interface port 'bus'~ in place of ~interface instance 'bus'~.
+
+#+caption: Parent-parameter override does not fold
+#+begin_src verilog -n
+parameter CNT = 4;
+
+bus_if bus[CNT-1:0]();
+
+if_array_ip #(.N(CNT)) u (.bus(bus));
+// error: mhdl::infer.interface-array-unresolved
+#+end_src
+
+The compiler reports error "interface port 'bus' of module
+'if_array_ip' requires the array dimension 'N-1:0', but it does not
+fold to constants after substituting the instance parameters".  The
+same code with ~#(.N(4))~ compiles and preserves ~bus[CNT-1:0]~ in the
+generated declaration.
+
+#+caption: Explicit interface port with module-parameter dimension
+#+begin_src verilog -n
+parameter N = 4;
+
+bus_if.slave_mp bus[N-1:0];
+
+if_array_ip #(.N(4)) u (.bus(bus));
+#+end_src
+
+The explicit port folds to ~3:0~ for shape validation; the generated
+declaration preserves the source dimension ~[N-1:0]~.
+
+*** Interface type resolution
+#+caption: Unresolved explicit interface type is accepted without validation
+#+begin_src verilog -n
+missing_if.slave_mp bus;
+
+assign bus.req = 1'b1; // no diagnostic: type and members are not validated
+#+end_src
+
+If the interface definition cannot be located through normal module
+lookup, the explicit interface port declaration is accepted without a
+diagnostic and member accesses through it are not validated.
+
+#+caption: Unknown interface instance declaration is rejected
+#+begin_src verilog -n
+missing_if bus(); // error: mhdl::driver.missing-module
+#+end_src
+
+The compiler reports error "cannot find MetaHDL or SystemVerilog source
+for module 'missing_if'".  A connection whose interface type differs
+from the child port reports ~mhdl::infer.interface-type-mismatch~; an
+unresolved child interface definition or modport reports
+~mhdl::infer.modport-mismatch~.
+
+*** Explicit interface port syntax
+#+caption: Explicit interface port accepted
+#+begin_src verilog -n
+bus_if.slave_mp bus;
+#+end_src
+
+The non-ANSI declaration ~iface.modport name;~ declares an explicit
+interface port; the generated module header and port declaration
+preserve ~bus_if.slave_mp bus~.
+
+#+caption: Variable port wrapping an interface type rejected
+#+begin_src verilog -n
+input bus_if bus; // error: mhdl::infer.unknown-type
+#+end_src
+
+The compiler reports error "declaration 'bus' uses unknown type
+'bus_if'; no module in the database defines it".  Without a modport,
+~bus_if bus;~ is treated as an interface instance declaration
+(~bus_if bus();~), not a port.
+
+*** Interface instances inside generate blocks
+#+caption: Parenless interface instance inside generate rejected
+#+begin_src verilog -n
+for (genvar k = 0; k < 2; k++) begin : g
+  bus_if bus;           // error: mhdl::infer.generate-unsupported
+end
+#+end_src
+
+With the interface definition reachable through normal lookup, the
+parenless declaration is rejected with error "MetaHDL 'interface
+instance' is not supported inside a generate region at this location;
+move it outside the generate construct or rewrite it as plain
+SystemVerilog" and diagnostic ~mhdl::infer.generate-unsupported~.
+The same label applies directly inside a bare
+~generate ... endgenerate~ region.
+
+#+caption: Module-scope interface instance connected inside generate
+#+begin_src verilog -n
+bus_if bus();
+
+for (genvar k = 0; k < 2; k++) begin : g
+  if_ip u_k (.bus(bus));
+end
+#+end_src
+
+Declaring the interface instance at module scope validates the
+connection and lets the generated instances share it.  The parenthesized
+form ~bus_if bus();~ placed inside the generate block is a plain
+SystemVerilog instantiation: it is emitted once, verbatim, inside the
+region, creates no enclosure interface port, and its type, modport and
+array dimension are not checked.  It still declares the name locally,
+so a sibling interface-port connection (~.bus(bus)~, ~.bus~ or ~.*~)
+and a member access (~bus.data~) resolve against that local instance.
+In ~-verilog~ mode the instantiation is rejected with
+~mhdl::verilog-unsupported~, like a module-level interface instance.
+
+*** Interface member direction and modport access
+#+caption: Unknown interface member rejected for ports and instances
+#+begin_src verilog -n
+access_if.slave_mp bus;
+output seen;
+
+assign seen = bus.unknown; // error: mhdl::infer.interface-member-unknown
+#+end_src
+
+The compiler reports error "interface 'access_if' has no member
+'unknown' (accessed through 'bus')".  The same error is emitted for a
+declared interface instance (~access_if bus();~).
+
+#+caption: Modport direction and access violations through an explicit interface port
+#+begin_src verilog -n
+access_if.slave_mp bus;
+
+assign bus.req = req_in;  // error: mhdl::infer.interface-member-direction
+assign seen = bus.spare;  // error: mhdl::infer.interface-member-not-accessible
+#+end_src
+
+The compiler reports error "write to interface member 'bus.req' is not
+allowed: modport 'slave_mp' declares it as input" and error "member
+'bus.spare' is not accessible through modport 'slave_mp' of interface
+'access_if'".
+
+#+caption: Allowed modport accesses through an explicit interface port
+#+begin_src verilog -n
+access_if.slave_mp bus;
+
+assign seen = bus.req;
+assign bus.ack = ack_drv;
+#+end_src
+
+Reading the modport input ~req~ and writing the modport output ~ack~ are
+accepted.  A declared interface instance ~access_if bus();~ accesses
+members hierarchically and is not restricted by modports (IEEE Std
+1800-2017, 25.10); both ~assign bus.req = req_in;~ and
+~assign seen = bus.spare;~ compile.
+
+*** Unpacked interface signals
+#+caption: Packed-style assignment and select on unpacked interface signal rejected
+#+begin_src verilog -n
+unpacked_if bus();
+
+assign bus.sig = '0;        // error: mhdl::infer.unpacked-assignment
+assign bus.sig[0] = 1'b0; // error: mhdl::infer.unpacked-assignment
+#+end_src
+
+The compiler reports error "unpacked struct/union 'bus.sig' has no
+packed layout; assign a value of the same unpacked type or assign
+individual members instead" for the whole-object assignment, and error
+"unpacked struct/union 'bus.sig' has no packed layout; packed select on
+an unpacked type is not allowed" for the select.
+
+#+caption: Same-type unpacked interface signal copy accepted
+#+begin_src verilog -n
+unpacked_if bus();
+
+assign bus.sig = bus.sig_alias;
+#+end_src
+
+The copy compiles with the ~mhdl::infer.unpacked-type~ warning because
+both signals share the same unpacked type.
+
+#+caption: Unpacked array interface signal element passed through
+#+begin_src verilog -n
+vec_if bus();
+
+assign y = bus.mem[0];   // warning: mhdl::infer.m2-unsupported
+assign bus.mem[0] = d;   // emitted as-is, no diagnostic
+#+end_src
+
+Because the declarator unpacked dimension of ~mem~ is not recorded in the
+interface signal table, the read emits warning "struct member access
+'bus . mem [ 0 ]' is not a simple member chain" and the write is passed
+through without validation.
+
+*** Interface instances with own ports
+#+caption: Interface instance connections dropped silently
+#+begin_src verilog -n
+input clk;
+output y;
+
+ports_if inst (.clk(clk));
+assign y = inst.q;
+#+end_src
+
+The generated source contains ~ports_if inst();~: the ~.clk(clk)~
+connection is dropped without a diagnostic.  An interface that declares
+its own ports (~interface name (input ...);~) is always instantiated
+with an empty connection list.
+
+*** Undeclared nets inside generate loops
+#+caption: Undeclared net assigned inside a generate loop
+#+begin_src verilog -n
+output y;
+
+for (genvar k = 0; k < 2; k++) begin : g
+  assign x = 1'b0;
+end
+assign y = x;
+#+end_src
+
+The write to ~x~ inside the loop is counted once per iteration, so the
+compiler warns ~net 'x' has 2 drivers~, and the module-level read
+infers ~x~ as an internal ~logic x;~ declaration.  Within the emitted
+construct, a name used only as a read becomes an input port and one
+that is only written becomes an output port; a zero-trip loop body of
+a pure construct keeps the names but contributes no driver, so it
+reports no repeated-driver warning.  A named generate-local signal
+(for example ~nonport q_k;~ inside the loop) referenced after the
+block is rejected with
+~mhdl::infer.generate-cross-block-reference~ ("generated name 'q_k' is
+referenced outside its generate block; declare it at module level or
+keep the reference inside the block").
+
+** Generate Constructs
+- In a generate construct that contains a MetaHDL member, an ~if~
+  condition, ~case~ selector or item, loop start, stop condition or
+  step that evaluates to an unknown value is rejected with
+  ~mhdl::infer.generate-bounds-unresolved~.  The
+  message prints the construct kind, the genvar name for loops, the
+  category, the offending source expression and the evaluated width
+  text (or ~unknown~ when no value is available), so the failing
+  construct can be located without opening the source at the
+  reported offset (see
+  [[id:generate-constructs][Generate Constructs]]).  A pure
+  SystemVerilog construct is never planned, so its condition or bound
+  is emitted as written without this diagnostic.
+- MetaHDL members that lowering cannot synthesize inside a generate
+  construct are rejected with ~mhdl::infer.generate-unsupported~.  The
+  rejected members are ~rawcode~, ~metahdl~ control/message/exit/parse
+  statements, port declarations (including ~force input~ and
+  ~force output~), interface instance declarations (~iface inst;~,
+  labelled ~interface instance~), MetaHDL-only instance forms written
+  directly in a bare ~generate ... endgenerate~ region (an omitted
+  instance name or connection list, dotless ~port(expr)~ or bare
+  ~port~ items, connection rules and ~moda u;~), and ~ff~, ~fsm~,
+  ~fsm_nc~ or ~nonport~ blocks directly inside a bare
+  ~generate ... endgenerate~ region.  ~ff~, ~fsm~ and ~nonport~
+  members inside constant ~for~ loops and ~if~/~case~ branches remain
+  supported.  The message quotes only the member lowering cannot
+  synthesize at its source location and tells the user to move it
+  outside the generate construct or rewrite it as plain SystemVerilog;
+  a construct whose condition or loop bound cannot be resolved is
+  reported with ~mhdl::infer.generate-bounds-unresolved~, and
+  ~generate-unsupported~ names only members lowering cannot synthesize
+  in context (a plain SystemVerilog instance in an unplanned loop is
+  not blamed).
+- A pure SystemVerilog generate construct keeps its ports from every
+  branch.  A port referenced only in a statically unselected constant
+  branch or in a zero-trip loop body still appears on the module,
+  because the construct is emitted verbatim and downstream tools
+  resolve names in every emitted branch.  Sibling ~if~/~case~ branches
+  are mutually exclusive for driver counting, drivers only in
+  statically unselected constant branches or zero-trip loop bodies are
+  not counted, and a loop with a symbolic or unresolved bound
+  contributes no repeated drivers (see
+  [[id:generate-constructs][Generate Constructs]]).
+- In ~-verilog~ output, a plain SystemVerilog instance in a bare
+  ~generate ... endgenerate~ region is printed verbatim without
+  shape-checking SystemVerilog-only connection forms (~.*~ and
+  implicit named ~.port~).  ~-verilog~ accepts plain module instances
+  in a bare region and rejects interface instantiations there with
+  ~mhdl::verilog-unsupported~, like module-level interface instances.
+
+** Multiple-Driver Bit Ranges
+- Bit-range overlap is computed for constant bit selects and simple
+  packed ranges on a named lvalue.  Whole-net writes, runtime indices,
+  genvar-indexed selects, indexed part-selects (~+:~/~-:~),
+  multi-dimensional selects, member writes and other unsupported
+  selector forms are conservatively treated as whole-net coverage and
+  therefore overlap every other driver of the net.
+
+*** Bit-range overlap examples
+#+caption: Overlapping bit-range drivers
+#+begin_src verilog -n
+output [7:0] lane_en;
+
+assign lane_en[3:2] = 2'b01;
+assign lane_en[4:3] = 2'b10; // warning: mhdl::infer.multi-driver
+#+end_src
+
+The two ranges overlap at bit 3.  The compiler reports warning "net
+'lane_en' has 2 drivers".
+
+#+caption: Disjoint bit-range drivers
+#+begin_src verilog -n
+output [7:0] lane_en;
+
+assign lane_en[3:2] = 2'b01;
+assign lane_en[1:0] = 2'b10;
+#+end_src
+
+Disjoint constant ranges compile with no warning.
+
+#+caption: Whole-net and runtime-index drivers overlap every bit
+#+begin_src verilog -n
+input [7:0] d;
+input [2:0] idx;
+
+output [7:0] whole;
+output [7:0] dyn;
+
+assign whole = d;
+assign whole[0] = 1'b1;   // warning: net 'whole' has 2 drivers
+
+assign dyn[idx] = d[0];
+assign dyn[0] = d[1];     // warning: net 'dyn' has 2 drivers
+#+end_src
+
+Both unsupported forms are treated as whole-net coverage, so each
+reports ~mhdl::infer.multi-driver~ even though the second write looks
+like a single bit.
+
+** Typed Nets
+- A typed internal signal driven continuously (by ~assign~ or through an
+  instance output or ~inout~) is emitted as ~wire <type>~, so it can be
+  connected to an instance ~inout~ port.  A typed internal signal driven
+  only procedurally stays a variable.  Driving the same typed internal
+  signal both procedurally and continuously has no single valid
+  declaration form and is rejected with ~mhdl::infer.mixed-driver~.  An
+  explicitly typed top-level ~inout~ port is supported and emitted as
+  ~inout wire <type>~.
+- A typed array element connection accepts only a complete element: a
+  chain of single bit selects covering every declared packed and unpacked
+  dimension.  Partial or range selects, member selects, selects on a
+  scalar typed net, and chains with too few or too many selectors are
+  rejected with ~mhdl::infer.type-mismatch~.
+
+*** Typed internal nets and inout connections
+#+caption: Typed internal net connected to an instance inout
+#+begin_src verilog -n
+typedef struct packed { logic [7:0] lo; logic [7:0] hi; } io_pair_t;
+
+io_pair_t bus;
+typed_io_ip u (.bus(bus));
+#+end_src
+
+Here ~typed_io_ip~ declares ~inout io_pair_t bus~.  Because ~bus~ is
+driven continuously by the instance connection, the generated
+declaration is ~wire io_pair_t bus;~, which is a valid net connected to
+an ~inout~ port.
+
+#+caption: Typed top-level inout port
+#+begin_src verilog -n
+typedef struct packed { logic [7:0] lo; logic [7:0] hi; } io_pair_t;
+
+inout io_pair_t pad;
+assign pad.lo = 8'h00;
+#+end_src
+
+An explicitly typed top-level ~inout~ port is emitted as
+~inout wire io_pair_t pad;~.
+
+#+caption: Typed signal driven both procedurally and continuously
+#+begin_src verilog -n
+typedef struct packed { logic [7:0] lo; logic [7:0] hi; } io_pair_t;
+
+input logic clk;
+input [15:0] i;
+output [15:0] o;
+
+io_pair_t v;
+always_ff @(posedge clk) v <= i;
+assign v = i;                 // error: mhdl::infer.mixed-driver
+assign o = v;
+#+end_src
+
+The compiler reports error "typed signal 'v' is driven both
+procedurally and continuously; it cannot be declared as a net or a
+variable" together with a multi-driver warning for ~v~.
+
+** Output Modes
+- The Verilog-2001 output cannot represent interface ports.  A module
+  with interface ports fails compilation in that mode with
+  ~mhdl::verilog-unsupported~; use the SystemVerilog output instead.
+- Typed declarations, including unpacked struct and union typedefs and
+  ports, are rejected in Verilog-2001 mode by the existing
+  typed-declaration guard with ~mhdl::verilog-unsupported~ and no
+  output is produced; use the SystemVerilog output instead.
+
+*** Verilog-2001 interface and typed declarations
+#+caption: Interface connection in Verilog-2001 mode
+#+begin_src verilog -n
+bus_if bus();
+
+if_ip u (.bus(bus)); // error: mhdl::verilog-unsupported
+#+end_src
+
+With ~-verilog~, the compiler reports error "interface instance 'bus'
+of 'bus_if' is not supported in Verilog-2001; use SystemVerilog" and
+writes no output.  An explicit interface port connection reports error
+"interface connection 'if_ip.bus' cannot be represented in
+Verilog-2001" with the same code.
+
+#+caption: Typed declaration in Verilog-2001 mode
+#+begin_src verilog -n
+typedef struct packed { logic [7:0] lo; logic [7:0] hi; } pair_t;
+
+input pair_t i;         // error in -verilog mode: mhdl::verilog-unsupported
+output pair_t o;
+
+assign o = i;
+#+end_src
+
+With ~-verilog~, the compiler reports error "struct/union/enum/named
+type 'pair_t' is not supported in Verilog-2001; use SystemVerilog" and
+writes no output.
+
+The supported rewrite is to run the same sources in the default
+SystemVerilog output mode (omit ~-verilog~), which accepts both
+interface and typed declarations.
+
+** Data and Type Declarations
+- An unqualified enumeration label used in an expression (for example
+  ~if (state == GREEN)~) is treated as a net and promoted to an input
+  port, so the generated module shadows the enum literal and a
+  downstream compiler reports a ~Redefinition~ warning.  Use a cast or
+  a qualified label instead.
+- Unpacked struct and union declarations, ports, aliases and nested
+  layouts are accepted with the warning ~mhdl::infer.unpacked-type~;
+  width inference follows the packed rules.  Same-type whole-object
+  copies are allowed.  Because the type has no packed layout,
+  packed-style whole-object assignments, compound and increment
+  operators, and packed selects are rejected with
+  ~mhdl::infer.unpacked-assignment~; casts and typed assignment
+  patterns report ~mhdl::infer.unpacked-assignment~ for a direct
+  unpacked type or ~mhdl::infer.m2-unsupported~ ("cast to unpacked
+  type ... has no packed layout; unpacked struct/union casts and
+  assignment patterns are not supported") through an alias, package or
+  inline type.  Packed dimensions on an unpacked type are rejected with
+  ~mhdl::infer.unsupported-decl-width~.  Use a packed struct or union
+  when the value must be treated as one bit vector.
+- A packed union nested inside a packed structure is rejected by the
+  parser (~ExpectedDeclarator~); standalone packed unions are
+  supported.
+- A data type parameter (~parameter type T = ...~) used on the
+  ~.mhdl~ module's own ports is rejected with
+  ~mhdl::infer.unknown-type~; parameterized port types remain
+  available inside imported SystemVerilog modules.
+- An unpacked multidimensional array whose shape depends on a loop
+  variable cannot be inferred and is rejected with
+  ~mhdl::infer.mda-shape-unresolved~; constant-index arrays, slicing
+  and part-select addressing are supported.
+
+** Processes
+- An ~always_ff~ process with several event controls is emitted
+  as-is, and the generated SystemVerilog violates IEEE Std 1800-2017
+  9.2.2.4; a downstream compiler reports ~AlwaysFFEventControl~.  A
+  plain ~always~ process with the same sensitivity list is accepted.
+
+#+caption: always_ff with several event controls emitted as-is
+#+begin_src verilog -n
+input clk;
+input [7:0] din;
+output logic [7:0] result;
+
+always_ff begin
+  @(posedge clk) result <= din;
+  @(posedge clk) result <= result + din;
+end
+#+end_src
+
+The generated SystemVerilog is emitted verbatim; replace ~always_ff~
+with ~always~ when the process needs several event controls.
+
+** Compiler Commands
+- Compiler commands belong at the compilation-unit level or among the
+  members of a module.  Inside a generate construct an activated body
+  rejects them with ~mhdl::infer.generate-unsupported~, but a branch
+  whose body contains only plain SystemVerilog and ~rawcode~ members
+  stays pass-through and copies the command into the generated source
+  verbatim instead of running it.  Keep ~metahdl~ commands outside
+  generate constructs.
+
+#+caption: Compiler command copied verbatim by a pass-through generate branch
+#+begin_src verilog -n
+if (1) begin : g
+  assign y = a;
+  metahdl message "leak";
+end
+#+end_src
+
+The branch stays pass-through, so the generated source still contains
+~metahdl message "leak";~ and the command is not executed.  An active
+branch containing ~nonport~ or ~metahdl message~ reports
+~mhdl::infer.generate-unsupported~ ("MetaHDL '...' is not supported
+inside a generate region at this location").
+
+** Predefined Macros and Pragmas
+- The predefined ~SYNTHESIS~, ~SYSTEMVERILOG~ and ~VERILOG_*~ macros
+  are not defined.  Conditionals such as ~`ifdef SYNTHESIS~ therefore
+  take the else branch with no diagnostic; define the macro with ~-D~
+  when the source depends on it.
+- A synthesis pragma attached to a parameter declaration is not
+  preserved with the declaration.  The inline block-comment form (for
+  example ~parameter [2:0] /* synopsys enum colors */ RED = ...~) is
+  dropped from the generated source; the line-comment form
+  (~// synopsys enum colors~) is preserved only as a detached comment
+  emitted after the synthesized port declarations, not attached to the
+  parameter.  Pragma comments in statement or case-header position are
+  preserved.
+
+#+caption: Parameter pragma placement in generated source
+#+begin_src verilog -n
+// synopsys enum colors
+parameter [2:0] /* synopsys enum colors */
+  RED = 3'b000;
+
+always_comb begin
+  case (in) /* synopsys full_case parallel_case */
+    2'd0: out = 2'd2;
+  endcase
+end
+#+end_src
+
+The line comment survives after the port declarations and the case-header
+block comment stays attached; the block comment between the parameter
+type and ~RED~ is dropped.
+
+* Formal Syntax
+:PROPERTIES:
+:ID:       c1506cb5-e57b-4141-99e0-7126132bca5d
+:END:
+\input{formal_syntax.tex}
+
+
