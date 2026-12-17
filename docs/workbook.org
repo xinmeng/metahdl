@@ -1575,6 +1575,33 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     MISSING_DECL_UNUSED 与 MISSING_DECL_USED 之间随机变化（新旧编译器
     各重复 4 次，两种结果都出现过）。修复方向：把该视图改为 `std::string`。
     修复时各补定向测试，并重跑这两个 xdlh 模块与 sii2msi 确认。
+33. [ ] generate 内不支持 MetaHDL 的 ff/fsm 语句，其余非 MetaHDL 的
+    SystemVerilog 语法都要支持；x16_strip 回归中 4 个模块首错为
+    `mhdl::infer.generate-unsupported`（`MetaHDL 'instance' is not supported
+    inside a generate region ...`）。
+    根因（2026-12-17 分析完成；分析报告
+    `docs/plans/2026-12-17-x16-strip-generate-unsupported-analysis.md`）：
+    MetaHDL 模式下带连接列表或 `#(...)` 的例化一律解析成
+    `MetaHDLInstance`，使 generate 分支成为激活分支逐成员合成。3 个错误点
+    （`pex16_DWC_pcie_axi_dtim_ats_dmx.mhdl:189`、`_p_mx.mhdl:147`、
+    `_cpl_mx.mhdl:65`，对应 4 个顶层模块）的分支里还有 `function` 声明，
+    `memberLowerable` 对 `Kind::Subroutine` 恒报 `subroutine` gap，分支
+    不可 lower，随后 `walkGapScope` 按源码顺序把同一分支里所有带标签成员
+    （包括本来可 lower 的实例）都报成 `generate-unsupported`，于是先报出
+    `instance` 而不是 `function`。两个 arbiter（`staged_arbiter`、
+    `ordrb_staged_arbiter`）的真 gap 是未计划的 `for`（已有
+    `generate-bounds-unresolved`），`walkGapNode` 下钻分支同样错报
+    `instance`。540 个裁剪模块中 71 个在 generate 构造内有例化；3 个模块
+    的 generate 分支里有函数，另有 `axi_gm_core` 通过依赖；未实测的
+    49 个模块可能还有隐藏的 `generate-unsupported`。裸
+    `generate ... endgenerate` 区内的普通 SV 例化也被拒绝（无推断 entry），
+    唯一一处扫描命中的是 `pex16_radm_formation_queue` 的模块级裸 `if`
+    构造。
+    用户决定（2026-12-17）：generate 内不支持 ff-endff、fsm-endfsm 这类
+    MetaHDL 语句，其余非 MetaHDL 语法都要支持；已确认常量 for 循环和
+    if/case 分支内已支持的 ff/fsm、nonport 保持不变，只有裸 generate 区内
+    的 ff/fsm 仍拒绝。
+    修复计划：`docs/plans/2026-12-17-generate-plain-sv-members.md`（见下）。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
