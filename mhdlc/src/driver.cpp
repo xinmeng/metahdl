@@ -1048,7 +1048,8 @@ int Compiler::run() {
   // Printed last so that the user sees why the compiler stopped.
   if (errorLimitExceeded_) {
     screenWriteColored("\x1b[1;38;5;198m", "Fatal", screenColorsEnabled());
-    screenPrintf(": Too many errors (%d)\n", opt_.maxAllowedErrors);
+    screenPrintf(": Too many errors (%zu > %d)\n", reportedErrors_,
+                 opt_.maxAllowedErrors);
   }
 
   if (exitRequested_ || hadError_ || fatalWarning_)

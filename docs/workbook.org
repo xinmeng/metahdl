@@ -1715,6 +1715,30 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     真实宽度缺陷（剥离掉声明后无法推断）还是新遍历对未声明 net 的
     fail-closed 过严（例如循环变量为运行时变量而非 genvar 时不应推断形状），
     再定修复或记为已知限制。
+36. [X] `--max-allowed-errors` 的 `Fatal: Too many errors (N)` 格式改为
+    `Fatal: Too many errors (real_error_cnt > N)`：括号里同时给出本次调用
+    实际报告的错误数（`reportedErrors_`）与允许的上限 N，例如上限 5、实际
+    14 时输出 `Fatal: Too many errors (14 > 5)`。用户要求（2026-12-17）。
+    涉及 `driver.cpp` 的最终打印、`options.cpp` 的 `-h` 说明、用户手册与
+    `e2e-basic` 脚本的断言（limit_5/limit_two/limit_ctl/limit_missing/
+    limit_amb/limit_accum/limit_hdr/limit_loaded/limit_stats 及 stdout 变体）。
+    已完成（2026-12-17）：`driver.cpp` 最终打印改为
+    `: Too many errors (%zu > %d)`，打印 `reportedErrors_` 与
+    `opt_.maxAllowedErrors`，例如上限 5、实际 14 时最后一行为
+    `Fatal: Too many errors (14 > 5)`；`options.cpp` 的 `-h` 说明与用户
+    手册段落、选项表同步改为 `Fatal: Too many errors (M > N)`（M 为本次
+    调用报告的错误数）。`e2e-basic/run_test.sh` 的 `--max-allowed-errors`
+    块更新 12 个场景/14 处断言（含 stdout 变体与 tty `screen_limit` 的
+    彩色 `Fatal` 标签检查）：limit_5 `(14 > 5)`、limit_two `(14 > 5)`、
+    limit_ctl `(2 > 1)`、limit_missing `(3 > 0)`、limit_amb `(6 > 0)`、
+    limit_accum `(6 > 5)`、limit_5.stdout `(14 > 5)`、
+    limit_hdr `(1 > 0)`、limit_loaded `(3 > 0)`、limit_stats `(14 > 0)`、
+    limit_exit `(2 > 0)`。验证：`cmake --build build -j8` 无警告；
+    `mhdlc_tests "[options]"` 13 用例/46 断言、`"[e2e]"` 47 用例/410 断言
+    全部通过；e2e-basic 带 `--build` rc 0（42 条命令）、不带 rc 0（41 条
+    命令）；实测最后一行 `Fatal: Too many errors (14 > 5)`、
+    `Fatal: Too many errors (6 > 5)`；用户手册 org/tex/pdf 已同步
+    （PDF 113 页）。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 

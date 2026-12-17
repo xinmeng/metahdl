@@ -180,8 +180,9 @@ options:
 
   --max-allowed-errors N
              Stop after a file once more than N errors have been reported, and print
-             "Fatal: Too many errors (N)" as the last line before the compiler
-             exits.  The default is -1: every error is reported.
+             "Fatal: Too many errors (M > N)" as the last line before the compiler
+             exits, where M is the number of errors reported in this run.  The
+             default is -1: every error is reported.
 
   --version  Display version information.
   -env       Display values of METAHDL_SEARCH_PATH and METAHDL_OUTPUT_PATH.
