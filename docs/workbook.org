@@ -1697,6 +1697,24 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     死驱动借用的代表站点仍保留原 bit 区间，死整网驱动加两个不相交的外部
     切片驱动仍会多报一次且位置可能指向外部驱动；符号或未决循环边界保持
     静默；x16_strip 回归由合并后统一执行。
+35. [ ] x16_strip 回归（2026-12-17，待办 33/34 合并后）：编译失败 233 -> 228
+    （编译通过 307 -> 312），MATCH 7 -> 7，无超时；首错
+    `generate-unsupported` 4 -> 0，`instance-width-conflict` 15 -> 6，
+    `lower.instance-array` 1 -> 0，10 个模块转为编译通过（`cpl_mx`、
+    `dmx`、`axi_slv_rsp`、`axi_slv_rsp_wrp`、`ordrb_tlp_rampop`、`sii2msi`、
+    `phy_if_cpcie`、`phy_if_cpcie_shadow`、`pm_lane_flip_ctrl`、`pm_shadow`）。
+    但 5 个原先编译通过的模块转为失败，均为纯 SV generate 遍历新暴露的
+    未声明 net 宽度/形状错误：`pex16_atu_in`（`atu_reg_in_func_num_exp_v`
+    的 `[i]` 选择，`mda-shape-unresolved`）、`pex16_atu_out`
+    （`int_func_in_v`，`mda-shape-unresolved`）、`pex16_cdm_error_reg`
+    （`elq_reg`，`mda-shape-unresolved`）、`pex16_cdm_rbar_reg`
+    （`rbar_cap_ary_nxt`，`mda-shape-unresolved`）与 `pex16_cdm_tph_reg`
+    （`st_reg[st_tab_size]`，`unresolved-width`，`max(st_tab_size + 1, ?)`），
+    首错 `mda-shape-unresolved` 43 -> 47、`unresolved-width` 4 -> 8、
+    `unknown-port` 121 -> 124。需分析这 5 个模块：是纯 SV generate 内的
+    真实宽度缺陷（剥离掉声明后无法推断）还是新遍历对未声明 net 的
+    fail-closed 过严（例如循环变量为运行时变量而非 genvar 时不应推断形状），
+    再定修复或记为已知限制。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
@@ -6079,3 +6097,38 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   缺失默认给专门诊断、先定宽度语义）；待办 32 的 interface 类型参数条目加
   交叉引用。分析报告：
   `docs/plans/2026-12-17-x16-strip-unknown-type-analysis.md`。修复待排期。
+
+* 开发记录（2026-12-17）：待办 33/34 generate 普通 SV 支持与纯 SV generate 端口推断
+
+- 范围：待办 33（generate 内支持 function/task、裸 generate 区的普通 SV
+  例化；ff/fsm 等 MetaHDL 语句仍受限）与待办 34（纯 SV generate 构造遍历
+  每个分支做端口/位宽推断与信号参数化），经 4 轮 Review 修复（C1 接口例化
+  重复、I2 死端口、M1 `-verilog` 例化、N1 裸区接口名解析、N3 泄漏、死分支
+  驱动计数）后合并。分支 `sdd-gensv` 提交 `856104e`，合并 `e92d585`；
+  worktree `wt/sdd-gensv` 已删除（分支保留）。各待办完成说明见待办 33、34。
+- 文档：`docs/user_manual/org/metahdl_doc.org` 更新（Generate Constructs、
+  Known Limitations 及相关小节被新行为推翻的描述），PDF 113 页；workbook
+  待办 33/34 置 `[X]`。
+- 合并后验证（主 worktree）：构建无警告；`[infer][generate]` 127/1753、
+  `[lower][generate]` 34/314、`[infer]` 420/7304、`[lower]` 192/1606、
+  `[verilog]` 55/392、`[options]` 13/46、`[output]` 8/67、`[e2e]` 47/410，
+  golden 58 个用例（含 `generate_inst_2`），e2e-basic（`--build` 与普通）
+  rc=0。
+- x16_strip 回归（`run_test.sh --build`，rc=0，540 个模块；改前为
+  2026-12-16 22:09 的报告）：
+
+  | 项目 | 改前 | 改后 |
+  |---|---|---|
+  | 编译通过 | 307 | 312 |
+  | 编译失败（COMPILE_FAIL） | 233 | 228 |
+  | 超时（rc=124） | 0 | 0 |
+  | MATCH | 7 | 7 |
+  | 首错 `mhdl::infer.generate-unsupported` | 4 | 0 |
+  | 首错 `mhdl::infer.instance-width-conflict` | 15 | 6 |
+  | 首错 `mhdl::lower.instance-array` | 1 | 0 |
+  | 首错 `mhdl::infer.mda-shape-unresolved` | 43 | 47 |
+  | 首错 `mhdl::infer.unresolved-width` | 4 | 8 |
+  | 首错 `mhdl::infer.unknown-port` | 121 | 124 |
+
+- 10 个模块转为编译通过，5 个原先通过的模块转为失败（纯 SV generate 新
+  遍历暴露的未声明 net 形状/宽度错误），记为待办 35。
