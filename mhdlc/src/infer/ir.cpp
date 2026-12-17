@@ -1397,6 +1397,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
           instance.instanceName = std::string(decl.declarators[0]->name.valueText());
           instance.declaration = &decl;
           instance.location = decl.declarators[0]->name.location();
+          instance.inGenerate = inGenerate;
           ir.instances.push_back(std::move(instance));
           return;
         }
@@ -1439,6 +1440,7 @@ ModuleIR buildModuleIR(const MetaHDLModuleSyntax& unit, std::string_view moduleN
         info.syntax = &inst;
         info.parameters = inst.parameters;
         info.location = inst.moduleName.location();
+        info.inGenerate = inGenerate;
         ir.instances.push_back(std::move(info));
         return;
       }
@@ -1614,11 +1616,13 @@ void populateGenerateScope(GenerateScopeIR& scope, const ModuleDB& db,
       case SyntaxKind::DataDeclaration: {
         auto& decl = member.syntax->as<DataDeclarationSyntax>();
         const NamedDeclarationKind kind = classifyNamedDeclaration(decl, db);
-        // Inference has no model for an interface instance inside a generate
-        // iteration; remember the first one so lowering can fail closed with a
-        // precise diagnostic instead of emitting a plain net declaration. Both
-        // `bus_if bus;` and `bus_if bus();` are covered: the latter is a
-        // MetaHDL instance and is reported by lowerGapLabel instead.
+        // Inference has no model for an interface instance declaration inside
+        // a generate scope; remember the first one so the gap walker can
+        // report it under its own label instead of emitting a plain net
+        // declaration. Only the paren-less `bus_if bus;` declaration form
+        // reaches this case: the parenthesized `bus_if bus();` form is a plain
+        // SystemVerilog instantiation, parsed as a MetaHDL instance and printed
+        // verbatim inside the region.
         if (kind == NamedDeclarationKind::InterfaceInstance) {
           if (scope.interfaceInstance == nullptr)
             scope.interfaceInstance = member.syntax;

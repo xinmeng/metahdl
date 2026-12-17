@@ -462,6 +462,14 @@ void validateVerilogInterfaces(const infer::InferredModule& inferred) {
                     "' is not supported in Verilog-2001; use SystemVerilog",
                 instance.location);
   }
+  // Interface instances flattened out of a bare generate region print verbatim
+  // there, so they bypass @c interfaceInstances but are just as unsupported.
+  for (const auto& instance : inferred.verbatimInterfaceInstances) {
+    unsupported("interface instance '" + instance.instanceName + "' of '" +
+                    instance.interfaceName +
+                    "' is not supported in Verilog-2001; use SystemVerilog",
+                instance.location);
+  }
   for (const auto& instance : inferred.instances) {
     for (const auto& connection : instance.connections) {
       if (connection.direction != mhdlc::PortDir::Interface &&
@@ -495,7 +503,9 @@ bool isSynthesizedGenerate(const infer::GenerateNodeIR& node) {
 ///
 /// Active generate constructs are removed from the CST path: the loop header
 /// and the MetaHDL members never reach the output. Their replacements are
-/// checked here instead, on the inference tables lowering consumes.
+/// checked here instead, on the inference tables lowering consumes. Functions
+/// and tasks are plain Verilog-2001 subroutines and are checked exactly like
+/// module-level ones by `scanVerilogSyntax`.
 void scanGeneratedScope(const infer::InferredModule& inferred,
                         const infer::GenerateScopeIR& scope, bool loopBody);
 
@@ -575,10 +585,9 @@ void scanGeneratedScope(const infer::InferredModule& inferred,
                       member.syntax->getFirstToken().location());
         break;
       case SyntaxKind::MetaHDLInstance:
-        if (!loopBody)
-          unsupported("a MetaHDL instance inside a generate construct cannot be "
-                      "translated to Verilog-2001",
-                      member.syntax->getFirstToken().location());
+        // A plain SystemVerilog instance inside a bare generate region is
+        // checked like a module-level plain instance; MetaHDL-only instance
+        // forms are already rejected by `findGenerateGap` before this scan.
         scanVerilogSyntax(*member.syntax);
         break;
       case SyntaxKind::MetaHDLRawCode:
@@ -626,12 +635,11 @@ void scanGeneratedScope(const infer::InferredModule& inferred,
         }
         break;
       }
-      case SyntaxKind::FunctionDeclaration:
-      case SyntaxKind::TaskDeclaration:
-        unsupported("a function/task declaration inside an active generate "
-                    "construct cannot be translated to Verilog-2001",
-                    member.syntax->getFirstToken().location());
       default:
+        // Pass-through members, including functions and tasks (plain
+        // Verilog-2001 subroutines), are checked like module-level members;
+        // `scanVerilogSyntax` rejects only the shapes Verilog-2001 cannot
+        // spell (ANSI ports, SV-only types, ...).
         scanVerilogSyntax(*member.syntax);
         break;
     }

@@ -532,7 +532,18 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
       connection.portName = port.name;
       connection.direction = port.dir;
       connection.location = instance.location;
-      if (port.dir == PortDir::Interface) {
+      if (instance.inGenerate) {
+        // The instance was flattened out of a bare `generate ... endgenerate`
+        // region that lowering prints verbatim, so it keeps SystemVerilog
+        // connection semantics: only the connections written in the source
+        // exist and every omitted port stays unconnected (no MetaHDL implicit
+        // same-name connection). `ExplicitNamed` keeps interface ports out of
+        // the legacy default-connection path as well.
+        connection.unconnected = true;
+        connection.usesDefault = port.hasDefaultValue;
+        connection.kind = ConnectionKind::ExplicitNamed;
+      }
+      else if (port.dir == PortDir::Interface) {
         connection.unconnected = true;
       }
       else {

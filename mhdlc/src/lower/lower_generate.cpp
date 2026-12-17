@@ -819,10 +819,15 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
       const infer::InferredInstance* instance =
           entry ? findInstance(*entry, *member.syntax) : nullptr;
       if (!instance) {
-        // A MetaHDL instance outside an inferred iteration cannot be expanded;
-        // the lowerability check rejects it before this point. A hierarchical
-        // instantiation is printed as pass-through.
-        if (member.containsMetaHDL && entry == nullptr)
+        // A MetaHDL-only instance outside an inferred iteration cannot be
+        // expanded; the lowerability check rejects it before this point. A
+        // plain SystemVerilog instantiation and a hierarchical instantiation
+        // are printed as pass-through.
+        const bool plain =
+            !member.containsMetaHDL ||
+            (member.syntax->kind == SyntaxKind::MetaHDLInstance &&
+             infer::isPlainSVInstance(member.syntax->as<MetaHDLInstanceSyntax>()));
+        if (!plain)
           throwUnsupported("instance", member.syntax->getFirstToken().location());
         appendMember(out, *member.syntax, indent, ctx);
         return;
@@ -851,7 +856,9 @@ void GenerateEmitter::Impl::emitMember(std::string& out,
       return;
     }
     case infer::GenerateMemberIR::Kind::Subroutine:
-      throwUnsupported("subroutine", member.syntax->getFirstToken().location());
+      // Functions and tasks are standard SystemVerilog; keep them verbatim.
+      appendMember(out, *member.syntax, indent, ctx);
+      return;
     case infer::GenerateMemberIR::Kind::Nested:
       break;
   }

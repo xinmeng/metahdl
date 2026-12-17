@@ -113,6 +113,13 @@ struct GenerateGap {
   std::string label;
 };
 
+/// True when @a syntax is an instantiation written in standard SystemVerilog
+/// form: an explicit instance name, an explicit connection list, and only
+/// named `.port(...)`, implicit named `.port`, ordered or `.*` connections.
+/// MetaHDL extensions (omitted instance name or connection list, dotless or
+/// bare connection items, connection rules) make it false.
+bool isPlainSVInstance(const slang::syntax::MetaHDLInstanceSyntax& syntax);
+
 /// Returns the first reason @a node cannot be synthesized by lowering.
 ///
 /// A construct is lowerable when lowering can replace it at its original
@@ -125,9 +132,16 @@ struct GenerateGap {
 ///   pure SystemVerilog pass-through;
 /// - a pure SystemVerilog `if`/`case` construct printed with substitution.
 ///
-/// Rawcode, `metahdl` control/message/exit/parse statements, port declarations,
-/// subroutines and interface instances inside an active construct keep the
-/// surrounding construct fail-closed.
+/// Functions and tasks are standard SystemVerilog and stay verbatim in every
+/// generate context; a plain SystemVerilog instantiation (see
+/// @c isPlainSVInstance) is pass-through except where inference synthesizes
+/// it. Constructs that keep a generate construct fail-closed are rawcode,
+/// `metahdl` control/message/exit/parse statements, port declarations,
+/// interface instance declarations (the paren-less `bus_if bus;` form; the
+/// parenthesized `bus_if bus();` form is a plain SystemVerilog instance),
+/// MetaHDL-only instance forms (`moda u;`, an omitted instance name or
+/// connection list, connection rules) and `ff`/`fsm`/`fsm_nc` or `nonport`
+/// directly inside a bare `generate ... endgenerate` region.
 std::optional<GenerateGap> findGenerateGap(const GenerateNodeIR& node);
 
 /// True when lowering synthesizes @a node instead of printing it as-is.
@@ -138,8 +152,11 @@ bool generateNodeLowerable(const GenerateNodeIR& node);
 ///
 /// This replaces the blanket `collectGenerateDiagnostics` walk for
 /// `inferModule`: a lowerable construct contributes no diagnostic (A3 lowers
-/// it), every other active construct keeps reporting its MetaHDL members as
-/// `mhdl::infer.generate-unsupported`, in source order.
+/// it); every other active construct reports the members lowering cannot
+/// synthesize in context as `mhdl::infer.generate-unsupported`, in source
+/// order, under the label @c memberLowerable computes. A construct inference
+/// could not plan (an unplanned loop or an active `if`/`case`) is diagnosed by
+/// `mhdl::infer.generate-bounds-unresolved` instead.
 std::vector<Diagnostic> collectGenerateGaps(const ModuleIR& ir);
 
 } // namespace mhdlc::infer
