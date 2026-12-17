@@ -1602,6 +1602,37 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     if/case 分支内已支持的 ff/fsm、nonport 保持不变，只有裸 generate 区内
     的 ff/fsm 仍拒绝。
     修复计划：`docs/plans/2026-12-17-generate-plain-sv-members.md`（见下）。
+34. [ ] 纯 SystemVerilog 的 generate 构造内的未声明 net 没有推断成外层模块端口：
+    用户新增 golden 用例 `syntax/golden/mhdl/generate_inst_2.mhdl`
+    （`parameter LANE_CNT = 4; generate case (LANE_CNT) 4: assign o = i1 | i2;
+    8: assign o = i3 | i4; endcase endgenerate`），当前编译结果是
+    `module generate_inst_2 ();`，`o`、`i1`..`i4` 都没有端口和声明，slang
+    elaboration 报 `UndeclaredIdentifier`，Verilator 报找不到 `i1`..`i4`。
+    用户决定（2026-12-17）：mhdl 编译的 generate 处理与 Design Analysis 的
+    elaboration 不同——后者针对完整 SV、参数已固定，可以只看活跃分支；mhdl
+    编译需要遍历每个分支，完成端口和位宽推断、信号的参数化。
+    根因（2026-12-17 分析完成；分析报告
+    `docs/plans/2026-12-17-x16-strip-generate-port-inference-analysis.md`）：
+    `walkConstruct` 对 `!forced && !node.containsMetaHDL` 的构造直接返回
+    （`generate.cpp:1672-1675`），纯 SV 分支的 scope 从未填充
+    （`ir.cpp:348`），嵌套 generate 构造的成员也不进入模块 IR
+    （`ir.cpp:1508-1524`），所以这些名字不进入 NetGraph、宽度推断、方向推断
+    和端口生成。`generate ... endgenerate` 区内的直接 assign 因被展平进模块
+    IR 已能推断，有 MetaHDL 成员的活跃分支经 `inferScope` 合并进模块图；纯
+    SV 分支内的 `if`/`case`/`for` 构造（用户用例是 `case`）完全没有推断。
+    实测 Verilator 会解析未选中分支和零次循环体里的名字，因此每个分支都要
+    推断。期望 `generate_inst_2` golden 端口为 `i1, i2, i3, i4`（input
+    logic）和 `o`（output logic），generate 文本逐字节不变。
+    修复方向（计划：`docs/plans/2026-12-17-generate-port-inference.md`）：
+    保持 lowering 与 `planned`/`generates` 不变（纯 SV 构造仍原文透传），在
+    `walkConstruct` 把纯 SV 构造交给新的只做推断的遍历：填充分支 scope
+    （`populateGenerateScope`），用 `collectNetGraph` 与真实回调采集驱动、
+    读取、select 链证据，`solveLocalWidths` 与 genvar 环境保持宽度参数化，
+    最后合并进模块图；`if`/`case` 推断所有分支且兄弟分支驱动互斥（取最大，
+    避免 `o` 在两分支赋值时报假 multi-driver）；循环按重复次数计驱动但不
+    虚增/不重复报告；过程块和子程序站点加入 `proceduralSites`（`-verilog`
+    的 reg/wire 正确）；`lintPassThroughGenerateLoops` 由模块图统一计数后
+    退役或跳过，避免重复告警；分支局部声明不得成为端口。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
