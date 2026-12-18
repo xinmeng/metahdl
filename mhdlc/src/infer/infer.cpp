@@ -2337,8 +2337,8 @@ static std::string interfacePortType(const mhdlc::PortInfo& port) {
   return port.typeName.empty() ? port.typeText : port.typeName;
 }
 
-static bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
-                                std::string_view modport) {
+bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
+                         std::string_view modport) {
   for (const auto& candidate : interface.modports) {
     if (candidate.name == modport)
       return true;
@@ -2346,32 +2346,68 @@ static bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
   return false;
 }
 
-/// Target of an interface connection actual: a plain identifier naming a
-/// scalar interface reference or an array element selection (`bus[i]`).
-/// Concatenations, member accesses and literals are not interface actuals.
-struct InterfaceActual {
+namespace {
+
+struct InterfaceActualBaseChain {
   std::string name;
-  bool element = false;
   std::vector<const SelectorSyntax*> selectors;
 };
 
-std::optional<InterfaceActual> interfaceActual(const ExpressionSyntax& expr) {
+/// Base identifier and optional bit-select chain of an interface actual.
+std::optional<InterfaceActualBaseChain> interfaceActualBaseChain(
+    const ExpressionSyntax& expr) {
   const std::optional<std::string> base = selectChainBase(expr);
   if (!base)
     return std::nullopt;
+  InterfaceActualBaseChain chain;
+  chain.name = *base;
   const std::vector<const ElementSelectSyntax*> selects = selectChainOf(expr);
-  if (selects.empty())
-    return InterfaceActual{*base, false, {}};
-  // An interface array connection selects one array element; a part-select or
-  // concatenation is not a valid interface actual.
-  std::vector<const SelectorSyntax*> selectors;
+  chain.selectors.reserve(selects.size());
   for (const ElementSelectSyntax* select : selects) {
+    // An interface array connection selects one array element; a part-select
+    // or concatenation is not a valid interface actual.
     if (!select || !select->selector ||
         select->selector->kind != SyntaxKind::BitSelect)
       return std::nullopt;
-    selectors.push_back(select->selector);
+    chain.selectors.push_back(select->selector);
   }
-  return InterfaceActual{*base, true, std::move(selectors)};
+  return chain;
+}
+
+} // namespace
+
+std::optional<InterfaceActual> interfaceActual(const ExpressionSyntax& expr) {
+  const ExpressionSyntax* baseExpr = &expr;
+  std::string modport;
+  if (expr.kind == SyntaxKind::ScopedName) {
+    // MetaHDL parses `t.sendmode` and `bus[i].sendmode` as a ScopedName with a
+    // dot separator; only one trailing identifier member is a modport
+    // candidate. Nested scoped names (`a.b.c`) and indexed members are
+    // rejected.
+    const auto& scoped = expr.as<ScopedNameSyntax>();
+    if (scoped.separator.kind != slang::parsing::TokenKind::Dot ||
+        scoped.right->kind != SyntaxKind::IdentifierName)
+      return std::nullopt;
+    modport = std::string(
+        scoped.right->as<IdentifierNameSyntax>().identifier.valueText());
+    baseExpr = &*scoped.left;
+  }
+  else if (expr.kind == SyntaxKind::MemberAccessExpression) {
+    // Standard SV postfix `.` form; same single-identifier member rule.
+    const auto& access = expr.as<MemberAccessExpressionSyntax>();
+    modport = std::string(access.name.valueText());
+    baseExpr = &*access.left;
+  }
+  const std::optional<InterfaceActualBaseChain> chain =
+      interfaceActualBaseChain(*baseExpr);
+  if (!chain)
+    return std::nullopt;
+  InterfaceActual actual;
+  actual.name = chain->name;
+  actual.element = !chain->selectors.empty();
+  actual.selectors = chain->selectors;
+  actual.modport = std::move(modport);
+  return actual;
 }
 
 namespace {
@@ -2613,6 +2649,18 @@ void InterfaceArrayRegistry::validate(std::vector<Diagnostic>& diagnostics) cons
   }
 }
 
+/// Diagnostic for an interface actual that is neither an interface instance
+/// name or array element nor a modport selection of the interface definition.
+static std::string unresolvedInterfaceActualMessage(
+    const mhdlc::ModuleInterface& moduleInterface,
+    const InstanceConnection& connection, const ExpressionSyntax& expr) {
+  return "interface port '" + connection.portName + "' of module '" +
+         moduleInterface.name +
+         "' requires an interface instance name or array element, or a "
+         "modport selection, got '" +
+         printCompact(expr) + "'";
+}
+
 /// Resolves the interface connections of one module instance and tags the
 /// validated ones with @c isInterface / the instance name.
 ///
@@ -2670,22 +2718,22 @@ void resolveInterfaceConnections(
     std::string instanceName;
     bool elementSelection = false;
     std::vector<const SelectorSyntax*> selectors;
+    std::string actualModport;
     if (connection.expr) {
       const std::optional<InterfaceActual> actual =
           interfaceActual(*connection.expr);
       if (!actual) {
         diagnostics.push_back(Diagnostic::error(
             "mhdl::infer.unresolved-interface",
-            "interface port '" + connection.portName + "' of module '" +
-                moduleInterface.name +
-                "' requires an interface instance name or array element, got '" +
-                printCompact(*connection.expr) + "'",
+            unresolvedInterfaceActualMessage(moduleInterface, connection,
+                                             *connection.expr),
             connection.location));
         continue;
       }
       instanceName = actual->name;
       elementSelection = actual->element;
       selectors = actual->selectors;
+      actualModport = actual->modport;
     }
     else {
       // Default connection: the port name names the interface instance.
@@ -2754,32 +2802,90 @@ void resolveInterfaceConnections(
       continue;
     }
 
-    if (!port->modport.empty()) {
-      const mhdlc::IbInterfaceInfo* definition = db.findInterface(portType);
-      if (!definition && !portType.empty()) {
+    // Validate the child port's formal modport and any actual-selected
+    // modport against the interface definition. The definition is needed when
+    // either side names a modport and also confirms that a trailing member on
+    // a modport-restricted explicit port is really a modport before reporting
+    // a reselection.
+    if (!port->modport.empty() || !actualModport.empty()) {
+      std::string definitionType = portType;
+      if (definitionType.empty()) {
+        if (declaredInstance)
+          definitionType = instance->second;
+        else if (declaredPort)
+          definitionType = explicitPort->second.type;
+      }
+      const mhdlc::IbInterfaceInfo* definition = db.findInterface(definitionType);
+      if (!definition && !definitionType.empty()) {
         // Interface definitions load lazily through the module lookup (the
         // source index is keyed by file stem); force the load before
         // validating a modport that only an inferred port references.
-        const_cast<mhdlc::ModuleDB&>(db).find(portType);
-        definition = db.findInterface(portType);
+        const_cast<mhdlc::ModuleDB&>(db).find(definitionType);
+        definition = db.findInterface(definitionType);
       }
       if (!definition) {
-        diagnostics.push_back(Diagnostic::error(
-            "mhdl::infer.interface-definition-not-found",
-            "port '" + connection.portName + "' of module '" + moduleInterface.name +
-                "' requires interface '" + portType + "' with modport '" +
-                port->modport + "', but no interface definition was found",
-            connection.location));
+        if (!port->modport.empty()) {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.interface-definition-not-found",
+              "port '" + connection.portName + "' of module '" + moduleInterface.name +
+                  "' requires interface '" + definitionType + "' with modport '" +
+                  port->modport + "', but no interface definition was found",
+              connection.location));
+        }
+        else {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.interface-definition-not-found",
+              "port '" + connection.portName + "' of module '" + moduleInterface.name +
+                  "' selects modport '" + actualModport + "' of interface '" +
+                  definitionType + "', but no interface definition was found",
+              connection.location));
+        }
         continue;
       }
-      if (!interfaceHasModport(*definition, port->modport)) {
-        diagnostics.push_back(Diagnostic::error(
-            "mhdl::infer.modport-mismatch",
-            "port '" + connection.portName + "' of module '" + moduleInterface.name +
-                "' requires modport '" + port->modport + "' which interface '" +
-                portType + "' does not define",
-            connection.location));
-        continue;
+      if (!port->modport.empty()) {
+        if (!interfaceHasModport(*definition, port->modport)) {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.modport-mismatch",
+              "port '" + connection.portName + "' of module '" + moduleInterface.name +
+                  "' requires modport '" + port->modport + "' which interface '" +
+                  definitionType + "' does not define",
+              connection.location));
+          continue;
+        }
+      }
+      if (!actualModport.empty()) {
+        if (!interfaceHasModport(*definition, actualModport)) {
+          // A suffix that does not name a modport stays a compound actual.
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.unresolved-interface",
+              unresolvedInterfaceActualMessage(moduleInterface, connection,
+                                               *connection.expr),
+              connection.location));
+          continue;
+        }
+        // Selecting a defined modport on an interface port that already
+        // declares a modport is illegal SystemVerilog (InvalidModportAccess),
+        // even when both name the same modport.
+        if (declaredPort && !explicitPort->second.modportInvalid &&
+            !explicitPort->second.modport.empty()) {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.modport-mismatch",
+              "interface port '" + instanceName + "' already declares modport '" +
+                  explicitPort->second.modport +
+                  "'; connection cannot select modport '" + actualModport + "'",
+              connection.location));
+          continue;
+        }
+        if (!port->modport.empty() && actualModport != port->modport) {
+          diagnostics.push_back(Diagnostic::error(
+              "mhdl::infer.modport-mismatch",
+              "interface instance '" + instanceName + "' selects modport '" +
+                  actualModport + "', but port '" + connection.portName +
+                  "' of module '" + moduleInterface.name + "' requires modport '" +
+                  port->modport + "'",
+              connection.location));
+          continue;
+        }
       }
     }
 
@@ -2886,25 +2992,50 @@ void resolveInterfaceConnections(
       }
 
       // An undeclared connection name infers (or agrees with) an interface
-      // port of the enclosing module. Every use must ask for the same type,
-      // modport and array dimension, because one SV port declaration backs them
-      // all.
+      // port of the enclosing module. Every use must ask for the same type
+      // and array dimension, because one SV port declaration backs them all.
+      // A bare actual propagates the child's formal modport onto the inferred
+      // port (existing behavior), while an explicit modport selection requires
+      // an unqualified port so each connection can name its own selection:
+      // the first explicit selection downgrades a previously inferred modport
+      // and later bare actuals do not re-add one.
       if (!declaredInstance && !declaredPort) {
         const std::string range = arrayRange.value_or(std::string());
-        auto [it, inserted] = inferredPorts.emplace(
-            instanceName,
-            InferredInterfacePortState{portType, port->modport, range,
-                                       connection.location});
-        if (!inserted && (it->second.type != portType ||
-                          it->second.modport != port->modport ||
-                          it->second.arrayRange != range)) {
-          diagnostics.push_back(Diagnostic::error(
-              "mhdl::infer.interface-port-conflict",
-              "interface port '" + instanceName +
-                  "' is inferred with conflicting types, modports or array "
-                  "dimensions by multiple instance connections",
-              connection.location));
-          continue;
+        const bool explicitModport = !actualModport.empty();
+        auto it = inferredPorts.find(instanceName);
+        if (it == inferredPorts.end()) {
+          InferredInterfacePortState state{
+              portType,
+              explicitModport ? std::string() : port->modport,
+              range, connection.location};
+          state.modportUnqualified = explicitModport;
+          inferredPorts.emplace(instanceName, std::move(state));
+        }
+        else {
+          InferredInterfacePortState& state = it->second;
+          if (state.type != portType || state.arrayRange != range) {
+            diagnostics.push_back(Diagnostic::error(
+                "mhdl::infer.interface-port-conflict",
+                "interface port '" + instanceName +
+                    "' is inferred with conflicting types, modports or array "
+                    "dimensions by multiple instance connections",
+                connection.location));
+            continue;
+          }
+          if (explicitModport) {
+            state.modport.clear();
+            state.modportUnqualified = true;
+          }
+          else if (!state.modportUnqualified &&
+                   state.modport != port->modport) {
+            diagnostics.push_back(Diagnostic::error(
+                "mhdl::infer.interface-port-conflict",
+                "interface port '" + instanceName +
+                    "' is inferred with conflicting types, modports or array "
+                    "dimensions by multiple instance connections",
+                connection.location));
+            continue;
+          }
         }
       }
       if (declaredInstance)
@@ -2913,6 +3044,7 @@ void resolveInterfaceConnections(
 
     connection.isInterface = true;
     connection.netName = instanceName;
+    connection.modport = actualModport;
     if (!elementSelection)
       connection.expr = nullptr;
     connection.constantText.clear();
@@ -5172,11 +5304,13 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
 
   // Undeclared interface connections propagate upward: the enclosing module
   // exposes one interface port per inferred name, carrying the child's
-  // interface type, modport and (folded) array dimension. An upper level can
-  // connect the port explicitly or leave it undeclared and propagate it
-  // further, exactly like an input/output net. This runs after generate
-  // inference so ports inferred inside an active iteration are materialized
-  // too; the shared map keeps every name in one place and materializes it once.
+  // interface type and (folded) array dimension. A bare actual also keeps the
+  // child's formal modport; an explicit modport selection leaves the inferred
+  // port unqualified. An upper level can connect the port explicitly or leave
+  // it undeclared and propagate it further, exactly like an input/output net.
+  // This runs after generate inference so ports inferred inside an active
+  // iteration are materialized too; the shared map keeps every name in one
+  // place and materializes it once.
   for (const auto& [name, state] : inferredInterfacePorts) {
     if (graph.find(name) != nullptr) {
       // One identifier cannot be both an inferred interface port and a data

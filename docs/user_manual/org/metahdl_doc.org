@@ -1020,22 +1020,55 @@ rules.  A module still finds a source by its file stem; an interface
 header is matched by stem only when a unique header exists, and
 module lookup ignores headers.
 
-A connection to a child port with a modport, and an explicit
-interface port declaration, are validated against the interface
-definition.  When no interface definition is found, the compiler
-reports ~mhdl::infer.interface-definition-not-found~ with a message
-naming the interface and required modport and stating that no
-interface definition was found.  When the definition exists but does
-not declare the modport, the compiler reports
-~mhdl::infer.modport-mismatch~.  An explicit interface port
-declaration is validated the same way: a missing definition is
-reported with ~mhdl::infer.interface-definition-not-found~ instead of
-being skipped silently, and a declared modport that the definition
-lacks reports ~mhdl::infer.modport-mismatch~.  An explicit modport
-actual such as
-~.try_port(t.sendmode)~ remains unsupported and reports
-~mhdl::infer.unresolved-interface~ (see
-[[#sec:known-limitations][Known Limitations]]).
+A connection to a child port with a modport, an explicit modport
+selection on a connection actual, and an explicit interface port
+declaration are validated against the interface definition.  The
+actual of an interface port connection may name an interface instance
+or interface port, an array element selected by bit indices
+(~.bus(bus[k])~), or an explicit modport selection of either form:
+~.try_port(t.sendmode)~, an array element
+~.bus(bus[k].slave_mp)~, a whole array ~.bus(bus.slave_mp)~, or a
+parameterized interface instance such as ~bus_if #(.W(8)) t();~ with
+~.try_port(t.sendmode)~.  Modport selections are also accepted in
+generate loops and regions.  The base must name an interface instance,
+an explicit interface port, or an undeclared name that is inferred as
+an interface port; its interface type must match the child port's type
+(~mhdl::infer.interface-type-mismatch~ otherwise).  When no interface
+definition is found for a required formal modport or an actual-selected
+modport, the compiler reports
+~mhdl::infer.interface-definition-not-found~ with a message naming the
+interface and required modport and stating that no interface definition
+was found; when the child port declares no modport, the actual-only
+selection reports "port 'try_port' of module 'try_sender' selects
+modport 'sendmode' of interface 'try_if', but no interface definition
+was found".  When the definition exists but does
+not declare the required formal modport, the compiler reports
+~mhdl::infer.modport-mismatch~.  A selected modport must be declared by
+the interface definition: a trailing member that is not a modport (for
+example a data member ~.bus(bus.req)~ or an unknown name
+~.try_port(t.bogus)~), a deeper chain (~t.sendmode.extra~), or an
+indexed member (~t.sendmode[0]~) is rejected with
+~mhdl::infer.unresolved-interface~ ("interface port 'try_port' of module
+'try_sender' requires an interface instance name or array element, or a
+modport selection, got 't . bogus'").  When the child port declares a
+modport, an actual-selected modport must match it or the compiler
+reports ~mhdl::infer.modport-mismatch~ ("interface instance 't' selects
+modport 'sendmode', but port 'try_port' of module 'try_receiver'
+requires modport 'receivemode'"); a bare actual applies the formal
+modport.  When the child port declares no modport, an actual-selected
+modport is accepted and restricts access inside the child (see
+Interface member direction and modport access below for the validation
+boundary).  An explicit interface port that already declares a modport
+cannot be selected again in a connection, even with the same name:
+~try_if.sendmode t; try_sender u (.try_port(t.sendmode));~ reports
+~mhdl::infer.modport-mismatch~ ("interface port 't' already declares
+modport 'sendmode'; connection cannot select modport 'sendmode'"), and
+a bare pass-through (~.try_port(t)~) remains accepted.  An explicit
+interface port declaration itself is validated the same way: a missing
+definition is reported with
+~mhdl::infer.interface-definition-not-found~ instead of being skipped
+silently, and a declared modport that the definition lacks reports
+~mhdl::infer.modport-mismatch~.
 
 An interface instance is declared with the interface type, with or
 without parentheses: ~bus_if bus;~ or ~bus_if bus();~.  Interface and
@@ -1048,11 +1081,26 @@ module instantiated inside a generate loop (for example in a header
 included by that module), not only in the parent's own source file.
 The instance is emitted before the module instances.  A connection is
 an instance name, either explicit (~.bus(bus)~) or through the default
-same-name rule; a name that is not declared is not an error: the
-connection propagates upward as an enclosure interface port carrying
-the child port's type and modport, so the enclosing module exposes
-~bus_if.slave_mp bus;~ and an upper level connects or propagates it
-further.
+same-name rule, with an optional modport selection
+(~.bus(bus.slave_mp)~); a name that is not declared is not an error: a
+bare connection propagates upward as an enclosure interface port
+carrying the child port's type and modport, so the enclosing module
+exposes ~bus_if.slave_mp bus;~ and an upper level connects or
+propagates it further.  When an undeclared connection selects a modport
+explicitly (for example ~try_sender u (.try_port(t.sendmode));~ with no
+local ~t~), the inferred enclosure port is unqualified (no modport on
+the port, ~try_if t;~) and each connection keeps its own selection
+(~.try_port(t.sendmode)~, ~.try_port(t.receivemode)~), so the same base
+may be connected to different children with different modports without
+~mhdl::infer.interface-port-conflict~.  A later explicit selection
+downgrades an earlier inferred formal modport, and a later bare actual
+is accepted on the already-unqualified port.  Type and array-shape
+disagreements between connections still report
+~mhdl::infer.interface-port-conflict~, and two bare actuals with
+differing formal modports still conflict as before.  An undeclared base
+colliding with a signal or parameter keeps reporting
+~mhdl::infer.unresolved-interface~ ("declared as a signal; declare ...
+instead").
 
 An interface instance may carry an unpacked array dimension on the
 declaration: ~bus_if bus[3:0]();~, or with module parameters,
@@ -1078,8 +1126,15 @@ to a child arrayed interface port is rejected with the same code.  An
 undeclared indexed actual reports ~mhdl::infer.unresolved-interface~
 with a hint to declare the array instance.  A scalar instance or port
 connection requires a scalar child port.  An indexed actual selects an
-element (a chain of bit selects such as ~bus[i][j]~); compound actuals
-such as ~bus[i].req~ or ~bus[i][3:0]~ are rejected with
+element (a chain of bit selects such as ~bus[i][j]~) and may select a
+modport of that element, as in ~.bus(bus[i].slave_mp)~ inside a
+generate loop; the index expression is preserved in the generated
+connection and the modport is emitted once.  A whole-array connection
+may also select a modport (~.bus(bus.slave_mp)~ on an arrayed interface
+instance) when the child port is arrayed; the selected modport must
+exist in the interface definition.  Compound actuals such as the data
+member ~bus[i].req~, a part-select ~bus[i][3:0]~, or a deeper chain
+~bus[i].slave_mp.extra~ are rejected with
 ~mhdl::infer.unresolved-interface~.
 
 Element indices are bounds-checked against the folded declared array
@@ -1119,18 +1174,38 @@ expression in the generated declaration; the folded shape is only used to
 validate connections.  An arrayed explicit port accepts a whole-array
 connection or an indexed element connection; a scalar explicit port
 rejects an indexed connection with
-~mhdl::infer.interface-port-conflict~.
+~mhdl::infer.interface-port-conflict~.  A connection to an explicit
+interface port passes the port through bare (~.bus(bus)~); selecting a
+modport on an explicit interface port that already declares a modport
+is rejected with ~mhdl::infer.modport-mismatch~ (see above), and a bare
+pass-through keeps the port's declared modport.  An explicit interface
+port declaration in ~.mhdl~ names its modport (~iface.modport name;~),
+so an unqualified explicit port is not expressible; selecting a modport
+is used with declared interface instances and unqualified inferred
+ports.
 
 A member of a declared instance is referenced hierarchically,
 ~bus.req~.  IEEE Std 1800-2017 25.10 makes that access legal
 regardless of the modport, so only the member name is checked.
-Through an inferred or explicitly declared interface port the modport
-is enforced instead: reading a member the modport declares ~input~ and
-writing one it declares ~output~ are allowed; the opposite directions
-are rejected with ~mhdl::infer.interface-member-direction~.  One member
-level is resolved, and the interface declaration supplies the member's
-width (see [[#sec:known-limitations][Known Limitations]] for the
-remaining boundaries).
+Passing a declared interface instance ~t~ to a child with an explicit
+modport selection (~.try_port(t.sendmode)~) does not restrict the
+parent's own accesses through ~t~: the parent-side access stays
+hierarchical and unrestricted.  Through an inferred or explicitly
+declared interface port the modport is enforced instead: reading a member the modport
+declares ~input~ and writing one it declares ~output~ are allowed; the
+opposite directions are rejected with
+~mhdl::infer.interface-member-direction~.  When a child port has no
+formal modport and the connection selects one, the selected modport
+restricts accesses inside the child: an inferred or explicit interface
+port of a ~.mhdl~ child is validated against the modport declared on
+that child's port, while an external SystemVerilog child body is
+checked by downstream elaboration (slang/Verilator), not by mhdlc.
+For an undeclared base whose connection selects a modport, the inferred
+enclosure port is unqualified, so the parent's own accesses through it
+check member existence only.  One member level is resolved, and the
+interface declaration supplies the member's width (see
+[[#sec:known-limitations][Known Limitations]] for the remaining
+boundaries).
 
 #+caption: Interface definition and consumer (~bus_user.sv~)
 #+begin_src verilog -n
@@ -1202,6 +1277,38 @@ interface type and the scalar-port module may be defined in the
 compilation unit of the instantiated module; the generate dependency
 walk loads that unit before the module-level declaration is validated.
 
+Explicit modport actuals work on declared instances, array elements and
+undeclared bases:
+
+#+caption: Explicit modport actuals (~iface_modport_actual.mhdl~)
+#+begin_src verilog -n
+try_if t();
+try_if bus[1:0]();
+
+try_sender u_s (.try_port(t.sendmode));
+try_sender u_e (.try_port(bus[0].sendmode));
+#+end_src
+
+The generated connections keep the selected modport:
+~.try_port(t.sendmode)~ and ~.try_port(bus[0].sendmode)~; the element
+expression is emitted once (no doubled suffix).  The test fixtures
+~try_sender~ and ~try_receiver~ declare ~try_if.sendmode try_port~ and
+~try_if.receivemode try_port~ respectively; ~try_if~ declares modports
+~sendmode~ and ~receivemode~.
+
+#+caption: Undeclared base with two explicit modport selections (~iface_modport_prop.mhdl~)
+#+begin_src verilog -n
+try_sender   u_s (.try_port(t.sendmode));
+try_receiver u_r (.try_port(t.receivemode));
+#+end_src
+
+Both connections use the undeclared base ~t~; the generated module
+exposes one unqualified port ~try_if t;~ and keeps each connection's
+selection (~.try_port(t.sendmode)~ and ~.try_port(t.receivemode)~).
+Unlike a bare connection, the inferred port carries no modport; each
+connection's selection is validated against its child port and the
+interface definition.
+
 ** Generate Constructs
 :properties:
 :id: generate-constructs
@@ -1233,6 +1340,17 @@ a plain module instance in a bare region is accepted like a
 module-level one, while an interface instantiation there is rejected
 with ~mhdl::verilog-unsupported~, like a module-level interface
 instance.
+
+Interface port connections with an explicit modport selection
+(~.try_port(t.sendmode)~, ~.bus(bus[i].slave_mp)~) are accepted inside
+generate loops, branches and bare ~generate ... endgenerate~ regions.
+A generate-local interface instance (~bus_if bus();~ inside the block)
+connected with a modport selection is recognized as local and does not
+infer an enclosure interface port; a non-modport suffix on a local
+instance still reports ~mhdl::infer.unresolved-interface~.  A bare
+~generate ... endgenerate~ region keeps the interface instance and the
+modport selection verbatim; in ~-verilog~ output the interface
+connection is rejected with ~mhdl::verilog-unsupported~.
 
 A generate construct that contains a MetaHDL member is processed by
 lowering; members lowering cannot synthesize in that context are
@@ -2392,14 +2510,27 @@ it pass through without the usual inference and validation guarantees.
   would be required; expand the array into scalar instances or spell
   every connection explicitly.
 - An interface connection accepts a declared interface instance or
-  explicit interface port name, or an array element selected by bit
-  indices such as ~.bus(bus[k])~ or ~.bus(bus[k][j])~.  Any other
-  compound actual (for example ~.bus(bus[k].req)~ or a part-select
-  ~.bus(bus[k][3:0])~) is rejected with
+  explicit interface port name, an array element selected by bit
+  indices such as ~.bus(bus[k])~ or ~.bus(bus[k][j])~, and an optional
+  single modport selection on those forms (~.try_port(t.sendmode)~,
+  ~.bus(bus[k].slave_mp)~, whole-array ~.bus(bus.slave_mp)~).  The
+  selected modport must be declared by the interface definition, and
+  when the child port declares a modport the selected modport must
+  match it (otherwise ~mhdl::infer.modport-mismatch~); a missing
+  interface definition reports
+  ~mhdl::infer.interface-definition-not-found~.  An explicit interface
+  port that already declares a modport cannot be selected again in a
+  connection, even with the same name
+  (~mhdl::infer.modport-mismatch~); a bare pass-through stays accepted.
+  Any other compound actual -- a data member or unknown trailing name
+  (~.bus(bus[k].req)~, ~.try_port(t.bogus)~), a deeper chain
+  (~t.sendmode.extra~), an indexed member (~t.sendmode[0]~), or a
+  part-select (~.bus(bus[k][3:0])~) -- is rejected with
   ~mhdl::infer.unresolved-interface~ ("requires an interface instance
-  name or array element").  An indexed actual must select an element
-  of an instance declared with an array dimension or of an arrayed
-  explicit interface port; indexing a scalar instance or port reports
+  name or array element, or a modport selection").  An indexed actual
+  must select an element of an instance declared with an array
+  dimension or of an arrayed explicit interface port; indexing a
+  scalar instance or port reports
   ~mhdl::infer.interface-array-unresolved~ or
   ~mhdl::infer.interface-port-conflict~, and an element connection to
   a child arrayed interface port is rejected with
@@ -2410,7 +2541,20 @@ it pass through without the usual inference and validation guarantees.
   ~mhdl::infer.interface-array-out-of-bounds~ ("interface array 'bus'
   connection 'bus [ 4 ]' uses index 4, which is out of bounds for
   declared range [3:0] (dimension 1 allows 0 to 3)"), while an index
-  that stays symbolic is not bounds-checked at compile time.
+  that stays symbolic is not bounds-checked at compile time.  The
+  reported connection text includes any selected modport
+  (~bus [ 4 ] . slave_mp~).
+- An undeclared interface connection base that selects a modport
+  explicitly infers an unqualified enclosure interface port (no modport
+  on the port) and keeps the selection on each connection; the same
+  base may be used with different modports without
+  ~mhdl::infer.interface-port-conflict~.  A bare connection still
+  propagates the child port's formal modport onto the inferred port.
+  Conflicting interface types or array shapes, and two bare actuals
+  with differing formal modports, still report
+  ~mhdl::infer.interface-port-conflict~; when an explicit selection
+  downgrades an earlier inferred modport to unqualified, later bare
+  actuals are accepted without re-adding a port modport.
 - A genuinely unconnected interface port (for example a child interface
   port not matched by ~.*~) stays unconnected instead of inferring an
   enclosing interface port.  An unmatched interface port under ~.*~
@@ -2442,19 +2586,26 @@ it pass through without the usual inference and validation guarantees.
   lazily from a unique same-stem ~<name>.svh~ or ~<name>.vh~ header
   under the indexed ~-mb~/~-ib~ trees.  If no interface definition
   can be found for an explicit ~.mhdl~ interface port
-  (~missing_if.slave_mp bus;~) or for a child interface port, the
-  compiler reports ~mhdl::infer.interface-definition-not-found~
-  ("... no interface definition was found"); member accesses through
-  an unresolved interface port are not validated, and a header that
-  fails standalone parsing is treated as a missing definition.  A
-  definition that exists but lacks the required modport reports
-  ~mhdl::infer.modport-mismatch~.  Declaring an interface instance
+  (~missing_if.slave_mp bus;~), for a child interface port, or for a
+  selected modport, the compiler reports
+  ~mhdl::infer.interface-definition-not-found~
+  ("... no interface definition was found"); an actual-only modport
+  selection reports "port 'try_port' of module 'try_sender' selects
+  modport 'sendmode' of interface 'try_if', but no interface definition
+  was found".  Member accesses through an unresolved interface port are
+  not validated, and a header that fails standalone parsing is treated
+  as a missing definition.  A definition that exists but lacks the
+  required modport reports ~mhdl::infer.modport-mismatch~; a trailing
+  member of an actual that is not a defined modport reports
+  ~mhdl::infer.unresolved-interface~ (see Interface compound actuals
+  below).  Declaring an interface instance
   of an unknown type (~missing_if bus();~) fails with
   ~mhdl::driver.missing-module~ ("cannot find MetaHDL or SystemVerilog
   source for module 'missing_if'"); module lookup still ignores
   ~.svh~ and ~.vh~ headers.  Connecting a known interface instance or
   explicit port to a child port with a different type reports
-  ~mhdl::infer.interface-type-mismatch~.
+  ~mhdl::infer.interface-type-mismatch~; the type mismatch wins over
+  modport validation.
 - An interface port must name its interface type and modport explicitly
   in the source module; the type is never inferred from how the port is
   connected.  The supported form in ~.mhdl~ is the non-ANSI interface
@@ -2466,14 +2617,24 @@ it pass through without the usual inference and validation guarantees.
   recognized and reports ~mhdl::infer.unknown-type~; if that signal is
   also connected to an interface port, the connection reports
   ~mhdl::infer.unresolved-interface~ ("... is connected to 'bus', which
-  is declared as a signal; declare `bus_if bus();` instead").
+  is declared as a signal; declare `bus_if bus();` instead").  A
+  connection to an explicit interface port that already declares a
+  modport cannot select a modport (~.bus(bus.slave_mp)~) and reports
+  ~mhdl::infer.modport-mismatch~ ("already declares modport ...;
+  connection cannot select modport ..."), while a bare pass-through
+  (~.port(bus)~) stays accepted.
 - An interface instance declared inside a generate block with the
   parenthesized form (~iface inst();~) is a plain SystemVerilog
   instantiation: it is emitted once, verbatim, inside the block, it
   does not create an enclosure interface port, and its type, modport
   and array dimension are not checked.  Its name and interface type
   stay visible inside the block, so sibling interface-port connections
-  and member accesses resolve against it.  The ~-verilog~ output
+  and member accesses resolve against it; an interface-port connection
+  that selects a modport of the local interface instance
+  (~.port(bus.slave_mp)~) is also recognized as local and does not
+  infer an enclosure port, while a non-modport suffix
+  (~.port(bus.req)~) still reports
+  ~mhdl::infer.unresolved-interface~.  The ~-verilog~ output
   rejects it with ~mhdl::verilog-unsupported~.  The parenless
   declaration form (~iface inst;~) inside a generate block is rejected
   with ~mhdl::infer.generate-unsupported~ (~interface instance~).
@@ -2490,7 +2651,16 @@ it pass through without the usual inference and validation guarantees.
   that modport is rejected with
   ~mhdl::infer.interface-member-not-accessible~.  Access through a
   declared interface instance is hierarchical and is not restricted by
-  modports (IEEE Std 1800-2017, 25.10).  Only one member level is
+  modports (IEEE Std 1800-2017, 25.10), including when a connection
+  passes the instance with an explicit modport selection
+  (~.try_port(t.sendmode)~).  When a child port has no formal modport
+  and the connection selects one, the selected modport restricts access
+  inside the child: a ~.mhdl~ child's explicit/inferred port is
+  validated against the modport declared on that port, while an
+  external SystemVerilog child body is checked downstream by
+  slang/Verilator elaboration.  An undeclared base with an explicit
+  selection infers an unqualified enclosure port whose parent-side
+  accesses check member existence only.  Only one member level is
   resolved: a deeper chain such as ~bus.frame.sub~ contributes no
   width evidence and is not checked, and interfaces whose bodies the
   header parser cannot model (no recorded signal table) skip the
@@ -2512,12 +2682,36 @@ it pass through without the usual inference and validation guarantees.
   as ~bus.mem[0]~ is passed through; a read emits warning
   ~mhdl::infer.m2-unsupported~ ("struct member access 'bus . mem [ 0 ]'
   is not a simple member chain") and a write emits no diagnostic.
-- An explicit modport actual in an instance connection (for example
-  ~.try_port(t.sendmode)~) is rejected with
-  ~mhdl::infer.unresolved-interface~ ("interface port 'try_port' of
-  module 'try_ip' requires an interface instance name or array element,
-  got 't . sendmode'"); the actual must be an interface instance or port
-  name, or an array element.
+- Explicit modport actuals (~.try_port(t.sendmode)~ and array or
+  whole-array forms) are supported and emit the selected modport in the
+  generated SystemVerilog.  The same validation applies to
+  parameterized interface instances, array elements
+  (~.bus(bus[k].slave_mp)~), whole arrays (~.bus(bus.slave_mp)~),
+  generate loops/branches, and bare ~generate ... endgenerate~
+  regions.  Remaining boundaries:
+  * Member direction inside an external SystemVerilog child body is
+    enforced downstream by slang/Verilator elaboration, not by mhdlc:
+    when the child port declares no modport and the connection selects
+    one, a separately compiled ~.mhdl~ child with an explicit or
+    inferred port sees the modport declared on its own port, not the
+    parent's selection.  Parent-side accesses through a declared
+    interface instance are hierarchical and unrestricted
+    (IEEE Std 1800-2017, 25.10), and parent accesses through an
+    unqualified inferred port check member existence only.
+  * Verilator 5.050 rejects selecting a modport on an unqualified
+    arrayed interface port (for example generated
+    ~module w ( iface p [1:0] ); child u (.p(p.m));~); slang accepts
+    this form.  Verilator 5.050 also rejects an unqualified scalar
+    interface port when its module is the lint top directly; placing
+    the generated module under a parent that connects an interface
+    instance (for example ~module parent; try_if x(); top t(.t(x));
+    endmodule~ with ~--top-module parent~) passes.  Declared interface
+    instance actuals (scalar or array element) and the wrapped-parent
+    unqualified scalar form are covered by the Verilator gate.
+  * The Verilog-2001 output mode (~-verilog~) still rejects all
+    interface connections, including modport actuals, with
+    ~mhdl::verilog-unsupported~ at the connection location and writes
+    no output.
 - An interface that declares its own ports (~interface name (input
   ...);~) is instantiated with an empty connection list: the actual
   connections are dropped from the generated source without a
@@ -2541,12 +2735,16 @@ it pass through without the usual inference and validation guarantees.
 
 The examples below use small child modules from the test fixtures:
 ~moda~ has ports ~i1~, ~i2~ and ~o1~; ~if_ip~ has a
-~bus_if.slave_mp bus~ interface port; ~if_array_ip #(N)~ has an arrayed
+~bus_if.slave_mp bus~ interface port; ~if_master_ip~ has a
+~bus_if.master_mp bus~ port; ~if_array_ip #(N)~ has an arrayed
 ~bus_if.slave_mp bus[N-1:0]~ port; ~access_if~ declares modport
 ~slave_mp~ with ~input req~ and ~output ack~ plus an unlisted ~spare~
 member; ~unpacked_if~ carries unpacked struct/union signals; ~vec_if~
 carries an unpacked array signal ~mem[3:0]~; ~ports_if~ declares its own
-input port ~clk~; and ~try_if~/~try_ip~ provide a modport actual.
+input port ~clk~; and ~try_if~ declares modports ~sendmode~
+(~output send, input receive~) and ~receivemode~ (~input send, output
+receive~), connected through ~try_sender~ (~try_if.sendmode try_port~)
+and ~try_receiver~ (~try_if.receivemode try_port~).
 Assume each interface definition is globally visible unless an
 example states otherwise.
 
@@ -2617,7 +2815,8 @@ if_ip u (.bus(bus.req)); // error: mhdl::infer.unresolved-interface
 #+end_src
 
 The compiler reports error "interface port 'bus' of module 'if_ip'
-requires an interface instance name or array element, got 'bus . req'".
+requires an interface instance name or array element, or a modport
+selection, got 'bus . req'".
 
 #+caption: Interface instance actual accepted
 #+begin_src verilog -n
@@ -2640,16 +2839,68 @@ The compiler reports error "interface array 'bus' connection
 'bus [ 4 ]' uses index 4, which is out of bounds for declared range
 [3:0] (dimension 1 allows 0 to 3)".
 
-#+caption: Explicit modport actual rejected
+#+caption: Explicit modport actual accepted
 #+begin_src verilog -n
 try_if t();
 
-try_ip u (.try_port(t.sendmode)); // error: mhdl::infer.unresolved-interface
+try_sender u (.try_port(t.sendmode));
+#+end_src
+
+The selected modport is emitted unchanged: ~.try_port(t.sendmode)~.
+The actual may also select a modport on an array element
+(~.try_port(t[0].sendmode)~ on an arrayed instance ~try_if t[1:0]();~)
+or on a whole array (~.try_port(t.sendmode)~ when the child port is
+arrayed).
+
+#+caption: Modport actual mismatching the child port rejected
+#+begin_src verilog -n
+try_if t();
+
+try_receiver u (.try_port(t.sendmode)); // error: mhdl::infer.modport-mismatch
+#+end_src
+
+The compiler reports error "interface instance 't' selects modport
+'sendmode', but port 'try_port' of module 'try_receiver' requires
+modport 'receivemode'".
+
+#+caption: Modport reselected on an explicit modport-ed port rejected
+#+begin_src verilog -n
+try_if.sendmode t;
+
+try_sender u (.try_port(t.sendmode)); // error: mhdl::infer.modport-mismatch
+#+end_src
+
+The compiler reports error "interface port 't' already declares modport
+'sendmode'; connection cannot select modport 'sendmode'".  The same
+error is reported when the connection selects a different defined
+modport; a bare pass-through ~.try_port(t)~ stays accepted.
+
+#+caption: Non-modport suffix on an explicit modport actual rejected
+#+begin_src verilog -n
+try_if t();
+
+try_sender u (.try_port(t.bogus)); // error: mhdl::infer.unresolved-interface
 #+end_src
 
 The compiler reports error "interface port 'try_port' of module
-'try_ip' requires an interface instance name or array element, got
-'t . sendmode'".
+'try_sender' requires an interface instance name or array element, or a
+modport selection, got 't . bogus'" (not ~modport-mismatch~).  The same
+diagnostic is reported for ~.try_port(t.sendmode.extra)~ and
+~.try_port(t.sendmode[0])~.
+
+#+caption: Missing interface definition for a modport connection
+#+begin_src verilog -n
+// try_if definition is not reachable
+try_sender u (.try_port(t.sendmode));
+// error: mhdl::infer.interface-definition-not-found
+#+end_src
+
+The compiler reports error "port 'try_port' of module 'try_sender'
+requires interface 'try_if' with modport 'sendmode', but no interface
+definition was found".  With an actual-selected modport on a child port
+that declares no modport, the message instead names the selected
+modport: "port '...' of module '...' selects modport '...' of interface
+'...', but no interface definition was found".
 
 *** Unconnected interface ports under wildcard
 #+caption: Wildcard leaves an interface port unconnected
@@ -2863,6 +3114,21 @@ accepted.  A declared interface instance ~access_if bus();~ accesses
 members hierarchically and is not restricted by modports (IEEE Std
 1800-2017, 25.10); both ~assign bus.req = req_in;~ and
 ~assign seen = bus.spare;~ compile.
+
+Passing a declared interface instance ~t~ with an explicit modport
+selection (~try_if t(); try_sender u (.try_port(t.sendmode));~) does
+not change how the parent accesses ~t~: ~t~ is still a declared
+instance, so hierarchical
+member accesses remain unrestricted (IEEE Std 1800-2017, 25.10).  When
+the child port declares no modport and the connection selects one, the
+selected modport restricts accesses inside the child: a ~.mhdl~ child
+port declared with that modport is checked as usual, while an external
+SystemVerilog child body is validated by downstream slang/Verilator
+elaboration.  An undeclared base with an explicit selection infers an
+unqualified interface port, so parent-side accesses through it check
+member existence only.  Connection validation against the child port's
+formal modport (~mhdl::infer.modport-mismatch~) is described under
+Interfaces above.
 
 *** Unpacked interface signals
 #+caption: Packed-style assignment and select on unpacked interface signal rejected
@@ -3100,7 +3366,8 @@ variable" together with a multi-driver warning for ~v~.
 
 ** Output Modes
 - The Verilog-2001 output cannot represent interface ports.  A module
-  with interface ports fails compilation in that mode with
+  with interface ports, or an interface connection with a modport
+  actual (~.try_port(t.sendmode)~), fails compilation in that mode with
   ~mhdl::verilog-unsupported~; use the SystemVerilog output instead.
 - Typed declarations, including unpacked struct and union typedefs and
   ports, are rejected in Verilog-2001 mode by the existing

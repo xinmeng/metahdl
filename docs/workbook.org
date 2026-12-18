@@ -1845,10 +1845,72 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     9.2.2.4，slang 报 `[AlwaysFFEventControl]`。用例
     `c05_ff_multiple_events`（Ch.5 p.109）。期望：与 `always` 同语义的
     合法化（拆进程或保留 `always`）并保持寄存器语义。
-3. [ ] 显式 modport 实际参数 `.try_port(t.sendmode)` 被拒绝
+3. [X] 显式 modport 实际参数 `.try_port(t.sendmode)` 被拒绝
     `[mhdl::infer.unresolved-interface]`（只接受简单实例名）。用例
     `c06_modport_select`（Ch.6 pp.131、138）。期望：实际参数可为
     `inst.modport`，按所选 modport 校验成员方向。
+    计划：`docs/plans/2026-12-18-svug-modport-actual.md`；分析报告
+    `/tmp/mhdlc-sdd/modport-actual/analysis.md`（D1–D8）。
+    已完成（2026-12-18）：接口端口连接实际参数支持 `inst.modport`
+    （如 `.try_port(t.sendmode)`），涵盖标量、数组元素
+    `inst[i].modport`、整数组 `inst.modport`、参数化接口实例、
+    generate loop/branch 及裸 `generate ... endgenerate` 区域。
+    实现要点：
+    - D1/D6：`interfaceActual` 解析可选的单个尾部 modport 后缀
+      （`ScopedName(Dot)` / `MemberAccessExpression`，位选链基名；
+      深链、索引成员、part-select、括号等返回 `nullopt`）；
+      `InstanceConnection.modport` 保存选择，lowering 在 `expr == nullptr`
+      时输出 `.modport`，数组元素保留完整源表达式且不重复追加后缀。
+    - D2：非 modport 后缀（数据成员/未知名）与无法解析的复合实参仍报
+      `mhdl::infer.unresolved-interface`，消息保留旧短语并扩展为
+      "requires an interface instance name or array element, or a
+      modport selection, got '...'"；既有 `.bus(bus.req)` 行为不变。
+    - D3：接口定义按需懒查找；形式端口或实际参数带 modport 时校验定义，
+      缺失定义报 `mhdl::infer.interface-definition-not-found`（形式端口
+      保留原消息，仅实际参数侧消息点名所选 modport），定义缺少所需
+      modport 或实际/形式 modport 不一致报 `mhdl::infer.modport-mismatch`；
+      非 modport 后缀不报 modport-mismatch；每条连接最多一条 modport 诊断。
+    - D4：声明了 modport 的显式接口端口不能再在连接中选 modport（同名或
+      不同名均报 `mhdl::infer.modport-mismatch` "already declares modport
+      ...; connection cannot select modport ..."），裸透传保持可用；
+      非 modport 后缀走 D2。
+    - D5：未声明基名带显式 modport 时推断无 modport（unqualified）接口
+      端口，每连接保留各自选择；同 base 多 modport 不报
+      `interface-port-conflict`；早先裸实参推断的 modport 被降级，后续
+      裸实参接受；类型/数组形状冲突和两条裸实参不同形式 modport 仍冲突。
+    - D7：generate 共享实际参数解析，generate 局部接口实例带 modport
+      连接不再推断多余 enclosure 端口；局部实例的非 modport 后缀仍报
+      `unresolved-interface`。
+    - D8：父侧已声明实例访问不受连接所选 modport 限制（SV 25.10）；
+      `.mhdl` 子模块显式端口方向校验保持原行为；外部 SV 子模块体由下游
+      slang/Verilator 校验。
+    - `-verilog` 仍对接口连接（含 modport 实参）报
+      `mhdl::verilog-unsupported` 且不产出。
+    - SVUG `c06_modport_select` 已移出 skip，README/计数与 fixture 注释
+      同步；新增 fixtures `try_if.sv`、`try_sender.sv`、
+      `try_receiver.sv`、`if_master_ip.sv`。
+    - Review 修正（Task 2b）：F1 把显式 modport 端口上的非 modport 后缀
+      改回 D2 `unresolved-interface`（仅对已定义 modport 报 D4）；F2
+      generate 局部接口实例的非 modport 单成员后缀恢复
+      `unresolved-interface`；F3 增加 wrapped-parent 的 Verilator gate
+      （`if_modport_undecl`）。
+    验证：`cmake --build build -j8` 无警告；`[modport]` 29 个用例/
+    826 断言，完整单测 903 用例/11955 断言；定向 ctest
+    `infer-direction|infer-ir|infer-generate|lower-inst|lower-generate|
+    lower-verilog|e2e-compile` 7/7 通过；SVUG 73 passed / 0 failed /
+    9 skipped（c06=13，Verilator 73/73）；golden 59 个用例通过；
+    e2e-basic `--build` 与普通运行均 rc=0（`if_modport`、
+    `if_modport_elem`、`if_modport_undecl` Verilator gate 通过）；
+    用户手册 org/tex/pdf 已同步（PDF 117 页）。
+    Verilator 5.050 已知限制：在 unqualified 数组接口端口上选 modport
+    （如 `module w ( iface p [1:0] ); child u (.p(p.m));`）被 Verilator
+    拒绝（slang 接受）；unqualified 标量接口端口作为 lint top 直接 lint
+    也被 Verilator 拒绝，但用连接接口实例的 parent wrapper 可通过
+    （`module parent; try_if x(); top t(.t(x)); endmodule`，
+    `--top-module parent`），slang 两种形式均接受；e2e-basic 门禁覆盖
+    已声明标量/数组元素实参与 wrapped-parent 的 D5 标量形式，unqualified
+    数组组合不入门禁并在手册/工作簿记录。
+    x16_strip 单次回归未在本任务运行，结果由 controller 在提交后补记。
 4. [ ] interface 自身端口在实例连接时被静默丢弃：生成
     `iface inst();` 无诊断。用例 `c06_iface_instance_ports`
     （Ch.6 p.148）。期望：保留实参连接（`inst(.clock(clock), ...)`）或
@@ -5968,7 +6030,7 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   | Interface instances inside generate blocks | STILL_VALID | generate 内无括号 `bus_if bus;` 报 `mhdl::infer.generate-unsupported`（"MetaHDL 'instance' is not supported ..."）；带括号 `bus_if bus();` 原样透传、不推断/校验、不产生 enclosure port。 |
   | Interface member direction/modport access | PARTIALLY_VALID | 未知成员报 `mhdl::infer.interface-member-unknown`（"interface 'access_if' has no member 'unknown'..."）；显式/推断端口按 modport 报 `interface-member-direction`/`interface-member-not-accessible`；声明实例层次访问不受 modport 限制。补充单层成员与无信号表 interface 不检查的边界。 |
   | Unpacked interface signals | PARTIALLY_VALID / NEEDS_FIX（TODO 17） | unpacked 整体赋值/选择报 `mhdl::infer.unpacked-assignment`，同类型拷贝允许并告警 `unpacked-type`，cast/pattern 依直接/alias-package-inline 报 `unpacked-assignment` 或 `m2-unsupported`；接口信号 declarator unpacked 维度未入信号表（`bus.mem[0]` 读报警 `m2-unsupported`、写静默透传），已记 TODO 17。 |
-  | Explicit modport actual | STILL_VALID | `.try_port(t.sendmode)` 报 `mhdl::infer.unresolved-interface`（精确消息 "requires an interface instance name or array element, got 't . sendmode'"）；既有 TODO SVUG 3。 |
+  | Explicit modport actual | 已支持（原限制解除） | `.try_port(t.sendmode)`、数组元素/整数组/参数化/generate 形式均支持并输出所选 modport；modport 不存在或非 modport 后缀报 `unresolved-interface`，形式/实际不一致与显式 modport 端口重选报 `modport-mismatch`，定义缺失报 `interface-definition-not-found`；未声明 base 推断 unqualified 端口并保留每连接选择。剩余限制：外部 SV 子模块成员方向由下游 slang/Verilator 校验、父侧访问边界；Verilator 5.050 拒绝 unqualified 数组接口端口选 modport 及将 unqualified 标量接口端口直接作为 lint top（wrapped parent 通过），slang 均接受。TODO SVUG 3 已完成。 |
   | Interface instances with own ports | STILL_VALID | `ports_if inst(.clk(clk));` 静默生成 `ports_if inst();`；既有 TODO SVUG 4。 |
   | Undeclared nets inside generate loops | STILL_VALID | 循环内 `assign x=1'b0` 不计 driver，块外读仍推断 `input logic x`；命名 generate-local 信号块外引用报 `mhdl::infer.generate-cross-block-reference`（精确文案已补）；未声明实例连接网按现规则提升。既有 TODO（仓库与工具 7），手册补示例。 |
   | Generate Constructs（两个条目） | STILL_VALID | 未知条件/选择/边界报 `mhdl::infer.generate-bounds-unresolved`；激活 generate 内不支持的 MetaHDL 声明/实例/ff/fsm/命令报 `mhdl::infer.generate-unsupported`，文案引用源位置并给出迁移建议。 |
@@ -6248,3 +6310,84 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 
 - 10 个模块转为编译通过，5 个原先通过的模块转为失败（纯 SV generate 新
   遍历暴露的未声明 net 形状/宽度错误），记为待办 35。
+
+* 开发记录（2026-12-18）：SVUG 待办 3 显式 modport 实际参数 `inst.modport`
+
+- 范围与计划：`docs/plans/2026-12-18-svug-modport-actual.md`（D1–D8、
+  Global Constraints），分析报告 `/tmp/mhdlc-sdd/modport-actual/analysis.md`；
+  实现/Review/测试报告在 `/tmp/mhdlc-sdd/modport-actual/task-*-report.md`、
+  `task-3-review.md`。实现后经独立 Review 及 Task 2b 修正（F1 显式 modport
+  端口非 modport 后缀回 D2 `unresolved-interface`；F2 generate 局部接口实例
+  非 modport 单成员后缀恢复 `unresolved-interface`；F3 增加 wrapped-parent
+  Verilator gate `if_modport_undecl`），未提交，未运行 x16_strip。
+- 实现要点（D1–D8）：
+  * D1/D6：`InterfaceActual` 增加可选单个尾部 modport 后缀，解析
+    `ScopedName(Dot)`/`MemberAccessExpression` 及位选链基名（标量、数组元素、
+    整数组、参数化接口、generate loop/region）；`InstanceConnection.modport`
+    保存选择；lowering 在 `expr == nullptr` 时追加 `.modport`，数组元素保留
+    完整源表达式且不重复追加后缀。
+  * D2：无法解析的复合实参与非 modport 后缀（数据成员/未知名）报
+    `mhdl::infer.unresolved-interface`，消息为 "interface port '<port>' of
+    module '<mod>' requires an interface instance name or array element, or a
+    modport selection, got '<printCompact>'"；既有 `.bus(bus.req)` 用例保持
+    通过（code/location/旧短语不变）。
+  * D3：形式端口或实际参数带 modport 时懒查找接口定义；缺失定义报
+    `mhdl::infer.interface-definition-not-found`（形式端口保留原消息，仅实际
+    参数侧为 "port '...' of module '...' selects modport '...' of interface
+    '...', but no interface definition was found"）；形式 modport 不存在或
+    实际/形式不一致报 `mhdl::infer.modport-mismatch`；每条连接最多一条
+    modport 诊断。
+  * D4：已声明 modport 的显式接口端口不能在连接上再选 modport（同名/不同名
+    均报 `modport-mismatch` "interface port '...' already declares modport
+    '...'; connection cannot select modport '...'"）；裸透传不变，非 modport
+    后缀走 D2。
+  * D5：未声明 base 带显式 modport 推断无 modport（unqualified）接口端口，
+    每连接保留 `connection.modport`；同 base 多 modport 不报
+    `interface-port-conflict`；早先裸实参推断的 modport 被降级，后续裸实参
+    接受；类型/数组形状冲突及两条裸实参不同形式 modport 保持原冲突行为。
+  * D7：generate 共享实际参数解析，generate 局部接口实例带 `.port(bus.modport)`
+    不再推断 enclosure 端口；裸 `generate ... endgenerate` 区域原样保留
+    modport 连接；局部实例的非 modport 后缀仍报 `unresolved-interface`。
+  * D8：父侧已声明实例访问不受连接所选 modport 限制（SV 25.10）；`.mhdl`
+    子模块显式端口方向校验不变；外部 SV 子模块体由下游 slang/Verilator 校验。
+  * `-verilog` 仍拒绝接口连接（含 modport 实参）为 `mhdl::verilog-unsupported`
+    且无输出。
+- 测试与 fixtures：新增 `try_if.sv`、`try_sender.sv`、`try_receiver.sv`、
+  `if_master_ip.sv`；`[modport]` 标签覆盖推断（14 个用例含数组/未声明/定义
+  缺失/信号冲突/D8 等变体）、lowering（3）、generate 推断（5）、
+  lower_generate（4）、`-verilog`（1）、e2e 编译（2）；SVUG
+  `c06_modport_select` 移出 skip 并更新 README/计数/fixture 注释；e2e-basic
+  新增 `if_modport`、`if_modport_elem`、`if_modport_undecl` 编译与 Verilator
+  gate。
+- 验证（当前工作树，未提交）：
+  * `cmake --build build -j8` 无警告；
+  * `./build/tests/slang-mhdlc/mhdlc_tests "[modport]"`：29 用例/826 断言
+    通过；完整单测 903 用例/11955 断言通过；
+  * 定向 ctest `infer-direction|infer-ir|infer-generate|lower-inst|
+    lower-generate|lower-verilog|e2e-compile` 7/7 通过；
+  * SVUG `run_test.sh --build`：73 passed / 0 failed / 9 skipped，c06=13，
+    Verilator 73/73；
+  * golden `run_test.sh --build`：59 个用例通过；
+  * e2e-basic `run_test.sh --build` 与普通运行均 rc=0，包含
+    `if_modport`、`if_modport_elem`、`if_modport_undecl` Verilator gate。
+- 已知限制（已同步手册）：
+  * Verilator 5.050 拒绝在 unqualified 数组接口端口上选 modport（如
+    `module w ( iface p [1:0] ); child u (.p(p.m));`），slang 接受；
+    unqualified 标量接口端口作为 lint top 直接被 Verilator 拒绝，但用
+    连接接口实例的 parent wrapper 可通过（`module parent; try_if x(); top
+    t(.t(x)); endmodule`，`--top-module parent`），slang 均接受；
+  * 外部 SV child body 的成员方向由下游 slang/Verilator 校验；未声明 base
+    推断 unqualified 端口后父侧访问只检查成员存在；父侧已声明实例访问
+    不受连接所选 modport 限制（SV 25.10）。
+- 手册（`docs/user_manual/org/metahdl_doc.org`）：重写 Interfaces 连接/
+  数组/显式端口/成员访问段落，新增显式 modport 实参正反例（含不匹配、显式
+  modport 端口重选、非 modport 后缀、定义缺失），更新 Known Limitations
+  （接口连接、类型/modport 校验、显式端口、generate、成员方向边界、
+  残留限制与 Verilator 限制）及 `-verilog` 输出模式条目；替换不存在的
+  `try_ip` fixture 引用为 `try_if`/`try_sender`/`try_receiver`/
+  `if_master_ip` 等现有 fixtures。重建 PDF：在 `docs/user_manual/org`
+  执行 pty `make metahdl_doc.pdf`，`rc=0`，
+  `Output written on metahdl_doc.pdf (117 pages)`；同步到
+  `docs/user_manual/metahdl_doc.pdf`（`cmp` 一致，`pdfinfo`：Pages 117，
+  387180 bytes），org/tex/pdf 均已更新。
+- x16_strip 单次回归结果由 controller 在提交后补记（本任务未运行）。
