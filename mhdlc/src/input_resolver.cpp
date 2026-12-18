@@ -15,6 +15,11 @@ bool isSourceFile(const fs::path& path) {
   return ext == ".mhdl" || ext == ".v" || ext == ".sv";
 }
 
+bool isHeaderFile(const fs::path& path) {
+  const std::string ext = path.extension().string();
+  return ext == ".svh" || ext == ".vh";
+}
+
 std::string describeList(const std::vector<std::string>& files) {
   std::string result;
   for (const auto& file : files) {
@@ -35,9 +40,12 @@ InputResolver::InputResolver(std::string mhdlBase, std::vector<std::string> ipBa
 void InputResolver::scan() {
   files_.clear();
   byModule_.clear();
+  byHeaderStem_.clear();
   byFileName_.clear();
 
   std::set<std::string> seen;
+  std::set<std::string> seenHeaders;
+  std::vector<std::string> headerFiles;
   auto addRoot = [&](const std::string& dir, const char* option) {
     std::error_code ec;
     if (!fs::is_directory(dir, ec))
@@ -46,10 +54,16 @@ void InputResolver::scan() {
     for (const auto& entry : fs::recursive_directory_iterator(
              dir, fs::directory_options::skip_permission_denied)) {
       std::error_code fileEc;
-      if (entry.is_regular_file(fileEc) && isSourceFile(entry.path())) {
-        std::string path = entry.path().string();
+      if (!entry.is_regular_file(fileEc))
+        continue;
+      std::string path = entry.path().string();
+      if (isSourceFile(entry.path())) {
         if (seen.insert(path).second)
           files_.push_back(std::move(path));
+      }
+      else if (isHeaderFile(entry.path())) {
+        if (seenHeaders.insert(path).second)
+          headerFiles.push_back(std::move(path));
       }
     }
   };
@@ -65,6 +79,10 @@ void InputResolver::scan() {
     byFileName_.emplace(path.filename().string(), file);
     byModule_[path.stem().string()].push_back(file);
   }
+
+  std::sort(headerFiles.begin(), headerFiles.end());
+  for (const auto& file : headerFiles)
+    byHeaderStem_[fs::path(file).stem().string()].push_back(file);
 }
 
 std::optional<std::string> InputResolver::findFile(std::string_view name) const {
@@ -99,6 +117,13 @@ std::optional<std::string> InputResolver::findFile(std::string_view name) const 
   if (it != byFileName_.end())
     return it->second;
   return std::nullopt;
+}
+
+std::optional<std::string> InputResolver::findHeaderFile(std::string_view name) const {
+  auto it = byHeaderStem_.find(std::string(name));
+  if (it == byHeaderStem_.end() || it->second.size() != 1)
+    return std::nullopt;
+  return it->second.front();
 }
 
 std::optional<std::string> InputResolver::findModuleFile(std::string_view module) const {

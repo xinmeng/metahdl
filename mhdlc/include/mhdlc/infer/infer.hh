@@ -525,6 +525,8 @@ InferredModule inferModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const PackageConstants* externalPackages = nullptr,
                            const InferOptions& options = {},
                            const PackageDeclarations* externalPackageDeclarations = nullptr,
-                           const mhdlc::PackageTypes* externalPackageTypes = nullptr);
+                           const mhdlc::PackageTypes* externalPackageTypes = nullptr,
+                           const std::vector<std::string>* externalGlobalDeclarations =
+                               nullptr);
 
 } // namespace mhdlc::infer

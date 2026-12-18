@@ -1739,6 +1739,85 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     命令）；实测最后一行 `Fatal: Too many errors (14 > 5)`、
     `Fatal: Too many errors (6 > 5)`；用户手册 org/tex/pdf 已同步
     （PDF 113 页）。
+37. [X] 全局定义的 interface、function、typedef、package 等在一次编译中全局可见：
+    x16_strip 回归中 5 个模块首错为 `mhdl::infer.modport-mismatch`（2 个错误
+    点），报接口不定义所需 modport，但接口定义（`svif/*.svh`）中确实有该
+    modport。用户要求（2026-12-18）：这类全局定义的 interface、function、
+    typedef、package 等在一次编译中应全局可见。
+    根因（2026-12-18 分析完成；分析报告 `/tmp/mhdlc-sdd/modport-mismatch/analysis.md`）：
+    - Gap 1：`InputResolver::isSourceFile`（`input_resolver.cpp:13-16`）只索引
+      `.mhdl/.v/.sv`，DWC 的 86 个被引用接口类型定义全部只在 `<name>.svh`
+      文件中，`ModuleDB::find` 的同名懒加载永远找不到；
+    - Gap 2：即使 `.mhdl` 通过 `include` 引入了 `svif/*.svh`（第二个错误点
+      `pex16_DWC_pcie_ordrb_tlpel.mhdl` 已经 include 了 `el_adj_if.svh`），
+      MetaHDL 解析器把 `InterfaceDeclaration` 解析进 `MetaHDLModuleSyntax`
+      的成员，但 `compileMetaHDL` 只收集 package/package types，从不收集
+      interface，接口定义进不了 `ModuleDB`；
+    - 诊断 `infer.cpp:2757-2775` 把“定义为空”与“接口没有该 modport”合并为
+      同一条 `modport-mismatch`；`infer.cpp:4631-4645` 的显式接口端口校验在
+      定义为空时静默跳过（TODO 19）。
+    影响面：86 个被引用接口类型全部只有 `.svh` 定义，基线没有任何接口定义能
+    解析；9 个模块共 62 条 `modport-mismatch`（报告只记首错 5 个模块：2 个
+    xdlh、3 个 ordrb）；21 个模块的 include 闭包缺少部分/全部接口头（24 个缺失
+    接口类型）；26 个引用接口的模块因静默跳过而 rc=0。16/89 个 `svif/*.svh`
+    单独 parse 会因未定义配置宏失败，但都被其引用模块 include（展开后的 AST
+    可覆盖）。同一次调用的多个 `.mhdl` 输入之间：package 已全局可见（待办
+    28）；接口未登记；include 里的全局 typedef/function 对后续文件不可见
+    （探针：a.mhdl include 的 `nibble_t` 在 b.mhdl 报 `unknown-type`，`twice`
+    在 b.mhdl 里静默按 1 位推断）。
+    修复方向（计划：`docs/plans/2026-12-18-global-definitions-visibility.md`）：
+    - 从 `compileMetaHDL` 解析出的 AST（include 已展开）收集全局定义登记到编译
+      全局表：interface（含 modports/参数/信号，复用 `collectInterfaceInfos`）；
+      include 缓冲区里的顶层 typedef 登记为全局类型；include 缓冲区里的顶层
+      function/task 登记为全局声明并进入后续 unit 的 oracle 前导声明；package
+      保持现有（待办 28/31）；
+    - 增加接口 `<name>.svh` 懒查找（独立于模块查找，不改变 `.mhdl/.v/.sv`
+      规则），解析失败（未定义宏等）不中止整个推断；
+    - 拆开诊断：定义为空报单独的“接口定义未找到”诊断码/消息；有定义但无该
+      modport 仍报 `modport-mismatch`；显式接口端口校验在定义为空时不再静默
+      跳过（TODO 19）；
+    - `.port(inst.modport)` 实参的 `unresolved-interface`（待办 SVUG 3）仍是
+      单独限制，本次不处理。
+    完成后做一次 x16_strip 回归。
+    已完成（2026-12-18）：接口、include 头文件中的全局 typedef/
+    function/task 与 package 在一次编译中全局可见。`compileMetaHDL`
+    从预处理后的 `.mhdl` AST 收集 `interface`（含 modport/参数/信号）
+    登记到 `ModuleDB`；include 缓冲区顶层 typedef 进入全局类型表，
+    顶层 function/task 进入后续 unit 的 oracle 前导声明（package 原有
+    机制不变）。`InputResolver` 单独索引 `-mb`/`-ib` 下的
+    `.svh`/`.vh`；`ModuleDB::findInterface` 未命中时按同名文件懒加载，
+    单独解析失败（未定义宏等）按未找到处理、不中止推断；模块查找仍
+    忽略头文件。诊断拆分：未找到定义报
+    `mhdl::infer.interface-definition-not-found`（消息点名接口与所需
+    modport），定义存在但无该 modport 仍报
+    `mhdl::infer.modport-mismatch`；显式接口端口校验在定义缺失时不再
+    静默跳过，改为报 `interface-definition-not-found`。保留限制：
+    `.port(inst.modport)` 实参仍报 `mhdl::infer.unresolved-interface`
+    （待办 SVUG 3）。验证：`cmake --build build -j8` 无工作；
+    `mhdlc_tests "[e2e][compile]"` 50 用例/466 断言、
+    `"[infer][direction]"` 119/2053、`"[ib-parser]"` 28/437、
+    `"[infer]"` 423/7331、`"[infer][generate]"` 127/1753、
+    `"[lower]"` 192/1606、`"[e2e]"` 51/477 全部通过；golden 59 个
+    用例通过；e2e-basic 带 `--build` 与不带均 rc 0；x16_strip 探针
+    `pex16_xdlh_common.mhdl` 与 `pex16_DWC_pcie_ordrb_tlpel.mhdl` 均为
+    0 条 `modport-mismatch`；用户手册 org/tex/pdf 已同步（PDF 113 页）。
+    Review 修正（两轮）：第一轮把全局 function/typedef 声明从 oracle 合成
+    module 的 body 移到 preamble（并把 tentative 模块声明移到 oracle module
+    body 之前，`type_oracle.cpp`），package 闭包扫描同时纳入全局声明文本；
+    `collectUnitInterfaces` 类型表纳入 include 顶层 typedef；接口
+    `sourcePath` 改用声明所在文件；`attemptedInterfaceHeaders_` 改名、
+    `parseCount_` 按尝试计数。第二轮把 include 缓冲区里的顶层
+    `PackageImportDeclaration` 收入全局声明并排在 function/typedef 之前
+    （preamble 只要还有非 import 全局声明就保留 import，避免后续 unit
+    自带 `import p::*;` 时丢 import）；补 `global-vis` 测试至 8 个用例/
+    99 断言。保留的 Low：仅由根 `.mhdl` 顶层 import 提供非限定类型、被
+    include 头里的全局函数使用的场景仍不解析（非回归，遵循根 `.mhdl`
+    声明不全局化的规则）；import 文本按 `"import "` 前缀识别。最终验证：
+    `[e2e][compile]` 57 用例/555 断言、`"[infer][direction]"` 119/2053、
+    `"[ib-parser]"` 28/437、`"[infer]"` 423/7331、`"[infer][generate]"`
+    127/1753、`"[lower]"` 192/1606、`"[e2e]"` 58/566，golden 59，
+    e2e-basic 两种模式 rc 0，两处 x16_strip 探针 0 条 `modport-mismatch` /
+    `interface-definition-not-found`。x16_strip 回归由控制器在提交后执行。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 

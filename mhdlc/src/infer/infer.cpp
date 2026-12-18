@@ -2763,7 +2763,16 @@ void resolveInterfaceConnections(
         const_cast<mhdlc::ModuleDB&>(db).find(portType);
         definition = db.findInterface(portType);
       }
-      if (!definition || !interfaceHasModport(*definition, port->modport)) {
+      if (!definition) {
+        diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-definition-not-found",
+            "port '" + connection.portName + "' of module '" + moduleInterface.name +
+                "' requires interface '" + portType + "' with modport '" +
+                port->modport + "', but no interface definition was found",
+            connection.location));
+        continue;
+      }
+      if (!interfaceHasModport(*definition, port->modport)) {
         diagnostics.push_back(Diagnostic::error(
             "mhdl::infer.modport-mismatch",
             "port '" + connection.portName + "' of module '" + moduleInterface.name +
@@ -2959,11 +2968,14 @@ struct OracleBody {
 /// Returns an empty body when there is nothing slang can elaborate.
 OracleBody buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
                            const std::set<std::string>& interfaceNames,
-                           const PackageDeclarations& externalDeclarations) {
+                           const PackageDeclarations& externalDeclarations,
+                           const std::vector<std::string>& globalDeclarations) {
   OracleBody result;
   std::string& preamble = result.preamble;
   std::string& body = result.body;
   for (const auto& [name, declarationText] : externalDeclarations)
+    preamble += declarationText + "\n";
+  for (const auto& declarationText : globalDeclarations)
     preamble += declarationText + "\n";
   for (auto* member : unit.members) {
     switch (member->kind) {
@@ -3043,10 +3055,10 @@ OracleBody buildOracleBody(const MetaHDLModuleSyntax& unit, const ModuleIR& ir,
 /// re-emitted as localparams; unbound names are omitted so a function that
 /// references one makes slang elaboration fail instead of silently using a
 /// default parameter value.
-OracleBody buildConstantOracleBody(const MetaHDLModuleSyntax& unit,
-                                   const ModuleIR& ir,
-                                   const ParamEnv& values,
-                                   const PackageDeclarations& externalDeclarations) {
+OracleBody buildConstantOracleBody(
+    const MetaHDLModuleSyntax& unit, const ModuleIR& ir, const ParamEnv& values,
+    const PackageDeclarations& externalDeclarations,
+    const std::vector<std::string>& globalDeclarations) {
   std::map<std::string, const ParamIR*> paramByName;
   for (const auto& param : ir.params)
     paramByName.emplace(param.name, &param);
@@ -3054,6 +3066,8 @@ OracleBody buildConstantOracleBody(const MetaHDLModuleSyntax& unit,
   std::string& preamble = result.preamble;
   std::string& body = result.body;
   for (const auto& [name, declarationText] : externalDeclarations)
+    preamble += declarationText + "\n";
+  for (const auto& declarationText : globalDeclarations)
     preamble += declarationText + "\n";
   for (auto* member : unit.members) {
     switch (member->kind) {
@@ -4119,7 +4133,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                            const PackageConstants* externalPackages,
                            const InferOptions& options,
                            const PackageDeclarations* externalPackageDeclarations,
-                           const mhdlc::PackageTypes* externalPackageTypes) {
+                           const mhdlc::PackageTypes* externalPackageTypes,
+                           const std::vector<std::string>* externalGlobalDeclarations) {
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
 
@@ -4127,16 +4142,65 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   // from lazily loaded dependencies satisfy the import check.
   validatePackageImports(unit, externalPackages, db, result.diagnostics);
 
+  // Globally visible subroutines from earlier files' includes are placed in
+  // the oracle preamble (before the synthesized module) so they cannot collide
+  // with module-local signals or ports. Declarations already present in this
+  // unit are emitted by the oracle body builders themselves and must not be
+  // duplicated.
+  std::vector<std::string> globalDeclarations;
+  if (externalGlobalDeclarations) {
+    std::set<std::string> unitDeclarations;
+    for (auto* member : unit.members) {
+      if (!member ||
+          (member->kind != SyntaxKind::FunctionDeclaration &&
+           member->kind != SyntaxKind::TaskDeclaration &&
+           member->kind != SyntaxKind::TypedefDeclaration &&
+           member->kind != SyntaxKind::PackageImportDeclaration))
+        continue;
+      unitDeclarations.insert(printCompact(*member));
+    }
+    std::set<std::string> seen;
+    std::vector<std::string> keptImports;
+    std::vector<std::string> keptDeclarations;
+    for (const auto& declarationText : *externalGlobalDeclarations) {
+      if (declarationText.empty() || !seen.insert(declarationText).second)
+        continue;
+      if (declarationText.rfind("import ", 0) == 0) {
+        keptImports.push_back(declarationText);
+        continue;
+      }
+      if (unitDeclarations.contains(declarationText))
+        continue;
+      keptDeclarations.push_back(declarationText);
+    }
+    // An import in this unit is emitted inside the oracle module body, where
+    // it does not reach the compilation-unit preamble. Only a unit that
+    // declares every global declaration itself can therefore skip the
+    // preamble copy of its import.
+    for (const auto& declarationText : keptImports) {
+      if (!keptDeclarations.empty() || !unitDeclarations.contains(declarationText))
+        globalDeclarations.push_back(declarationText);
+    }
+    for (const auto& declarationText : keptDeclarations)
+      globalDeclarations.push_back(declarationText);
+  }
+
   // Packages declared by earlier files are put into the oracle preambles so
   // that the unit's imports and `pkg::` names elaborate. A package that this
   // unit declares itself is emitted by the oracle body builders. Only the
   // packages the unit can reach are kept: a kept package's declarations may
   // themselves use other earlier packages, so the search repeats until no
-  // package is added.
+  // package is added. Global declarations pulled in from earlier units' includes
+  // participate in the scan: they are emitted in the preamble too, so any
+  // package they reference must be declared ahead of them.
   PackageDeclarations externalDeclarations;
   if (externalPackageDeclarations) {
     std::set<std::string> needed;
     std::string pending = printCompact(unit);
+    for (const auto& declarationText : globalDeclarations) {
+      pending.push_back('\n');
+      pending += declarationText;
+    }
     while (!pending.empty()) {
       std::string next;
       for (const auto& entry : *externalPackageDeclarations) {
@@ -4211,7 +4275,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       bodyIt = constantOracleBodies
                    .emplace(envKey,
                             buildConstantOracleBody(unit, result.ir, values,
-                                                    externalDeclarations))
+                                                    externalDeclarations,
+                                                    globalDeclarations))
                    .first;
     }
     const std::string expressionText = printCompact(expr);
@@ -4634,7 +4699,15 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
         const_cast<mhdlc::ModuleDB&>(db).find(state.type);
         definition = db.findInterface(state.type);
       }
-      if (definition && !interfaceHasModport(*definition, state.modport)) {
+      if (!definition) {
+        result.diagnostics.push_back(Diagnostic::error(
+            "mhdl::infer.interface-definition-not-found",
+            "interface port '" + decl.name + "' declares interface '" +
+                state.type + "' with modport '" + state.modport +
+                "', but no interface definition was found",
+            decl.location));
+      }
+      else if (!interfaceHasModport(*definition, state.modport)) {
         state.modportInvalid = true;
         result.diagnostics.push_back(Diagnostic::error(
             "mhdl::infer.modport-mismatch",
@@ -5405,7 +5478,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
     oracleInterfaceNames.insert(name);
   }
   const OracleBody oracleBody =
-      buildOracleBody(unit, result.ir, oracleInterfaceNames, externalDeclarations);
+      buildOracleBody(unit, result.ir, oracleInterfaceNames, externalDeclarations,
+                      globalDeclarations);
   for (int round = 0; round < 8 && hasUnknownWidth() && !illegalMdaSelect; ++round) {
     const std::vector<TentativeDecl> tentative = tentativeDeclarations(
         widths, explicitWidths, graph, inferredShapeTexts);

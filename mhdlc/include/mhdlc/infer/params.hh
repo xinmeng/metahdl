@@ -90,6 +90,13 @@ using PackageDeclarations = std::vector<std::pair<std::string, std::string>>;
 PackageDeclarations collectPackageDeclarations(
     const slang::syntax::MetaHDLModuleSyntax& unit);
 
+/// Compact declaration text of the top-level functions/tasks and typedefs
+/// that come from included buffers of a MetaHDL unit (the root `.mhdl` file's
+/// own declarations stay module-local). Duplicate texts are emitted once so
+/// repeated includes do not duplicate the oracle declarations.
+std::vector<std::string> collectGlobalDeclarations(
+    const slang::syntax::MetaHDLModuleSyntax& unit, slang::BufferID rootBuffer);
+
 /// Symbolic environment of the module being inferred: every parameter maps to
 /// its own name, preserving parameterization (`[W-1:0]` stays `W`).
 ///

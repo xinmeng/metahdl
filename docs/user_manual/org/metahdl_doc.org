@@ -159,6 +159,24 @@ stream, `define and the MetaHDL directives expand in place (see
 [[id:073de3e5-37a1-4eb2-8e38-962cf499beb3][Preprocessor]]), and
 ~metahdl parse "..."~ splices additional source text into the body.
 
+Definitions that are global in a compilation are visible to every
+input and check of one ~mhdlc~ invocation: interfaces (including
+their modports, parameters and signals), packages, top-level
+typedefs, and top-level functions and tasks.  A global definition is
+visible whether it is declared in a ~.mhdl~ file or in a header that
+the file includes (the compiler reads the preprocessed AST), or --
+for an interface definition -- in a header file named ~<name>.svh~
+or ~<name>.vh~ under an indexed ~-mb~ or ~-ib~ tree, which is found
+lazily by its file stem.  Module lookup still considers only ~.mhdl~,
+~.v~ and ~.sv~ sources; headers are never used as module sources.  A
+header that fails to parse on its own (for example because it uses a
+macro defined elsewhere) is treated as a missing interface definition
+rather than aborting inference.  Top-level typedefs, functions and
+tasks from included headers become global and participate in the
+width inference of later inputs; the ~.mhdl~ file's own top-level
+typedefs, functions and tasks stay local to its module.  Package
+lookup and reachability are described under Packages.
+
 #+caption: A complete mhdl module
 #+begin_src verilog -n
 // file stage.mhdl: module "stage" is implicit
@@ -445,14 +463,20 @@ ranges.  Package-scoped struct and enum types follow the same rule;
 the struct example above shows the synthesized
 ~import msg_pkg::*;~.
 
-A package that is declared in another ~.mhdl~ file of the same
-compilation is available in full: its constants, ~$bits~ of its
-constants, its functions and its typedefs resolve in importing files
-exactly as when the package is declared in the same file.  A package
-is known because its file is included or listed on the command line;
-the compiler does not search for packages.  A package declared in a
-SystemVerilog input file is known by name only; widths that need its
-functions or typedefs stay unresolved.
+Packages are global for the whole compilation, like interfaces and
+global typedefs/functions: once parsed, a package is visible to
+every input in the same ~mhdlc~ invocation.  See
+[[id:syntax-compilation-unit][Compilation Unit]] for the general
+reachability rules.  A package that is declared in another ~.mhdl~
+file of the same compilation is available in full: its constants,
+~$bits~ of its constants, its functions and its typedefs resolve in
+importing files exactly as when the package is declared in the same
+file.  A package is known because its file is included or listed on
+the command line; the compiler does not search for packages.  A
+package declared in a SystemVerilog input file is known by name only;
+widths that need its functions or typedefs stay unresolved.  A header
+loaded lazily for an interface definition also registers the packages
+and package-scoped typedefs it declares.
 
 Every ~import pkg::item;~ and ~import pkg::*;~ statement in an
 ~.mhdl~ source is checked during compilation.  The imported package
@@ -985,11 +1009,33 @@ by mhdlc in this build:
 ** Interfaces
 SystemVerilog interfaces connect a group of related signals between
 modules.  The interface definition stays in SystemVerilog; the
-compiler reads it through the module database (an ~-ib~ tree) or from
-a source file listed on the command line, and validates the modport a
-consumer requires.  The definition must be reachable: keep it in the
-file named after an instantiated module (the lookup finds a module by
-its source file stem), or pass the interface source explicitly.
+compiler reads it through the module database (an ~-ib~ tree or a
+source file listed on the command line), from the preprocessed AST of
+a ~.mhdl~ file that embeds or includes the definition, or lazily from
+a header named ~<name>.svh~ or ~<name>.vh~ under an indexed ~-mb~ or
+~-ib~ tree.  Interface definitions (with their modports, parameters
+and signals) are global across one compilation; see
+[[id:syntax-compilation-unit][Compilation Unit]] for the reachability
+rules.  A module still finds a source by its file stem; an interface
+header is matched by stem only when a unique header exists, and
+module lookup ignores headers.
+
+A connection to a child port with a modport, and an explicit
+interface port declaration, are validated against the interface
+definition.  When no interface definition is found, the compiler
+reports ~mhdl::infer.interface-definition-not-found~ with a message
+naming the interface and required modport and stating that no
+interface definition was found.  When the definition exists but does
+not declare the modport, the compiler reports
+~mhdl::infer.modport-mismatch~.  An explicit interface port
+declaration is validated the same way: a missing definition is
+reported with ~mhdl::infer.interface-definition-not-found~ instead of
+being skipped silently, and a declared modport that the definition
+lacks reports ~mhdl::infer.modport-mismatch~.  An explicit modport
+actual such as
+~.try_port(t.sendmode)~ remains unsupported and reports
+~mhdl::infer.unresolved-interface~ (see
+[[#sec:known-limitations][Known Limitations]]).
 
 An interface instance is declared with the interface type, with or
 without parentheses: ~bus_if bus;~ or ~bus_if bus();~.  Interface and
@@ -2390,19 +2436,25 @@ it pass through without the usual inference and validation guarantees.
   or constant expression such as ~#(.N(4))~.  Package localparams in a
   child port dimension (with ~import pkg::*;~) or in a parameter
   default likewise fail to fold and report the same diagnostic.
-- Interface type and modport validation requires the interface
-  definition to be reachable through the normal module lookup (for
-  example from an ~-ib~ root or a loaded dependency).  If an explicit
-  ~.mhdl~ interface port names an unknown interface
-  (~missing_if.slave_mp bus;~), the declaration is accepted without a
-  diagnostic and accesses through it are not validated.  Declaring an
-  interface instance of an unknown type (~missing_if bus();~) fails
-  with ~mhdl::driver.missing-module~ ("cannot find MetaHDL or
-  SystemVerilog source for module 'missing_if'").  Connecting a known
-  interface instance or explicit port to a child port with a different
-  type reports ~mhdl::infer.interface-type-mismatch~, and a child port
-  whose interface definition or modport cannot be resolved reports
-  ~mhdl::infer.modport-mismatch~.
+- Interface type and modport validation uses globally visible
+  interface definitions: definitions in a ~.mhdl~ unit's preprocessed
+  AST (including expanded ~`include~ headers) and definitions loaded
+  lazily from a unique same-stem ~<name>.svh~ or ~<name>.vh~ header
+  under the indexed ~-mb~/~-ib~ trees.  If no interface definition
+  can be found for an explicit ~.mhdl~ interface port
+  (~missing_if.slave_mp bus;~) or for a child interface port, the
+  compiler reports ~mhdl::infer.interface-definition-not-found~
+  ("... no interface definition was found"); member accesses through
+  an unresolved interface port are not validated, and a header that
+  fails standalone parsing is treated as a missing definition.  A
+  definition that exists but lacks the required modport reports
+  ~mhdl::infer.modport-mismatch~.  Declaring an interface instance
+  of an unknown type (~missing_if bus();~) fails with
+  ~mhdl::driver.missing-module~ ("cannot find MetaHDL or SystemVerilog
+  source for module 'missing_if'"); module lookup still ignores
+  ~.svh~ and ~.vh~ headers.  Connecting a known interface instance or
+  explicit port to a child port with a different type reports
+  ~mhdl::infer.interface-type-mismatch~.
 - An interface port must name its interface type and modport explicitly
   in the source module; the type is never inferred from how the port is
   connected.  The supported form in ~.mhdl~ is the non-ANSI interface
@@ -2495,8 +2547,8 @@ The examples below use small child modules from the test fixtures:
 member; ~unpacked_if~ carries unpacked struct/union signals; ~vec_if~
 carries an unpacked array signal ~mem[3:0]~; ~ports_if~ declares its own
 input port ~clk~; and ~try_if~/~try_ip~ provide a modport actual.
-Assume each interface definition is visible through the normal module
-lookup unless an example states otherwise.
+Assume each interface definition is globally visible unless an
+example states otherwise.
 
 *** Ordered port connections
 #+caption: Ordered connections with parenthesized actuals
@@ -2691,16 +2743,18 @@ The explicit port folds to ~3:0~ for shape validation; the generated
 declaration preserves the source dimension ~[N-1:0]~.
 
 *** Interface type resolution
-#+caption: Unresolved explicit interface type is accepted without validation
+#+caption: Unresolved explicit interface type rejected
 #+begin_src verilog -n
+// error: mhdl::infer.interface-definition-not-found
 missing_if.slave_mp bus;
 
-assign bus.req = 1'b1; // no diagnostic: type and members are not validated
+assign bus.req = 1'b1; // members are not validated without a definition
 #+end_src
 
-If the interface definition cannot be located through normal module
-lookup, the explicit interface port declaration is accepted without a
-diagnostic and member accesses through it are not validated.
+If the interface definition cannot be found, the compiler reports error
+"interface port 'bus' declares interface 'missing_if' with modport
+'slave_mp', but no interface definition was found" and member accesses
+through it are not validated.
 
 #+caption: Unknown interface instance declaration is rejected
 #+begin_src verilog -n
@@ -2709,9 +2763,10 @@ missing_if bus(); // error: mhdl::driver.missing-module
 
 The compiler reports error "cannot find MetaHDL or SystemVerilog source
 for module 'missing_if'".  A connection whose interface type differs
-from the child port reports ~mhdl::infer.interface-type-mismatch~; an
-unresolved child interface definition or modport reports
-~mhdl::infer.modport-mismatch~.
+from the child port reports ~mhdl::infer.interface-type-mismatch~; a
+child port whose interface definition cannot be found reports
+~mhdl::infer.interface-definition-not-found~, and a definition that
+lacks the required modport reports ~mhdl::infer.modport-mismatch~.
 
 *** Explicit interface port syntax
 #+caption: Explicit interface port accepted

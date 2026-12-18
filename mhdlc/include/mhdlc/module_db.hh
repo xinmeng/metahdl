@@ -257,15 +257,21 @@ public:
   const IbTypeInfo* findType(std::string_view name) const;
   /// Qualified lookup for `pkg::name` declarations.
   const IbTypeInfo* findType(std::string_view name, std::string_view package) const;
+  /// Returns the registered interface @a name. On a miss, tries to locate and
+  /// parse <name>.svh/.vh under the indexed -mb/-ib roots (tolerating parse
+  /// failures and ambiguous headers as a missing definition) and registers
+  /// the interfaces, packages and package types it contains.
   const IbInterfaceInfo* findInterface(std::string_view name) const;
 
-  /// Number of interfaces parsed from source so far (cache misses only).
+  /// Number of source files parsed or attempted so far (module loads and
+  /// header lookups, including headers whose standalone parse failed).
   size_t parseCount() const { return parseCount_; }
 
 private:
   void mergeMetadata(const ModuleInterface& iface);
   void mergeType(const IbTypeInfo& type);
   void mergeInterface(const IbInterfaceInfo& ifaceDef);
+  const IbInterfaceInfo* loadInterfaceHeader(std::string_view name);
 
   class InputResolver& resolver_;
   std::vector<std::string> includePaths_;
@@ -278,6 +284,7 @@ private:
   std::unordered_set<std::string> ambiguousQualifiedTypes_;
   std::unordered_map<std::string, IbInterfaceInfo> interfaces_;
   std::unordered_set<std::string> ambiguousInterfaces_;
+  std::unordered_set<std::string> attemptedInterfaceHeaders_;
   std::unordered_set<std::string> packages_;
   size_t parseCount_ = 0;
 };

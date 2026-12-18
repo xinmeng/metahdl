@@ -227,6 +227,10 @@ private:
   infer::PackageConstants packageConstants_;
   infer::PackageDeclarations packageDeclarations_;
   PackageTypes packageTypes_;
+  /// Compact declarations of globally visible functions/tasks and typedefs
+  /// defined in included buffers, in parse order. Later units' oracles prepend
+  /// them so calls and declarations resolve like module-level ones.
+  std::vector<std::string> globalDeclarations_;
   bool hadError_ = false;
   bool fatalWarning_ = false;
   bool exitRequested_ = false;
@@ -850,6 +854,19 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   }
   for (auto& [name, types] : collectPackageTypes(*unit))
     packageTypes_.insert_or_assign(std::move(name), std::move(types));
+  // Interface definitions in the preprocessed unit (including interfaces
+  // pulled in by `include) are globally visible for this invocation.
+  moduleDb_.addInterfaces(
+      collectUnitInterfaces(*unit, parsed->sourceManager(), path));
+  // Compilation-unit-scope typedefs from included buffers are global; the
+  // root .mhdl file's own typedefs stay module-local.
+  moduleDb_.addTypes(collectUnitTypes(*unit, parsed->rootBuffer().id));
+  for (auto& declaration : infer::collectGlobalDeclarations(*unit,
+                                                            parsed->rootBuffer().id)) {
+    if (std::find(globalDeclarations_.begin(), globalDeclarations_.end(),
+                  declaration) == globalDeclarations_.end())
+      globalDeclarations_.push_back(std::move(declaration));
+  }
 
   const std::string defaultName = stemOf(path);
   MetaHDLVariables variables = parseMetaHDLVariables(*unit, defaultName);
@@ -946,7 +963,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     inferred = infer::inferModule(
         *unit, variables.modname, moduleDb_, &packageConstants_,
         infer::InferOptions{.warnWidthMismatch = opt_.warnWidthMismatch},
-        &packageDeclarations_, &packageTypes_);
+        &packageDeclarations_, &packageTypes_, &globalDeclarations_);
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.infer", "inference failed for module '" + variables.modname +
