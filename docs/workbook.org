@@ -1910,7 +1910,23 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     `--top-module parent`），slang 两种形式均接受；e2e-basic 门禁覆盖
     已声明标量/数组元素实参与 wrapped-parent 的 D5 标量形式，unqualified
     数组组合不入门禁并在手册/工作簿记录。
-    x16_strip 单次回归未在本任务运行，结果由 controller 在提交后补记。
+    x16_strip 回归（2026-12-18，提交 `2b1c6bb` 后一次运行，`bash
+    tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`，rc=0，
+    540 个模块）：编译通过 312 -> 313、编译失败 228 -> 227、MATCH 7 -> 7；
+    首错 `mhdl::infer.unresolved-interface` 5 -> 0，`modport-mismatch`
+    保持 0，无新错误类别。分类：COMPILE_FAIL 228 -> 227、MATCH 7 -> 7、
+    MISSING_DECL_UNUSED 100 -> 101、MISSING_DECL_USED 3 -> 2、
+    DECL_TYPE_DIFF 175 -> 176、EXTRA_DECL 14 -> 14、BODY_DIFF 13 -> 13、
+    MODULE_MISMATCH 0 -> 0。5 个原 `unresolved-interface` 模块：
+    `pex16_xdlh_common` 变为 DECL_TYPE_DIFF（compile_rc 0，如 `core_clk`
+    input -> input logic）；`pex16_xdlh_128b` 仍 COMPILE_FAIL，首错推进为
+    `unresolved-width`（`xdlh_retrybuf.mhdl:251:17`）；
+    `pex16_DWC_pcie_ordrb_gc`/`_mtrx`/`_tlpel` 仍 COMPILE_FAIL，首错推进为
+    `unknown-port`（`pex16_DWC_pcie_ordrb_tlpel.mhdl:60:5`，`..._push_ctrl`
+    has no port 'b_clk'）；均为 `.port(inst.modport)` 障碍解除后暴露的
+    既有后续问题。除上述 5 个模块外，仅 `pex16_phy_if_cpcie` 有
+    MISSING_DECL_USED -> MISSING_DECL_UNUSED 的既有 legacy 分类抖动
+    （compile_rc 不变），无其它 classification/compile_rc 变化。
 4. [ ] interface 自身端口在实例连接时被静默丢弃：生成
     `iface inst();` 无诊断。用例 `c06_iface_instance_ports`
     （Ch.6 p.148）。期望：保留实参连接（`inst(.clock(clock), ...)`）或
@@ -6319,7 +6335,7 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   `task-3-review.md`。实现后经独立 Review 及 Task 2b 修正（F1 显式 modport
   端口非 modport 后缀回 D2 `unresolved-interface`；F2 generate 局部接口实例
   非 modport 单成员后缀恢复 `unresolved-interface`；F3 增加 wrapped-parent
-  Verilator gate `if_modport_undecl`），未提交，未运行 x16_strip。
+  Verilator gate `if_modport_undecl`）；提交 `2b1c6bb`。
 - 实现要点（D1–D8）：
   * D1/D6：`InterfaceActual` 增加可选单个尾部 modport 后缀，解析
     `ScopedName(Dot)`/`MemberAccessExpression` 及位选链基名（标量、数组元素、
@@ -6359,7 +6375,7 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   `c06_modport_select` 移出 skip 并更新 README/计数/fixture 注释；e2e-basic
   新增 `if_modport`、`if_modport_elem`、`if_modport_undecl` 编译与 Verilator
   gate。
-- 验证（当前工作树，未提交）：
+- 验证（提交 `2b1c6bb` 前工作树）：
   * `cmake --build build -j8` 无警告；
   * `./build/tests/slang-mhdlc/mhdlc_tests "[modport]"`：29 用例/826 断言
     通过；完整单测 903 用例/11955 断言通过；
@@ -6390,4 +6406,45 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   `Output written on metahdl_doc.pdf (117 pages)`；同步到
   `docs/user_manual/metahdl_doc.pdf`（`cmp` 一致，`pdfinfo`：Pages 117，
   387180 bytes），org/tex/pdf 均已更新。
-- x16_strip 单次回归结果由 controller 在提交后补记（本任务未运行）。
+- x16_strip 回归（2026-12-18，提交 `2b1c6bb` / tests `c436f10` 后唯一一次
+  运行，`bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`，
+  rc=0；540 modules / 543 source files）：
+
+  | 项目 | 改前 | 改后 |
+  |---|---|---|
+  | 编译通过 | 312 | 313 |
+  | 编译失败（COMPILE_FAIL） | 228 | 227 |
+  | MATCH | 7 | 7 |
+  | MISSING_DECL_UNUSED | 100 | 101 |
+  | MISSING_DECL_USED | 3 | 2 |
+  | DECL_TYPE_DIFF | 175 | 176 |
+  | EXTRA_DECL | 14 | 14 |
+  | BODY_DIFF | 13 | 13 |
+  | MODULE_MISMATCH | 0 | 0 |
+  | 首错 `mhdl::infer.unresolved-interface` | 5 | 0 |
+  | 首错 `mhdl::infer.modport-mismatch` | 0 | 0 |
+  | 首错 `mhdl::infer.unknown-port` | 124 | 127 |
+  | 首错 `mhdl::infer.unresolved-width` | 13 | 14 |
+  | 首错总数 | 228 | 227 |
+
+  其余首错计数不变（`unknown-type` 26 -> 26、`mda-shape-unresolved`
+  47 -> 47、`instance-width-conflict` 6 -> 6、`generate-bounds-unresolved`
+  2 -> 2、`generate-cross-block-reference` 2 -> 2、
+  `mda-select-out-of-bounds` 2 -> 2、`unknown-package` 1 -> 1）。
+
+- 原 5 个 `unresolved-interface` 模块（12 个 `.port(base.modport)` 点）：
+  * `pex16_xdlh_common`：COMPILE_FAIL -> DECL_TYPE_DIFF（compile_rc 0，
+    type diff `PORT core_clk: input -> input logic` 等）；
+  * `pex16_xdlh_128b`：仍 COMPILE_FAIL，首错推进为
+    `xdlh_retrybuf.mhdl:251:17` `mhdl::infer.unresolved-width`（net
+    'xdlh_retryram_bus_regout' symbolic width candidates）；
+  * `pex16_DWC_pcie_ordrb_gc`、`pex16_DWC_pcie_ordrb_mtrx`、
+    `pex16_DWC_pcie_ordrb_tlpel`：仍 COMPILE_FAIL，首错推进为
+    `pex16_DWC_pcie_ordrb_tlpel.mhdl:60:5` `mhdl::infer.unknown-port`
+    （`pex16_DWC_pcie_ordrb_tlpel_push_ctrl` has no port 'b_clk'）。
+- 540 个模块中仅上述 5 个发生变化；另 `pex16_phy_if_cpcie` 为
+  MISSING_DECL_USED -> MISSING_DECL_UNUSED 的既有 legacy 分类抖动
+  （compile_rc 不变，与待办 32 记录一致），无其它 classification/
+  compile_rc 变化；未出现新错误类别，`unresolved-interface` 消失，
+  `modport-mismatch` 保持 0。新出现的首错（unknown-port/unresolved-width）
+  是 `.port(inst.modport)` 障碍解除后暴露的既有后续问题，不属本次回归。
