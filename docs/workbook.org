@@ -1817,7 +1817,20 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     `"[ib-parser]"` 28/437、`"[infer]"` 423/7331、`"[infer][generate]"`
     127/1753、`"[lower]"` 192/1606、`"[e2e]"` 58/566，golden 59，
     e2e-basic 两种模式 rc 0，两处 x16_strip 探针 0 条 `modport-mismatch` /
-    `interface-definition-not-found`。x16_strip 回归由控制器在提交后执行。
+    `interface-definition-not-found`。x16_strip 回归（2026-12-18，提交
+    `3f21086` 后一次运行，rc=0，540 个模块）：
+    - 编译失败 228 -> 228，MATCH 7 -> 7，其余分类计数不变（仅
+      `pex16_phy_if_cpcie` 与 `pex16_serdes_pipe_rx_128b130b_decode` 在
+      MISSING_DECL_UNUSED/USED 之间互换，属待办 32 记录的
+      `decl_emit.cpp` 悬空视图导致的分类随机翻转）；
+    - 首错 `mhdl::infer.modport-mismatch` 5 -> 0，5 个模块改报
+      `mhdl::infer.unresolved-interface`（0 -> 5）：`pex16_xdlh_128b`、
+      `pex16_xdlh_common`（`pex16_xdlh_common.mhdl:17` `.port(inst.modport)`
+      实参）、`pex16_DWC_pcie_ordrb_gc`/`_mtrx`/`_tlpel`
+      （`pex16_DWC_pcie_ordrb_tlpel.mhdl:48`，同类的 `.port(inst.modport)`
+      实参），即待办 SVUG 3 记录的单独限制，模块仍编译失败但不再误报
+      modport；其余 4 个之前只在依赖中带 `modport-mismatch` 的模块同样
+      转为该限制；无新增回归失败模块。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
