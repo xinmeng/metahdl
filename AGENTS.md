@@ -31,7 +31,7 @@
    形态与边界组合，全部纳入现有回归 runner 与 `ctest`（`tests/` 下对应
    测试目录及其 `CMakeLists.txt` 的 `add_test`），不得跳过。生成的
    SystemVerilog 必须通过 Verilator gate（复用
-   `tests/slang-mhdlc/verilator_lint.sh` 的 `verilator --lint-only --sv`
+   `tests/slang-mhdlc/scripts/verilator_lint.sh` 的 `verilator --lint-only --sv`
    检查），未通过者不得提交。代码必须交由独立于实现者的 `@dev-executor`
    Agent 完成 Review，Review 意见未处理完不得提交，不得跳过或由实现者
    自行替代。

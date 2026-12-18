@@ -777,6 +777,81 @@ AnnotateMacros = 1 << 5
     手册 Packages 补充校验规则，org/tex/pdf 同步（102 页）。定向 ctest
     12/12、全量 ctest 45/45 通过；独立 Review 通过（无 Critical/Important，
     minor 已处理）。
+9. [X] 整理 `tests/slang-mhdlc/` 目录与测试运行框架（2026-12-18 用户需求）：
+   创建 `source/` 统一存放所有 mhdl 测试源码与配套资产（示例：
+   `realproj/security_smmu/mhdl/security -> source/realproj/security`、
+   `realproj/security_smmu/mhdl/smmu -> source/realproj/smmu`、
+   `realproj/dwc/mhdl -> source/realproj/dwc`、
+   `realproj/dwc/x16_strip/mhdl -> source/realproj/x16_strip`、
+   `syntax/autogen -> source/syntax/autogen/{mhdl,ip}`，其它目录按同风格
+   迁移；用户确认整套资产迁入：expected/manifest/cases.conf 等一并搬入
+   source/，原套件目录只保留 run_test.sh/Makefile/README 等脚本与文档）；
+   创建 `scripts/` 保存可复用测试环境构造/执行/报告工具并重构全部 shell
+   测试脚本：每次测试在 `tests/slang-mhdlc/run_<YYYYMMDD>_<HHMMSS>/` 创建
+   测试根目录（每次新建并保留，gitignore），内含 `build/`（构建 mhdlc）、
+   `mhdl/`（作为 `-mb`，内含一个或多个指向 source 目录的符号链接）、
+   `sv/`（生成的 SV）、`run_test.log`、`report.html`（汇总各类错误数量；
+   表格 `| source | result (pass|fail) | error | warning | sv |`；result
+   可跳到 run_test.log 对应行，source 可跳到对应源文件，sv 可跳到对应
+   生成文件）。x16_strip 及 refresh 脚本的外部/生成语料快照放 source/。
+   全部 shell 套件（syntax/*、preprocessor/*、parameter/driver、
+   realproj/*、infer/top_integration 等）统一改用 scripts/ 工具与
+   run_<时间戳>/、report.html，保留各自断言语义；C++ Catch2 单测仍走
+   ctest，仅迁移其 fixture 源码到 source/。
+   （2026-12-19 完成：计划 `docs/plans/2026-12-18-tests-reorg.md`，分析
+   `/tmp/mhdlc-sdd/tests-reorg/analysis.md`，任务/Review 报告
+   `/tmp/mhdlc-sdd/tests-reorg/task-*.md`。`tests/slang-mhdlc/source/` 统一
+   存放全部测试资产：`realproj/{security,smmu,dwc,x16_strip,pcie,security_smmu,compare_wx}`、
+   `infer/top_integration`、`syntax/{autogen,golden,svug,e2e-basic}`、
+   `preprocessor/{dwc_macro_include,legacy_directives,preprocess_expand,preprocessor_syntax}`、
+   `parameter/driver`、`fixtures`（38 个）；x16 快照 540 个 `.mhdl` +
+   `testdata/` + `DWC_pcie_ctl.local.f` + `modules.tsv`，e2e/driver 确定性
+   生成 fixture 提升为 source 快照；原 suite 目录保留
+   `run_test.sh`/`run_probe.sh`/`run_compare_regression.sh`/`Makefile`/`README`/
+   refresh 脚本/helper/C++ 测试；删除 stale `parse_exec.mhdl` 与
+   `compare_wx/results.json`。`scripts/` 新增 `runner_env.sh`（原子唯一创建并
+   保留 `run_<YYYYMMDD>_<HHMMSS>`、相对 `mhdl` symlink、build staging
+   symlink/copy+lock/freshness、结果 API、EXIT trap、`RUNNER_REPORT_STATUS`、
+   `--source-root`、拒绝写入 source）、`report.py`（`report.html` +
+   行锚 `run_test.log.html`、诊断 code 汇总、五行表、多源/SV 链接、missing
+   校验、`--extra-summary`、`--suite-status`）与 `test_scripts.sh` 自测
+   （23 组）；迁移 `runner_log.sh`/`runner_build.sh`/`runner_build.mk`/
+   `verilator_lint.sh`。17 个 shell 入口（16 个 run_test/probe + compare_wx）
+   全部接入 runner_env，保留原断言/skip/退出码与
+   `--clean/--build/--update/--refresh`；普通 run 只读 source；x16 普通 run
+   用 source 快照，`--refresh` 生成并校验后有序替换快照（保留 testdata/
+   filelist）；security 用真实 `mhdl` 目录 + 文件 symlink（编译器不 follow
+   目录 symlink）并在报告说明；compare_wx 私有 copy 豁免已文档化；top/perf
+   使用 root `mhdl` symlink。文档更新 `tests/README.md`、6 个 suite README
+   与 `coverage_audit.md`、`AGENTS.md` 的 `scripts/verilator_lint.sh` 路径、
+   `.gitignore`（忽略 `run_*/`、source 不忽略）、CMake source/fixtures 宏与
+   `scripts-harness` ctest。验证：build rc 0；单测 `mhdlc_tests` 903 用例/
+   11955 断言；`test_scripts.sh` 23 组；代表性 suite 计数 autogen 111、
+   golden 59、svug 73/0/9、e2e-basic 38 行（174/14）、driver 39 行、
+   security 41 行（33 ok/8 error）、top 50（32/18）、real 75（61/14）、
+   dwc 11、compare_wx 52 行（28 BOTH_OK/0 drift，785/67）、perf 4、probe 4；
+   独立 Review F1–F9（High：slang-analysis 旧 helper 路径；Medium：report
+   诊断汇总、x16 报告状态；其余 help 无 run 目录、probe symlink、x16
+   refresh 顺序替换、security flat 残留、run dir 重试/source-root、文档/脚本）
+   全部修复并经 scoped re-review 通过（仅剩 L1 文档问题由 Task 7e 修复）；
+   并发 ctest -j4 7/7；130+ run 报告链接/锚点 0 缺失；source 未被写。
+   x16 最终单次回归（2026-12-19）：
+   `bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`
+   rc 0，run 目录 `tests/slang-mhdlc/run_20261219_012604`，543 source files /
+   540 modules，compile ok 313 / failed 227；分类 MATCH 7 /
+   MISSING_DECL_UNUSED 99 / MISSING_DECL_USED 4 / DECL_TYPE_DIFF 176 /
+   EXTRA_DECL 14 / BODY_DIFF 13 / MODULE_MISMATCH 0 / COMPILE_FAIL 227；首错
+   unknown-port 127 / mda-shape-unresolved 47 / unknown-type 26 /
+   unresolved-width 14 / instance-width-conflict 6 /
+   generate-bounds-unresolved 2 / generate-cross-block-reference 2 /
+   mda-select-out-of-bounds 2 / unknown-package 1；unresolved-interface 0 /
+   modport-mismatch 0；report.html 540 行（313 pass/227 fail），Status PASS
+   （`RUNNER_REPORT_STATUS` override banner），0 data-missing，
+   `report.tsv`/`report.md` 在 run 目录；MISSING_DECL_UNUSED/USED 101/2 ->
+   99/4 属既有 legacy 分类抖动（compile ok 数不变）。任务报告验证
+   scripts-harness/analysis-regression/并行子集/各 suite 通过；controller
+   最终全量 ctest `-E '^dwc-x16-strip$' --output-on-failure` 47/47 通过
+   （303.73 s，rc 0）。）
 
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
@@ -6448,3 +6523,123 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   compile_rc 变化；未出现新错误类别，`unresolved-interface` 消失，
   `modport-mismatch` 保持 0。新出现的首错（unknown-port/unresolved-width）
   是 `.port(inst.modport)` 障碍解除后暴露的既有后续问题，不属本次回归。
+
+* 开发记录（2026-12-19）：tests/slang-mhdlc 重组（source/ + scripts/ + run_<时间戳>/report.html）
+
+- 范围与计划：`docs/plans/2026-12-18-tests-reorg.md`（Tasks 1–7），分析报告
+  `/tmp/mhdlc-sdd/tests-reorg/analysis.md`，任务/Review/修复报告
+  `/tmp/mhdlc-sdd/tests-reorg/task-{1,2,3,4,5,6,6b-fix,7-review,7b-fix,7c-tests,7d-rereview,7e-docs}.md`
+  与 `progress.md`。仅测试目录与测试文档整理，无编译器/前端行为变化，未改
+  用户手册；未提交（嵌套 `tests/` 仓库改动待 controller 提交）。
+- 目录与资产（`tests/slang-mhdlc/source/`）：输入资产全部迁入 source：
+  * realproj：`security`（34 mhdl + 5 vh）、`smmu`（7）、`dwc`（11 mhdl +
+    expected/interface_summary.txt + lint_stubs.sv）、`x16_strip`（540 mhdl
+    快照 + testdata 8 个 + DWC_pcie_ctl.local.f 673 行 + modules.tsv 540 行）、
+    `pcie`（75 manifest 行；保留无扩展名文件与相对 `.mhdl` alias symlink）、
+    `security_smmu/manifest.tsv`（41 行）、`compare_wx`（expected_logic.tsv
+    28 行基线 + repro）；
+  * `infer/top_integration`（95P 50 mhdl + manifest 50 行）；
+  * `syntax/{autogen/{mhdl,ip,inc},golden/{mhdl,ip,expected,cases.conf},
+    svug/{mhdl,ip},e2e-basic/{mhdl,ip,ipbad}}`（59 golden cases；e2e 的
+    mberr/screen_msg/ipbad 等确定性 fixture 提升）；
+  * `preprocessor/{dwc_macro_include,legacy_directives,preprocess_expand,
+    preprocessor_syntax}/{mhdl,expected}`；
+  * `parameter/driver`（49 tracked + promoted max_fold/parent/parent_missing/
+    sv_leaf + gen_ok.sv/gen_param.sv，共 55）；`fixtures`（38）。
+  x16 快照/refresh 目标迁至 source；删除 stale
+  `syntax/e2e-basic/mhdl/parse_exec.mhdl` 与 `compare_wx/results.json`；原
+  suite 目录只保留 runner/Makefile/README/helper/C++ 测试/refresh 脚本。
+- scripts 公共层（`tests/slang-mhdlc/scripts/`）：
+  * `runner_env.sh`：`run_<YYYYMMDD>_<HHMMSS>` 原子唯一创建并永久保留
+    （`SLANG_MHDL_RUN_DIR` 可覆盖；仅对已存在路径冲突等待 1s 重试，上限默认
+    60，其它 mkdir 失败立即报错）、相对 source symlink（`runner_link_source`，
+    拒绝写入 source 目录）、build staging（默认相对 symlink 到主构建，支持
+    `MHDL_TEST_BUILD_COPY=1` 复制；freshness 检查 + `mkdir` 锁；含
+    `dwc_strip_module` 的 target 映射）、结果 API（`runner_case_begin/end`、
+    `runner_record_result`、`runner_diag_counts`、`runner_skip_suite`）、EXIT
+    trap 关闭未结束 case 并生成报告且保留退出码、`RUNNER_REPORT_STATUS`、
+    `--source-root`；
+  * `report.py`：自包含 `report.html` + `run_test.log.html` 行锚、按
+    severity/code 诊断汇总（`[Code]`/Verilator/未分类）、
+    `| source | result (pass|fail|skip) | error | warning | sv |` 表、多源/
+    多 SV 链接、目标缺失校验、skip/fail 兜底、`--extra-summary`（x16 分类、
+    compare_wx 统计、perf）、`--suite-status` override（banner 注明 fail 行数）；
+  * 迁移 `runner_log.sh`/`runner_build.sh`/`runner_build.mk`/
+    `verilator_lint.sh`；新增 `test_scripts.sh`（23 组，覆盖 report/runner/
+    并发/skip/外部 run dir/help/source 只读）。
+- 套件重构：17 个 shell 入口（15 `run_test.sh` + `run_probe.sh` +
+  compare_wx `run_compare_regression.sh`）全部接入 `runner_env.sh`，保留原有
+  断言/日志语义/skip 退出码（x16 skip 4；dwc/security/top/real/比较/probe
+  等 skip 0）与 `--clean/--build/--update/--refresh`、位置/环境覆盖。普通 run
+  只读 source；`--update`/`--refresh` 才写 source。特殊布局已文档化：
+  security 用真实 `mhdl/{security,smmu}` 目录 + 相对文件 symlink（编译器
+  discovery 不 follow 目录 symlink）并将输出镜像搬移到 `sv/<rel>.sv`，编译前
+  清理旧 flat 候选、每例后清理未引用 flat 片段；top/perf 用 root
+  `run/mhdl -> ../source/infer/top_integration`；probe 用
+  `mhdl -> ../source/realproj/x16_strip/testdata`；compare_wx 保留私有 copy
+  `run/compare/work`（保留历史嵌套布局与 `expected_logic.tsv` 基线，输出改到
+  `run/compare/`+`run/extra_summary.json`，不再写 `$HOME/tmp`）作为已接受
+  豁免；x16 普通 run 使用 committed 540-module 快照，`--refresh` 在临时目录
+  生成/校验（module 集/map 一致、文件存在）后有序替换更新快照并删除废弃
+  module，保留 testdata/filelist；x16 COMPILE_FAIL 行保留 `result=fail`，
+  suite 成功退出 0 时以 `RUNNER_REPORT_STATUS=pass` 生成 PASS + override
+  banner。
+- Review 与修复：独立 Review（task-7-review）发现 F1–F9：F1 High
+  `tests/slang-analysis/run_test.sh`/`Makefile` 旧 helper 路径（及
+  `AGENTS.md` 旧 `verilator_lint.sh` 路径）导致 analysis-regression ctest
+  失败；F2 Medium e2e-basic/compare_wx 直接捕获的诊断未进 run_test.log，报告
+  汇总少于行总数；F3 Medium x16 exit 0 但报告 FAIL；F4 `--help` 创建 run
+  目录与 FAIL 报告；F5 probe 缺 mhdl symlink / compare_wx 布局；F6 x16
+  refresh 先删后移非原子；F7 security flat 输出可能取到旧文件；F8 run dir
+  重试/source-root 传递；F9 文档/注释/未跟踪脚本。修复（task-7b-fix，
+  F1–F8 + docs）：F2 日志注入 `[capture]` 使行/日志/汇总一致（e2e 174/14、
+  compare_wx 785/67）；F3 增加 `--suite-status`/`RUNNER_REPORT_STATUS`；
+  F4 6 个支持 `-h|--help` 的入口在 env 初始化前退出 0；F6 有序替换；F7
+  删除 stale flat 候选并清理未引用片段；F8 有界重试 + `--source-root`；
+  Task 7c 扩充 harness 至 23 组；Task 7e 修复 scoped re-review
+  （task-7d-rereview）唯一 L1 文档/注释问题（`--help` 无 run 目录说明），
+  复审通过。
+- 文档：`tests/README.md`、6 个 suite README（autogen、svug、dwc、
+  dwc/real、security_smmu、top_integration）与 `autogen/coverage_audit.md`、
+  `AGENTS.md` 的 `tests/slang-mhdlc/scripts/verilator_lint.sh` 路径、
+  `tests/.gitignore`（忽略 `run_*/`、反忽略 `source/**`）、
+  `tests/slang-mhdlc/CMakeLists.txt`（`MHDLC_FIXTURE_DIR=source/fixtures`、
+  unit scratch 移到 `build/.../unit/{mhdl,sv}`、新增 `scripts-harness` ctest
+  timeout 120）。无编译器用户可见变化，未修改用户手册。
+- 验证结果：
+  * `cmake --build build -j8` rc 0；`mhdlc_tests` 903 用例/11955 断言通过；
+  * `bash tests/slang-mhdlc/scripts/test_scripts.sh`：23 组通过（18.2 s），
+    ctest `scripts-harness` 通过；
+  * 各 suite 代表性运行通过：autogen 111 行、golden 59、svug 73/0/9（82 行）、
+    e2e-basic 38 行（174/14）、driver 39 行、security 41 行（33 ok/8 error）、
+    top 50（32/18）、real 75（61/14）、dwc 11、compare_wx 52 行（28 BOTH_OK/
+    0 drift，785/67）、perf 4、probe 4（真实 module 缺失时 3 pass + 1 skip）；
+  * 并发 `ctest -j4` 7/7 通过；130+ run 目录报告链接/锚点 0 缺失、
+    `data-missing` 0、`source/` 未被写（digest 不变、`git diff -- source`
+    为空）；
+  * 全量 ctest `-E '^dwc-x16-strip$'`：修复前 46/47（唯一失败为 F1
+    analysis-regression）；修复后 `scripts-harness`/`analysis-regression`/
+    `e2e-basic`/`wx-compare` 定向 4/4 通过；controller 最终全量运行
+    `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure`
+    rc 0，47/47 通过（Total Test time 303.73 s）。
+  * x16_strip 最终单次回归（2026-12-19，controller）：
+    `bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`
+    rc 0，run 目录 `tests/slang-mhdlc/run_20261219_012604`；543 source files /
+    540 modules，compile ok 313 / failed 227；分类 MATCH 7 /
+    MISSING_DECL_UNUSED 99 / MISSING_DECL_USED 4 / DECL_TYPE_DIFF 176 /
+    EXTRA_DECL 14 / BODY_DIFF 13 / MODULE_MISMATCH 0 / COMPILE_FAIL 227；首错
+    unknown-port 127 / mda-shape-unresolved 47 / unknown-type 26 /
+    unresolved-width 14 / instance-width-conflict 6 /
+    generate-bounds-unresolved 2 / generate-cross-block-reference 2 /
+    mda-select-out-of-bounds 2 / unknown-package 1；unresolved-interface 0 /
+    modport-mismatch 0；report.html 540 行（313 pass / 227 fail），Status PASS
+    （override banner `Suite passed by status override; 227 row(s) marked
+    fail; exit code 0.`），0 data-missing；`report.tsv`/`report.md` 在 run
+    目录。MISSING_DECL_UNUSED/USED 由上次 101/2 变为 99/4 属既有 legacy
+    分类抖动（compile ok 数不变）。
+- 已知偏差/豁免：security 真实目录 + 文件 symlink 树（目录 symlink 不被
+  编译器 follow）；compare_wx 私有 copy `run/compare/work`（不满足顶级
+  `mhdl/` symlink / `sv/` 布局）；top/perf 使用 root `mhdl` symlink；x16
+  新增 `modules.tsv` 快照并在 exit 0 时使用 `RUNNER_REPORT_STATUS=pass`
+  （行仍标 fail，banner 说明）；run 目录每次新建并永久保留（已 gitignore，
+  不自动清理）；`--update`/`--refresh` 写 source 且不可并发运行。
