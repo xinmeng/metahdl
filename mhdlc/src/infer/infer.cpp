@@ -4266,7 +4266,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
                            const InferOptions& options,
                            const PackageDeclarations* externalPackageDeclarations,
                            const mhdlc::PackageTypes* externalPackageTypes,
-                           const std::vector<std::string>* externalGlobalDeclarations) {
+                           const std::vector<std::string>* externalGlobalDeclarations,
+                           const slang::SourceManager* sourceManager) {
   InferredModule result;
   result.ir = buildModuleIR(unit, moduleName, db);
 
@@ -4606,7 +4607,7 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
   }
 
   const std::vector<ResolvedInstance> instances =
-      resolveInstances(result.ir, db, result.diagnostics);
+      resolveInstances(result.ir, db, result.diagnostics, sourceManager);
 
   // An IB port type that itself recorded packed selectors on an unpacked type
   // (from `resolveNamedType` in the IP parser) fails closed when instantiated.
@@ -5082,7 +5083,8 @@ InferredModule inferModule(const MetaHDLModuleSyntax& unit, const std::string& m
       generateLocalNames,
       generateProceduralSites,
       result.diagnostics,
-      evaluateConstant};
+      evaluateConstant,
+      sourceManager};
   result.generates = inferGenerateLoops(result.ir, generateContext);
   interfaceArrays.validate(result.diagnostics);
 

@@ -5,6 +5,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -205,6 +206,12 @@ private:
   }
   void reportError(std::string code, std::string message, slang::SourceLocation location = {},
                    const slang::SourceManager* sourceManager = nullptr);
+  /// Records one printed error/warning for the end-of-compile summary table.
+  void recordDiagnosticSummary(bool error, std::string_view code) {
+    ++diagnosticCounts_[{error, std::string(code)}];
+  }
+  /// Prints the summary table when this invocation emitted any error/warning.
+  void printDiagnosticSummary() const;
 
   const Options& opt_;
   InputResolver& resolver_;
@@ -243,6 +250,8 @@ private:
   bool exitRequested_ = false;
   /// Number of error diagnostics printed so far in this invocation.
   size_t reportedErrors_ = 0;
+  /// Printed error/warning counts keyed by (isError, code) for the summary.
+  std::map<std::pair<bool, std::string>, size_t> diagnosticCounts_;
   /// Set when the error count passed --max-allowed-errors; no further file is
   /// parsed.
   bool errorLimitExceeded_ = false;
@@ -475,6 +484,7 @@ void Compiler::reportError(std::string code, std::string message,
                            const slang::SourceManager* sourceManager) {
   hadError_ = true;
   ++reportedErrors_;
+  recordDiagnosticSummary(true, code);
   if (sourceManager)
     printLocationPrefix(*sourceManager, location);
   else
@@ -492,9 +502,12 @@ void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
     if (diagnostic.severity == ControlSeverity::Error) {
       hadError_ = true;
       ++reportedErrors_;
+      recordDiagnosticSummary(true, diagnostic.code);
     }
-    else if (variables.warningIsFatal(diagnostic.location)) {
-      fatalWarning_ = true;
+    else if (diagnostic.severity == ControlSeverity::Warning) {
+      recordDiagnosticSummary(false, diagnostic.code);
+      if (variables.warningIsFatal(diagnostic.location))
+        fatalWarning_ = true;
     }
   }
   checkErrorLimit();
@@ -505,7 +518,10 @@ void Compiler::reportParserDiagnostics(const slang::SourceManager& sourceManager
                                        const MetaHDLVariables& variables) {
   // Successful parses can still carry warnings (e.g. a redefined macro); they
   // must be visible even when the driver exits 0.
-  printSlangDiagnostics(sourceManager, diagnostics);
+  printSlangDiagnostics(sourceManager, diagnostics,
+                        [this](bool isError, std::string_view code) {
+                          recordDiagnosticSummary(isError, code);
+                        });
   for (const auto& diagnostic : diagnostics) {
     if (diagnostic.isError()) {
       ++reportedErrors_;
@@ -531,9 +547,11 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
         severity = "error";
         hadError_ = true;
         ++reportedErrors_;
+        recordDiagnosticSummary(true, diagnostic.code);
         break;
       case infer::Severity::Warning:
         severity = "warning";
+        recordDiagnosticSummary(false, diagnostic.code);
         break;
       case infer::Severity::Note:
         severity = "note";
@@ -566,11 +584,76 @@ void Compiler::reportLowerError(const lower::LowerError& error,
   hadError_ = true;
   ++reportedErrors_;
   const lower::Diagnostic& diagnostic = error.diagnostic();
+  recordDiagnosticSummary(true, diagnostic.code);
   printLocationPrefix(sourceManager, diagnostic.location);
   printSeverityLabel("error");
   screenPrintf(": %s [%s]\n", diagnostic.message.c_str(),
                diagnostic.code.c_str());
   checkErrorLimit();
+}
+
+void Compiler::printDiagnosticSummary() const {
+  if (diagnosticCounts_.empty())
+    return;
+
+  struct Row {
+    bool error;
+    std::string code;
+    size_t count;
+  };
+  std::vector<Row> rows;
+  rows.reserve(diagnosticCounts_.size());
+  for (const auto& [key, count] : diagnosticCounts_)
+    rows.push_back(Row{key.first, key.second, count});
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    if (a.error != b.error)
+      return a.error;
+    if (a.count != b.count)
+      return a.count > b.count;
+    return a.code < b.code;
+  });
+
+  size_t severityWidth = std::string_view("severity").size();
+  size_t codeWidth = std::string_view("code").size();
+  size_t countWidth = std::string_view("count").size();
+  for (const auto& row : rows) {
+    severityWidth = std::max(
+        severityWidth, std::string_view(row.error ? "error" : "warning").size());
+    codeWidth = std::max(codeWidth, row.code.size());
+    countWidth = std::max(countWidth, std::to_string(row.count).size());
+  }
+
+  auto padRight = [](std::string_view text, size_t width) {
+    std::string result(text);
+    if (result.size() < width)
+      result.append(width - result.size(), ' ');
+    return result;
+  };
+  auto padLeft = [](std::string_view text, size_t width) {
+    std::string result;
+    if (text.size() < width)
+      result.append(width - text.size(), ' ');
+    result += text;
+    return result;
+  };
+  std::string table;
+  auto appendRow = [&](std::string_view severity, std::string_view code,
+                       std::string_view count) {
+    table += padRight(severity, severityWidth);
+    table += "  ";
+    table += padRight(code, codeWidth);
+    table += "  ";
+    table += padLeft(count, countWidth);
+    table += '\n';
+  };
+  appendRow("severity", "code", "count");
+  appendRow(std::string(severityWidth, '-'), std::string(codeWidth, '-'),
+            std::string(countWidth, '-'));
+  for (const auto& row : rows) {
+    appendRow(row.error ? "error" : "warning", row.code,
+              std::to_string(row.count));
+  }
+  screenWrite(table);
 }
 
 void Compiler::registerInterface(const ModuleInterface& iface, std::string_view lookupName) {
@@ -724,6 +807,7 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
       // instantiating location when one is available.
       hadError_ = true;
       ++reportedErrors_;
+      recordDiagnosticSummary(true, "uncoded");
       if (sourceManager)
         printLocationPrefix(*sourceManager, location);
       else
@@ -970,7 +1054,8 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     inferred = infer::inferModule(
         *unit, variables.modname, moduleDb_, &packageConstants_,
         infer::InferOptions{.warnWidthMismatch = opt_.warnWidthMismatch},
-        &packageDeclarations_, &packageTypes_, &globalDeclarations_);
+        &packageDeclarations_, &packageTypes_, &globalDeclarations_,
+        &parsed->sourceManager());
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.infer", "inference failed for module '" + variables.modname +
@@ -1068,6 +1153,8 @@ int Compiler::run() {
                  "rule-applications=%zu\n",
                  stats.rules, stats.regexCompiles, stats.applications);
   }
+
+  printDiagnosticSummary();
 
   // Printed last so that the user sees why the compiler stopped.
   if (errorLimitExceeded_) {

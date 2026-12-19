@@ -1190,7 +1190,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   const size_t constraintBegin = context.constraints.size();
 
   std::vector<ResolvedInstance> resolved =
-      resolveInstances(local, context.db, context.diagnostics);
+      resolveInstances(local, context.db, context.diagnostics, context.sourceManager);
 
   std::vector<ParamEnv> instanceEnvs;
   instanceEnvs.reserve(resolved.size());

@@ -21,6 +21,10 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceLocation.h"
 
+namespace slang {
+class SourceManager;
+} // namespace slang
+
 namespace mhdlc::infer {
 
 /// How a signal is driven. W4b2 (Verilog-2001 output) uses it to choose
@@ -455,6 +459,9 @@ struct GenerateInferenceContext {
   /// Module-level constant-call evaluator forwarded to instance parameter and
   /// port range folding inside generate scopes.
   ConstantCallEvaluator constantCallEvaluator;
+  /// Optional source manager used to append `(<line>:<column>)` to
+  /// `mhdl::infer.unknown-port` messages resolved inside generate scopes.
+  const slang::SourceManager* sourceManager = nullptr;
   /// Product of the iteration counts of every enclosing constant loop. A
   /// driver inside such a loop reaches an outer net once per iteration, just
   /// like the equivalent unrolled copies would.
@@ -560,6 +567,7 @@ InferredModule inferModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const PackageDeclarations* externalPackageDeclarations = nullptr,
                            const mhdlc::PackageTypes* externalPackageTypes = nullptr,
                            const std::vector<std::string>* externalGlobalDeclarations =
-                               nullptr);
+                               nullptr,
+                           const slang::SourceManager* sourceManager = nullptr);
 
 } // namespace mhdlc::infer
