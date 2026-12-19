@@ -852,7 +852,7 @@ AnnotateMacros = 1 << 5
    scripts-harness/analysis-regression/并行子集/各 suite 通过；controller
    最终全量 ctest `-E '^dwc-x16-strip$' --output-on-failure` 47/47 通过
    （303.73 s，rc 0）。）
-10. [ ] tests 报告与 mhdlc `--verbose` 增强（2026-12-19 用户需求）：
+10. [X] tests 报告与 mhdlc `--verbose` 增强（2026-12-19 用户需求）：
     1) 检查 `tests/slang-mhdlc/{parameter,preprocessor,realproj,syntax}` 与
        `source/` 是否仍有重复内容；重复的删除，仅剩脚本/C++ 单测/helper 等
        非重复内容保留（已核查当前无内容重复，保留全部脚本与单测源）。
@@ -867,7 +867,38 @@ AnnotateMacros = 1 << 5
        使 `-l` log 进入屏幕/run_test.log，`report.html` 需包含该 log 内容
        （内嵌日志查看器 + `mhdlc -l` log 展示区）。需补定向测试、独立
        Review、用户手册同步（org/tex/pdf）与 workbook 记录。
-11. [ ] `mhdl::infer.unknown-port` 报错补充端口在 mhdl 源文件中的位置
+    已完成（2026-12-19）：(1) 重复目录核查：对
+    `tests/slang-mhdlc/{parameter,preprocessor,realproj,syntax}` 与
+    `source/` 做 SHA-256 比较，0 重复文件、0 空目录；仅保留脚本/C++ 单测/
+    helper/README，全部保留。(2) `report.py` 重写：只生成 `report.html`
+    （旧 154 个 `run_test.log.html` 已删除，不再生成/链接）；所有链接
+    `target="_blank" rel="noopener noreferrer"`，source/sv/result 改为
+    `report.html#view=source:<rel>` / `#view=sv:<rel>` /
+    `#view=log&line=<n>`，footer 链到 raw `run_test.log`/`results.tsv`/
+    `report.html`；内嵌 `<script type="application/json" id="viewer-data">`
+    （source/sv/log，JSON 转义 `<`/`>`/`&`/U+2028/U+2029），内联 CSS/JS
+    查看器带行号、`.mhdl`/`.sv`/`.v`/`.vh`/`.svh` 轻量语法高亮、日志
+    `id="L<n>"` 行锚与越界/缺失提示、`hashchange` 路由；`id="compiler-log"`
+    区块解析并转义展示 `-l` log 行（新格式+旧格式兼容），诊断解析跳过
+    这些行；修复独立 Review F2–F4（空日志越界提示、`Object.create(null)`
+    关键字表、Python/JS 统一按 LF 分行并保留行内 U+2028/U+2029）。(3)
+    `mhdlc --verbose`：`options.hh/cpp` 解析并在 usage 说明，`driver.cpp`
+    `appendLog` 将 `-l` 日志行原样写到 stdout，可带/不带 `-l`（带 `-l` 时
+    与文件逐字节一致，不带时仅屏幕输出不建文件）；Review F1 修复：日志
+    文件打不开时仍打印 `--verbose` 行。所有 shell suite 正常编译加
+    `--verbose`（usage/version 探针保持原样），run log/report 含 `-l` 内容；
+    各 suite README 去掉旧 `run_test.log.html`，`tests/README.md` 同步
+    查看器/compiler-log/verbose 说明。(4) 定向测试与 Review：`options_test`
+    `--verbose` 解析/usage，`e2e_compile` 8 个 `[verbose]` 变体 + F1，
+    `test_scripts.sh` 23→27 组（链接/查看器/viewer-data 注入/转义/JS node
+    检查/compiler-log/外部 run dir/runner verbose 集成/F2–F4）；最终
+    `mhdlc_tests` 926 用例/12144 断言、`test_scripts.sh` 27 组、
+    `ctest -E 'dwc-x16-strip'` 46/46 通过；用户手册 org/tex/pdf 已同步
+    （118 页）。已知偏差：run_test.log 因 `--verbose` 变长且报告内嵌数据
+    未压缩（x16 样例 report ~28.6 MB，生成 <1 s）；内嵌日志/源码将 CRLF
+    规范化为 LF（孤立 CR 与 U+2028/U+2029 保留行内）；旧保留 run 目录中
+    旧版 report.html 对已删除 `run_test.log.html` 的引用失效。
+11. [X] `mhdl::infer.unknown-port` 报错补充端口在 mhdl 源文件中的位置
     （`(<line>:<column>)`），例如
     `... error: module 'perseus1_ptwrp_stub' has no port 'dft_dummy_in' (149:4) [mhdl::infer.unknown-port]`
     （2026-12-19 用户需求）。`resolveInstances` 当前只有 `SourceLocation`；
@@ -877,7 +908,22 @@ AnnotateMacros = 1 << 5
     location 有效时追加 ` (<line>:<column>)`；补定向测试与 e2e/CLI 验证，
     确保现有测试/断言与 manifest 校验不破坏；若用户可见诊断消息变化按
     AGENTS 同步用户手册（org/tex/pdf）与 workbook。
-12. [ ] `mhdlc` 编译结束时在屏幕打印本次编译的 Error/Warning 汇总表
+    已完成（2026-12-19）：`resolveInstances` 增加可选尾参
+    `const slang::SourceManager* sourceManager = nullptr`，`inferModule`
+    增加同名可选尾参并将 `GenerateInferenceContext.sourceManager` 在
+    infer/generate 路径转发；driver 唯一调用点传
+    `&parsed->sourceManager()`，直接单测调用默认 `nullptr` 保持旧行为。
+    `net_graph.cpp` 在 `sourceManager && location.valid()` 时于
+    `module '<m>' has no port '<p>'` 末尾追加 ` (<line>:<column>)`
+    （取端口名 token 位置，诊断前缀不变），无效/缺失时回退旧消息。
+    定向测试：`e2e_compile` 4 变体（显式 named、implicit named、generate
+    内实例、多 unknown-port 跨行列）断言精确前缀与后缀；`infer_direction`
+    直接调用 fallback 单测；CLI probe 得到
+    `module 'modexpr' has no port 'o' (4:66) [mhdl::infer.unknown-port]`。
+    用户手册 Known Limitations 的示例更新为 `(4:9)` 并说明列号来源与回退
+    （org/tex/pdf 118 页）。最终 `mhdlc_tests` 926/12144、27 harness 组、
+    ctest 46/46 通过。
+12. [X] `mhdlc` 编译结束时在屏幕打印本次编译的 Error/Warning 汇总表
     （`severity | code | count`，按 error 优先、同 severity count 降序、
     code 升序，类似 report.html 诊断表），并把原
     `Fatal: Too many errors (M > N)` 放在表格之后（2026-12-19 用户需求，
@@ -886,6 +932,72 @@ AnnotateMacros = 1 << 5
     无 code 归 uncoded；仅当存在至少一条 error/warning 时打印表格以免污染
     干净编译输出）；补定向测试与 e2e 适配、更新用户手册（org/tex/pdf）、
     workbook 记录与独立 Review。
+    已完成（2026-12-19）：driver 新增
+    `std::map<std::pair<bool,std::string>, size_t> diagnosticCounts_` 与
+    `recordDiagnosticSummary`，在 `reportError`、control Error/Warning、
+    slang `printSlangDiagnostics` 回调（Error/Fatal/Warning，Note/Ignored
+    跳过）、infer Error/Warning（Note 跳过）、lower error 及 IB 解析 catch
+    `uncoded` 记录；`printDiagnosticSummary` 在统计行之后、`Fatal: Too many
+    errors (M > N)` 之前打印（Fatal 仍为最后一行），仅当存在 error/warning
+    时打印；列 `severity  code  count` 两空格分隔，列宽按表头/内容取最大，
+    code 左对齐、count 右对齐；排序 error 优先、同 severity count 降序、
+    code 升序；`-l`/`--verbose` 日志行、`[M-MSG]`/`[M-Exit]`、stats、
+    `cannot find file`/`unsupported source file` 等早期 direct 消息不计入，
+    干净编译 stdout 为空。定向测试：`e2e_compile` 6 组（干净/仅 warning/
+    多 code 排序与对齐/`--max-allowed-errors` 表格在 Fatal 前/IB catch
+    `uncoded`/verbose 交互不计日志行），适配
+    `legacy_directives/expected/{protect,protected,unprotected}.err` 与
+    e2e-basic 诊断行计数断言；probe 验证多 code、limit、warning、
+    exitonwarning、干净编译与 uncoded。用户手册汇总表章节与 F2 修正
+    （仅统计标准 error/warning 诊断；早期 driver 消息 exit 1/2 且不产生
+    表格；`Fatal` 位置说明）已同步（org/tex/pdf 118 页）。
+13. [X] 调整 `-l`/`--verbose` 日志行格式（2026-12-19 用户需求）：
+    - 实例行由 `instance <mod> <source> <file>:<line>:<col>` 改为
+      `<file>:<line>:<col> instantiate '<mod>' [with parameters <list>].`
+      （带参数覆盖时输出中括号内容，如
+      `mhdl/pcie_x4_ram_parity_check.mhdl:20:1 instantiate 'pcie_parity_check' [with parameters .DATA_WD(9), .PROT_WD(2), .PROT_RANGE(8), .PARITY_MODE(1)].`；
+      无参数覆盖省略 `[with parameters ...]`，仅保留末尾 `.`；不再在实例行列 module source 路径）。
+    - 模块/接口 found 行由 `<mod> <source> ports=N params=M` 改为
+      `'<mod>' found <source> ports=N params=M`。
+    - 同步更新 `report.py` compiler-log 解析（兼容新格式/旧日志可选）、
+      测试（e2e_compile instance-log、scripts test_scripts compiler-log 等）、
+      文档（tests README/用户手册如提及行格式，PDF 重建）与 workbook 记录；
+      补定向测试 + 独立 Review。
+    已完成（2026-12-19）：driver `logInterfaces` 输出
+    `'<name>' found <source> ports=<N> params=<M>`；实例日志改为
+    `<file>:<line>:<column> instantiate '<module>' [with parameters <list>].`
+    （无 override 省略中括号，实例行不再含 module source；`<module>` 可为
+    模块或 interface）。参数覆盖由 `compactSyntaxText`/
+    `formatParameterOverrides` 生成：按源序 `, ` 分隔，named 与 MetaHDL
+    `P = expr` 统一为 `.P(expr)`，ordered 保留紧凑表达式文本（多行折叠、
+    based literal/inside/字符串等保真，仅规范化 token 间空白），空 `#()`
+    无中括号；generate 内实例与 unresolved 实例同样记录。`report.py`
+    `INSTANCE_LOG_RE`/`INTERFACE_LOG_RE` 同时接受新格式与旧
+    `instance <mod> <source> <loc>` / `<module> <source> ports=...` 日志，
+    诊断解析跳过日志行；Review 确认接口声明实例仅记 instantiate 行、
+    无 found 行（用户手册据此修正 F1）。测试：`e2e_compile` 旧断言适配 +
+    `[instance-log]` 参数覆盖变体/unresolved/generate/interface（`[verbose]`
+    12 例、`[instance-log]` 等共 19 例）、`parameter/driver` 与
+    `test_scripts.sh`（27 组，新增 new-format-only 组与混合旧日志兼容）；
+    `mhdlc_tests` 926/12144、27 harness、ctest 46/46 通过。用户手册
+    日志格式章节、选项表与 tests README 说明更新（org/tex/pdf 118 页）。
+14. [X] report.html 诊断汇总表（`diagnostic-codes` 表）列宽自适应内容
+    （2026-12-19 用户需求）：当前 `.diag-table` 继承 `width: 100%` 导致
+    浏览器把列拉宽/不均；改为按内容自适应列宽（`width: auto`/
+    `table-layout: auto`，必要时 nowrap/fit-content），保持表头/排序/
+    count 右对齐/链接等行为不变；补/更新 report.py harness 测试并核对
+    实际 report.html。
+    已完成（2026-12-19）：`report.py` CSS 将 `table.diag-table` 从共享
+    `width: 100%` 组拆出，改为 `width: auto; max-width: 100%;
+    table-layout: auto;`；severity/首列与 `.num` nowrap，code 列
+    `overflow-wrap: anywhere; word-break: break-word`，诊断表保持表头/
+    排序/count 右对齐/链接/`sev-error`/`sev-warning` 不变；
+    `table.results`/`table.extra-table`/`table.kv-table` 仍为
+    `width: 100%`。测试：`test_scripts.sh` 的 `report_diag_mixed` 增加
+    CSS 契约解析断言（diagnostic-codes 结构/行/class/num、diag-table 显式
+    `width:auto`+`table-layout:auto`/`max-width`、无 `width:100%` 覆盖、
+    其它三表仍 `width:100%`），27 组通过；Review 核对 fresh run report CSS
+    及 Node 语法/运行时验证通过。
 
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
@@ -6677,3 +6789,86 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   新增 `modules.tsv` 快照并在 exit 0 时使用 `RUNNER_REPORT_STATUS=pass`
   （行仍标 fail，banner 说明）；run 目录每次新建并永久保留（已 gitignore，
   不自动清理）；`--update`/`--refresh` 写 source 且不可并发运行。
+
+* 开发记录（2026-12-19）：report.html 查看器/--verbose、unknown-port 位置、编译汇总表与日志格式
+
+- 范围与报告：待办 item 10–14（2026-12-19 用户需求）；任务/评审报告
+  `/tmp/mhdlc-sdd/{report-verbose,unknown-port,compile-summary,log-format,report-css}/`、
+  最终独立 Review `/tmp/mhdlc-sdd/final-review/{review.md,progress.md}`、
+  本次文档/验证报告 `/tmp/mhdlc-sdd/final-review/task-docs-workbook.md`。
+  主 worktree 既有未提交改动（driver.cpp log-format、手册 org/tex/pdf、
+  workbook、nested tests 仓库全部改动）全部保留；未 commit。
+- 编译器 `--verbose`（item 10）：`Options.verbose` 解析/usage 文档；`appendLog`
+  把 `-l` 日志行原样打印到 stdout，可与 `-l` 同用（stdout 与日志文件逐字节
+  一致）或单独使用（只打印不建文件）；日志文件打不开时保留
+  `mhdlc: cannot open log file '<file>'` 且 `--verbose` 仍输出（Review F1）。
+  所有 shell suite 正常编译加 `--verbose`（usage/version 探针不变），
+  `run_test.log` 与 report 包含 `-l` 内容。`tests/README.md` 与各 suite
+  README 同步查看器/verbose/compiler-log 说明（stale
+  `run_test.log.html` 引用移除）。
+- `report.html` 查看器（item 10）：`report.py` 重写为只生成 `report.html`；
+  旧 154 个 `run_test.log.html` 清理且不再生成/链接；所有链接
+  `target="_blank" rel="noopener noreferrer"`；source/sv/result href 改为
+  `#view=source:<rel>` / `#view=sv:<rel>` / `#view=log&line=<n>`（footer
+  链 raw log/results/report）。内嵌 `<script id="viewer-data">` 含
+  source/sv/log（JSON 转义 `<`/`>`/`&`/U+2028/U+2029，确定性输出），内联
+  CSS/JS 查看器支持行号、`.mhdl`/`.sv`/`.v`/`.vh`/`.svh` 语法高亮、日志
+  `id="L<n>"` 锚与高亮滚动、越界/缺失提示、`hashchange`；`id="compiler-log"`
+  解析并转义列新/旧格式 `-l` 行，诊断解析跳过日志行。Review F2–F4 修复：
+  空日志越界警告、关键字表 `Object.create(null)`、Python/JS 统一按 LF
+  分行（CRLF 规范化，孤立 CR/U+2028/U+2029 保留行内）。
+- unknown-port 位置（item 11）：`resolveInstances`/`inferModule` 可选尾参
+  `SourceManager*`，`GenerateInferenceContext` 在 infer/generate 转发，
+  driver 传 `&parsed->sourceManager()`；有效位置时消息末尾追加
+  ` (<line>:<column>)`（取端口名 token 位置，诊断前缀不变），null/无效
+  回退旧消息。测试：e2e 4 变体（显式/implicit/generate/多端口）、
+  infer_direction 直接调用 fallback 单测、CLI probe 与手册示例更新。
+- 编译汇总表（item 12）：driver `diagnosticCounts_` 统计标准
+  `error:`/`warning:` 诊断（driver reportError、control、slang parser
+  callback、infer、lower、IB parse catch `uncoded`；note/Ignored 跳过），
+  在统计行后、`Fatal: Too many errors (M > N)` 前打印；格式/列宽/排序
+  （error 优先、count 降序、code 升序、count 右对齐）；无诊断不打印，
+  `-l`/verbose 日志、stats、早期 direct 消息不计入。测试：e2e 6 组、
+  适配 legacy_directives `.err` 与 e2e-basic 诊断行计数；probe 覆盖多 code/
+  limit/warning/exitonwarning/clean/uncoded。手册明确仅统计标准诊断，
+  `cannot find file`/`unsupported source file` exit 1、usage 错误 exit 2
+  且不产生表格（Review F2）。
+- 日志行新格式（item 13）：found 行 `'<name>' found <source> ports=N params=M`；
+  实例行 `<file>:<line>:<col> instantiate '<module>' [with parameters <list>].`
+  （无覆盖省略中括号，不再含 module source）；参数覆盖 `.P(expr)`/
+  MetaHDL `A = expr`→`.A(expr)`/ordered 紧凑文本，源序 `, ` 分隔，
+  generate/unresolved 覆盖；接口声明实例仅 instantiate 行、无 found 行
+  （手册按 Review F1 准确说明；found 行仅 loaded/compiled module）。
+  `report.py` 兼容新/旧日志；e2e/parameter driver/test_scripts/手册/README
+  同步。
+- 诊断表 CSS（item 14）：`table.diag-table` 拆出 `width: auto;
+  max-width: 100%; table-layout: auto;`，severity/首列/.num nowrap，code
+  列 `overflow-wrap:anywhere; word-break:break-word`；results/extra/kv 保持
+  `width: 100%`；`test_scripts.sh` 增加 CSS 契约解析断言并核对实际
+  report.html。
+- 手册与文档：`docs/user_manual/org/metahdl_doc.org` 同步汇总表（F2）、
+  `--verbose`/日志新格式（F1 interface found 修正）、unknown-port `(4:9)`
+  示例与 compiler mode `-l --verbose` 示例；PTY 重建 118 页，
+  `docs/user_manual/org/metahdl_doc.pdf` 与 `docs/user_manual/metahdl_doc.pdf`
+  `cmp` 一致（tex 同步导出）。`tests/README.md` 检查后与新实现一致，无需
+  修改。`git diff --check` 无输出。
+- 验证数据：最终独立 Review（2026-12-19）确认无代码/测试缺陷，仅 F1/F2
+  两项 Low 文档问题且本次已修复；`mhdlc_tests` 926 用例/12144 断言；
+  `test_scripts.sh` 27 组；`ctest --test-dir build -E 'dwc-x16-strip' -j4`
+  46/46（94.08 s，含 `dwc-x16-strip-probe`）；未运行全量 `dwc-x16-strip`；
+  `tests/slang-mhdlc/source/` 无额外写入、无 `run_test.log.html` 残留；
+  重复目录核查 0 重复文件/0 空目录；x16 样例 report ~28.6 MB/生成 <1 s。
+- 偏差与风险：
+  * 既有偏差保留：旧保留 run 目录的旧版 `report.html` 对已删除
+    `run_test.log.html` 的链接失效；compare_wx 私有 copy
+    `run/compare/work`；security 真实目录+文件 symlink 树；top/perf root
+    `mhdl` symlink；x16 `modules.tsv` 快照与 exit 0 时
+    `RUNNER_REPORT_STATUS=pass` override；run 目录保留不自动清理；
+    `--update`/`--refresh` 写 source 且不可并发。
+  * 本次新增：`--verbose` 使 `run_test.log` 变长且 report 内嵌数据未压缩
+    （x16 样例 ~28.6 MB）；内嵌日志/源码 CRLF 规范化为 LF（孤立 CR 与
+    U+2028/U+2029 保留行内，非原始字节等价）；接口声明不产生 found 行
+    与早期 driver 消息不进汇总表为有意行为并已在手册说明；
+    `mhdlc: cannot open log file` 可能按 appendLog 批次数重复打印且 exit 0。
+  * 既有未处理小项：`source/preprocessor/preprocess_expand/expand.err`
+    为未被 runner 引用的旧 warning-only 快照（Review 观察，未改动）。

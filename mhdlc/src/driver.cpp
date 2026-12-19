@@ -1,6 +1,7 @@
 #include "mhdlc/driver.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -55,11 +56,107 @@ void appendLog(const Options& opt, const std::vector<std::string>& lines) {
 void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& interfaces) {
   std::vector<std::string> lines;
   for (const auto& interface : interfaces) {
-    lines.push_back(interface.name + ' ' + interface.sourcePath + " ports=" +
+    lines.push_back('\'' + interface.name + "' found " + interface.sourcePath + " ports=" +
                    std::to_string(interface.ports.size()) + " params=" +
                    std::to_string(interface.params.size()));
   }
   appendLog(opt, lines);
+}
+
+/// True for characters that would merge adjacent tokens if printed without
+/// whitespace between them (identifiers, keywords, literals, system names).
+bool isCompactWordChar(char c) {
+  const unsigned char uc = static_cast<unsigned char>(c);
+  return std::isalnum(uc) != 0 || c == '_' || c == '$';
+}
+
+/// Prints @a node's tokens compactly on one line: trivia is dropped and a
+/// single space is inserted only where two adjacent tokens would otherwise
+/// merge. Token spelling, including based-literal and escaped-identifier text,
+/// is preserved; newlines/tabs inside a token are flattened to spaces so the
+/// result is always safe for a single log line.
+std::string compactSyntaxText(const slang::syntax::SyntaxNode& node) {
+  std::string result;
+  bool hasPrev = false;
+  bool prevWasIntegerBase = false;
+  char prevLast = '\0';
+  for (auto it = node.tokens_begin(); it != node.tokens_end(); ++it) {
+    const slang::parsing::Token token = *it;
+    if (token.isMissing())
+      continue;
+    const std::string_view raw = token.rawText();
+    if (raw.empty())
+      continue;
+    // `8'hff` is stored as `8` / `'h` / `ff` tokens; the IntegerBase token
+    // must stay glued to its digits, so it never triggers a separator.
+    if (hasPrev && !prevWasIntegerBase && isCompactWordChar(prevLast) &&
+        isCompactWordChar(raw.front()))
+      result += ' ';
+    for (char c : raw) {
+      if (c == '\r' || c == '\n' || c == '\t')
+        result += ' ';
+      else
+        result += c;
+    }
+    prevLast = result.back();
+    prevWasIntegerBase = token.kind == slang::parsing::TokenKind::IntegerBase;
+    hasPrev = true;
+  }
+  return result;
+}
+
+/// Formats parameter overrides in source order: named overrides and MetaHDL
+/// `A = expr` spellings as `.A(expr)`, ordered overrides as their expression
+/// text, comma+space separated without extra whitespace.
+std::string formatParameterOverrides(
+    const slang::syntax::ParameterValueAssignmentSyntax* parameters) {
+  using namespace slang::syntax;
+  if (!parameters)
+    return {};
+
+  std::vector<std::string> parts;
+  for (const auto* assignment : parameters->parameters) {
+    if (!assignment)
+      continue;
+    if (assignment->kind == SyntaxKind::NamedParamAssignment) {
+      const auto& named = assignment->as<NamedParamAssignmentSyntax>();
+      std::string part = ".";
+      part += named.name.valueText();
+      part += '(';
+      if (named.expr)
+        part += compactSyntaxText(*named.expr);
+      part += ')';
+      parts.push_back(std::move(part));
+      continue;
+    }
+
+    const auto& ordered = assignment->as<OrderedParamAssignmentSyntax>();
+    const ExpressionSyntax* expr = ordered.expr;
+    // MetaHDL spells named parameter overrides as `A = 2`; the parser stores
+    // them as an assignment expression in an ordered slot.
+    if (expr && expr->kind == SyntaxKind::AssignmentExpression) {
+      const auto& binary = expr->as<BinaryExpressionSyntax>();
+      if (binary.left && binary.left->kind == SyntaxKind::IdentifierName &&
+          binary.right) {
+        std::string part = ".";
+        part += binary.left->as<IdentifierNameSyntax>().identifier.valueText();
+        part += '(';
+        part += compactSyntaxText(*binary.right);
+        part += ')';
+        parts.push_back(std::move(part));
+        continue;
+      }
+    }
+    parts.push_back(expr ? compactSyntaxText(*expr) : std::string());
+  }
+
+  std::string result;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i != 0)
+      result += ", ";
+    result += parts[i];
+  }
+  return result;
 }
 
 std::string canonicalPath(const std::string& path) {
@@ -123,6 +220,9 @@ void printDiagnostic(const slang::SourceManager& sourceManager, ControlSeverity 
 struct DependencyRef {
   std::string moduleName;
   slang::SourceLocation location;
+  /// Parameter override clause of a MetaHDL instance; null for instances
+  /// without overrides and for W3 data-declaration instances.
+  const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
 };
 
 struct StackEntry {
@@ -345,21 +445,18 @@ std::vector<std::string> Compiler::preferredModuleSources(std::string_view name)
   return {};
 }
 
-/// The source file an instantiated name resolves to, for the -l log.
+/// The instance log line for the -l log: `<file>:<line>:<col> instantiate
+/// '<module>' [with parameters <list>].` The module definition source is
+/// reported by the separate found line.
 std::string Compiler::instanceLogLine(const DependencyRef& dependency,
                                        const slang::SourceManager& sourceManager) const {
-  std::string source;
-  const std::vector<std::string> preferred = preferredModuleSources(dependency.moduleName);
-  if (!preferred.empty() && (preferred.size() == 1 || opt_.fastDepend))
-    source = preferred.front();
-  else if (const ModuleInterface* module = moduleDb_.findLoaded(dependency.moduleName))
-    source = module->sourcePath;
-  else if (const IbInterfaceInfo* interface = moduleDb_.findInterface(dependency.moduleName))
-    source = interface->sourcePath;
-  else
-    source = "<unresolved>";
-  return "instance " + dependency.moduleName + ' ' + source + ' ' +
-         formatSourceLocation(sourceManager, dependency.location);
+  std::string line = formatSourceLocation(sourceManager, dependency.location) +
+                     " instantiate '" + dependency.moduleName + "'";
+  const std::string overrides = formatParameterOverrides(dependency.parameters);
+  if (!overrides.empty())
+    line += " [with parameters " + overrides + "]";
+  line += '.';
+  return line;
 }
 
 std::optional<std::string> Compiler::findModuleSource(std::string_view name,
@@ -405,7 +502,7 @@ void Compiler::collectMemberDependencies(
       if (!instance.moduleName.isMissing())
         dependencies.push_back(
             DependencyRef{std::string(instance.moduleName.valueText()),
-                          instance.moduleName.location()});
+                          instance.moduleName.location(), instance.parameters});
       return;
     }
     case SyntaxKind::GenerateRegion:

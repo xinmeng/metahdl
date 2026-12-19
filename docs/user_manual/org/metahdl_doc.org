@@ -2277,14 +2277,44 @@ written to standard output, so they can be redirected together with
 to a file or piped to another program the colors are removed automatically,
 and the environment variable ~NO_COLOR~ turns them off as well.
 
+When a compilation produces at least one standard ~error:~ or
+~warning:~ diagnostic, the compiler prints a summary table at the end
+of the output.  The columns are ~severity~, ~code~ and ~count~,
+separated by two spaces, and the ~count~ column is right-aligned.  Error
+rows come before warning rows; rows of the same severity are sorted by
+descending count and then by code.  ~note~ diagnostics are not listed,
+errors without a code (for example an error caught while parsing an IB
+source) are listed as ~uncoded~, and ~-l~ / ~--verbose~ log lines are
+not counted.  A clean compilation prints no table.  For example:
+
+#+begin_example
+severity  code                       count
+--------  -------------------------  -----
+error     mhdl::infer.unknown-port       1
+warning   mhdl::infer.unused-signal      2
+Fatal: Too many errors (1 > 0)
+#+end_example
+
+The ~Fatal: Too many errors (1 > 0)~ line appears only when the error
+limit described below is reached; the table itself is printed whenever
+the compiler reported standard errors or warnings.  Early driver
+messages are not diagnostics and are not listed in the table:
+~mhdlc: cannot find file '<file>'~ and ~mhdlc: unsupported source file
+'<file>'~ are printed directly and exit with status 1, and command-line
+usage errors (unknown options, missing or invalid search directories,
+an unreadable file list) print ~mhdlc: <message>~ and exit with status
+2; a run that fails only through such a message prints no summary
+table.  ~mhdlc: cannot open log file '<file>'~ is likewise printed
+directly and not summarized.
+
 When a compilation produces many errors, ~--max-allowed-errors N~ stops it
 early: once more than ~N~ errors have been reported, no further file is
-parsed and the compiler exits with code 1 after printing
-~Fatal: Too many errors (M > N)~ as its last line, where ~M~ is the number
-of errors reported in this run: with ~--max-allowed-errors 5~ and 14 errors
-reported, the last line is ~Fatal: Too many errors (14 > 5)~.  Warnings are
-not counted, and the file in which the limit is crossed still reports all
-of its own errors.
+parsed and the compiler exits with code 1 after printing the summary
+table and then ~Fatal: Too many errors (M > N)~ as its last line, where
+~M~ is the number of errors reported in this run: with
+~--max-allowed-errors 5~ and 14 errors reported, the last line is
+~Fatal: Too many errors (14 > 5)~.  Warnings are not counted, and the file
+in which the limit is crossed still reports all of its own errors.
 
 The recognized options are listed below.  Options are case sensitive;
 ~-l~ and ~-L~ are different options.
@@ -2299,7 +2329,8 @@ The recognized options are listed below.  Options are case sensitive;
 | ~-D~                 | name[=value]| Define a preprocessor macro, as in GCC or VCS. Can be repeated.                   |
 | ~-f~                 | file        | Read additional input paths from a file list.                                     |
 | ~-o~                 | directory   | Output base directory (default: current directory).                              |
-| ~-l~                 | file        | Append the interface summary of loaded IP modules and the source file resolved for each instantiation to a log file. |
+| ~-l~                 | file        | Append a line for each loaded or compiled module (resolved source, port and parameter counts) and each instantiation (location, module or interface, parameter overrides) to a log file. |
+| ~--verbose~          |             | Print the content that ~-l~ writes to its log file to the screen (standard output) as well; may be used with ~-l~ or alone. |
 | ~-C~                 |             | Copy every ~.v~ / ~.sv~ source touched by the compiler into the output tree.      |
 | ~-CL~                |             | Emit source line directives that map generated code back to the .mhdl source.           |
 | ~-L~                 |             | Do not emit source line directives; overrides ~-CL~.                                    |
@@ -2317,7 +2348,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
 | ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it from its source position on (see [[#macros-and-includes][Macros and Includes]]). |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
-| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and ~Fatal: Too many errors (M > N)~ is printed as the last line before the compiler exits, where ~M~ is the number of errors reported in this run. The default is ~-1~: every error is reported. |
+| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and after the diagnostic summary table ~Fatal: Too many errors (M > N)~ is printed as the last line before the compiler exits, where ~M~ is the number of errors reported in this run. The default is ~-1~: every error is reported. |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
 | ~--version~          |             | Print the compiler version, e.g. ~version 2.0 (slang 11.0.0)~.                     |
@@ -2325,18 +2356,46 @@ The recognized options are listed below.  Options are case sensitive;
 |----------------------+-------------+----------------------------------------------------------------------------------|
 
 The log file name may be attached to the option (~-lcompile.log~) or
-passed as the next argument.  Each loaded module appends a summary line
-~<module> <source> ports=<N> params=<N>~.  While a MetaHDL source is
-compiled, every instantiation statement it contains (including those
-nested in generate blocks) appends a line
-~instance <name> <source> <file>:<line>:<col>~, where ~<name>~ is the
-instantiated module or interface, ~<source>~ is the source file the
-compiler resolved for it (a ~.mhdl~, ~.sv~ or ~.v~ file in the usual
-resolution order, or the file that defines an already loaded module or
-interface) and the last field is the location of the instantiated name.
-~<source>~ is ~<unresolved>~ when no source or loaded definition
-matches the name; the matching ~mhdl::driver.missing-module~ or
-~mhdl::driver.ambiguous-module~ diagnostic explains why.  The
+passed as the next argument.  The log contains two kinds of lines.
+Each module definition the compiler loads or compiles appends a found
+line ~'<name>' found <source> ports=<N> params=<M>~, where ~<name>~ is
+its name, ~<source>~ is the source file the compiler resolved for it
+(a ~.mhdl~, ~.sv~ or ~.v~ file in the usual resolution order), and
+~ports~ / ~params~ are its port and parameter counts.  Interface
+declarations never append a found line.  While a MetaHDL source is
+compiled, every instantiation statement it contains
+(including those nested in generate blocks) appends a line
+~<file>:<line>:<column> instantiate '<module>' [with parameters <list>].~
+where ~<file>:<line>:<column>~ is the location of the instantiated
+name and ~<module>~ is the instantiated module or interface.  The
+~[with parameters <list>]~ part is omitted when the instantiation has
+no parameter overrides.  Parameter overrides are listed in source
+order, separated by a comma and a space: named overrides and MetaHDL
+~P = expr~ overrides appear as ~.P(expr)~, and ordered expressions
+keep their expression text.  For example:
+
+#+begin_example
+top.mhdl:20:1 instantiate 'ram' [with parameters .DATA_WD(9), .PROT_WD(2)].
+'ram' found ip/ram.sv ports=4 params=7
+top.mhdl:4:1 instantiate 'child'.
+#+end_example
+
+The instance line does not include the instantiated module's source
+file; for a module instance the corresponding ~found~ line provides
+it.  An unresolved instance still logs its instantiation line but has
+no ~found~ line; the matching ~mhdl::driver.missing-module~ or
+~mhdl::driver.ambiguous-module~ diagnostic explains why.  An interface
+declaration instance (for example ~bus_if bus();~ for a SystemVerilog
+interface, or an inline MetaHDL interface declaration) likewise logs
+only its instantiation line and has no ~found~ line.  The
+~--verbose~ option prints the same log lines to the screen (standard
+output) as they are written to the log file.  It may be combined with
+~-l~, in which case the screen and the log file receive the same
+content, or used without ~-l~ to print the lines only on screen.
+Without ~--verbose~, ~-l~ keeps its usual behavior.  If the log file
+given with ~-l~ cannot be opened, the compiler reports
+~mhdlc: cannot open log file '<file>'~ and, with ~--verbose~, still
+prints the log lines on screen.  The
 preprocessor include path is built in a
 fixed order: the ~-I~
 directories in command-line order, then the ~-mb~ tree and every ~-ib~
@@ -2400,6 +2459,9 @@ mhdlc -mb rtl -o build -verilog --eliminate-case-modifier rtl/top.mhdl
 
 # Keep `line directives so tool messages point at the .mhdl source
 mhdlc -mb rtl -o build -CL rtl/top.mhdl
+
+# Append the -l log lines to compile.log and also print them on screen
+mhdlc -mb rtl -o build -l compile.log --verbose rtl/top.mhdl
 #+end_src
 
 ** Design Analysis Mode
@@ -2774,8 +2836,12 @@ moda u (a, b, y);       // error: mhdl::infer.unknown-port
 
 The leading bare identifier is a legacy same-name connection item, so
 the instance is lowered as ~.a(a)~, ~.b(b)~, ~.y(y)~.  The compiler
-reports error "module 'moda' has no port 'a'" (and similarly for each
-actual that is not a port of ~moda~).  Ordered connections themselves
+reports error "module 'moda' has no port 'a' (4:9)" (and similarly for
+each actual that is not a port of ~moda~).  The parenthesized
+~(line:column)~ appended to the message is the location of the port
+name in the MetaHDL source, matching the location prefix of the
+diagnostic, and is omitted when no source location is available.
+Ordered connections themselves
 are supported; only the leading bare identifier is ambiguous with the
 legacy form, so start the list with a parenthesized actual, a literal,
 or a non-identifier expression when port order differs from signal
