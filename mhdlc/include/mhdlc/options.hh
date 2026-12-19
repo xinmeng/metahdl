@@ -21,6 +21,7 @@ struct Options {
   std::string outputBase = ".";
   std::vector<std::string> defines; // -D
   std::string logFile;              // -l
+  bool verbose = false;             // --verbose
   bool copySources = false;         // -C
   bool lineDirective = false;       // -CL (opt-in)
   bool preserveIfdef = false;       // -E

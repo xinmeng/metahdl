@@ -130,6 +130,8 @@ options:
   -o         Specify output base directory.
              METAHDL_OUTPUT_PATH environment variable.
   -lXXX      Output summary of current compilation into log file XXX.
+  --verbose  Print the content that -l writes to its log file to stdout (screen).
+             May be used together with -l or without -l.
   -d <phase> Debug a compiler phase: pp|parse|infer|emit (replaces -dml/-dmp/-dsl/-dsp).
   --python PATH
              Python interpreter used by design-analysis-mode (new in mhdlc).
@@ -225,6 +227,8 @@ Options parseCommandLine(int argc, char** argv) {
       opt.logFile = requireValue(argc, argv, i, arg);
     else if (startsWith(arg, "-l"))
       opt.logFile = arg.substr(2);
+    else if (arg == "--verbose")
+      opt.verbose = true;
     else if (arg == "-f")
       opt.fileLists.push_back(requireValue(argc, argv, i, arg));
     else if (arg == "-D")

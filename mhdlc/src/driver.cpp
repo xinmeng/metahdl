@@ -30,18 +30,25 @@ namespace {
 
 namespace fs = std::filesystem;
 
-/// Appends @a lines to the -l log file.
+/// Appends @a lines to the -l log file and, with --verbose, prints the same
+/// lines to stdout.
 void appendLog(const Options& opt, const std::vector<std::string>& lines) {
-  if (opt.logFile.empty() || lines.empty())
+  if (lines.empty() || (opt.logFile.empty() && !opt.verbose))
     return;
 
-  std::ofstream log(opt.logFile, std::ios_base::app);
-  if (!log) {
-    screenPrintf("mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
-    return;
+  if (!opt.logFile.empty()) {
+    std::ofstream log(opt.logFile, std::ios_base::app);
+    if (!log) {
+      screenPrintf("mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
+    } else {
+      for (const auto& line : lines)
+        log << line << '\n';
+    }
   }
-  for (const auto& line : lines)
-    log << line << '\n';
+  if (opt.verbose) {
+    for (const auto& line : lines)
+      screenPrintf("%s\n", line.c_str());
+  }
 }
 
 void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& interfaces) {
