@@ -14,6 +14,10 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceLocation.h"
 
+namespace slang {
+class SourceManager;
+} // namespace slang
+
 namespace mhdlc::infer {
 
 /// How an instance port connection was written in the MetaHDL source.
@@ -130,8 +134,11 @@ inline bool identicalTypeState(const TypeState& lhs, const TypeState& rhs) {
 /// Resolves every instance connection rule of @a ir into concrete net names.
 /// Emits `mhdl::infer.unknown-module` warnings for modules missing from the
 /// database and `mhdl::infer.unknown-port` errors for bad explicit ports.
+/// When @a sourceManager is provided, the `unknown-port` message ends with the
+/// port name's `(<line>:<column>)`.
 std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const mhdlc::ModuleDB& db,
-                                               std::vector<Diagnostic>& diagnostics);
+                                               std::vector<Diagnostic>& diagnostics,
+                                               const slang::SourceManager* sourceManager = nullptr);
 
 /// Cumulative connection-rule work of this process.
 ///

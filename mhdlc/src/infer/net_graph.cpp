@@ -12,6 +12,7 @@
 
 #include "mhdlc/module_db.hh"
 #include "mhdlc/infer/width.hh"
+#include "slang/text/SourceManager.h"
 
 namespace mhdlc::infer {
 namespace {
@@ -467,7 +468,8 @@ const NetGraph::Node* NetGraph::find(std::string_view name) const {
 }
 
 std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleDB& db,
-                                               std::vector<Diagnostic>& diagnostics) {
+                                               std::vector<Diagnostic>& diagnostics,
+                                               const slang::SourceManager* sourceManager) {
   std::vector<ResolvedInstance> result;
   result.reserve(ir.instances.size());
   // Interface instances are not signals in the module scope; collect their
@@ -751,10 +753,14 @@ std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const ModuleD
                                    return connection.portName == portName;
                                  });
           if (it == resolved.connections.end()) {
-            diagnostics.push_back(Diagnostic::error(
-                "mhdl::infer.unknown-port",
-                "module '" + instance.moduleName + "' has no port '" + portName + "'",
-                named.portName.location()));
+            std::string message =
+                "module '" + instance.moduleName + "' has no port '" + portName + "'";
+            const slang::SourceLocation location = named.portName.location();
+            if (sourceManager && location.valid())
+              message += " (" + std::to_string(sourceManager->getLineNumber(location)) +
+                         ":" + std::to_string(sourceManager->getColumnNumber(location)) + ")";
+            diagnostics.push_back(
+                Diagnostic::error("mhdl::infer.unknown-port", std::move(message), location));
             continue;
           }
           const mhdlc::PortInfo* portInfo =
