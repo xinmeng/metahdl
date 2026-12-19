@@ -310,7 +310,8 @@ bool hasErrors(const slang::Diagnostics& diagnostics) {
 }
 
 void printSlangDiagnostics(const slang::SourceManager& sourceManager,
-                           const slang::Diagnostics& diagnostics) {
+                           const slang::Diagnostics& diagnostics,
+                           const SlangDiagnosticCallback& onPrinted) {
   slang::DiagnosticEngine engine(sourceManager);
   for (const auto& diagnostic : diagnostics) {
     const slang::DiagnosticSeverity severity =
@@ -336,6 +337,7 @@ void printSlangDiagnostics(const slang::SourceManager& sourceManager,
         continue;
     }
 
+    const std::string code = std::string(slang::toString(diagnostic.code));
     const std::string location = formatSourceLocation(sourceManager, diagnostic.location);
     if (!location.empty())
       screenPrintf("%s: ", location.c_str());
@@ -344,7 +346,14 @@ void printSlangDiagnostics(const slang::SourceManager& sourceManager,
     printSeverityLabel(severityText);
     screenPrintf(": %s [%s]\n",
                   engine.formatMessage(diagnostic).c_str(),
-                  std::string(slang::toString(diagnostic.code)).c_str());
+                  code.c_str());
+    if (onPrinted) {
+      if (severity == slang::DiagnosticSeverity::Error ||
+          severity == slang::DiagnosticSeverity::Fatal)
+        onPrinted(true, code);
+      else if (severity == slang::DiagnosticSeverity::Warning)
+        onPrinted(false, code);
+    }
   }
 }
 
