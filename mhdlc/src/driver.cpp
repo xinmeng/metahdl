@@ -1293,7 +1293,8 @@ int Compiler::run() {
 
 int runCompiler(const Options& opt) {
   const std::vector<std::string> includePaths = preprocessorIncludePaths(opt);
-  InputResolver resolver(opt.mhdlBase, opt.ipBases, opt.includePaths, opt.fastDepend);
+  InputResolver resolver(opt.mhdlBase, opt.ipBases, opt.svSearchPaths,
+                         opt.includePaths, opt.fastDepend);
   resolver.scan();
   ModuleDB moduleDb(resolver, includePaths, opt.defines);
   Compiler compiler(opt, resolver, moduleDb, includePaths);

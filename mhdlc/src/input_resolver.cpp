@@ -33,9 +33,16 @@ std::string describeList(const std::vector<std::string>& files) {
 } // namespace
 
 InputResolver::InputResolver(std::string mhdlBase, std::vector<std::string> ipBases,
+                             std::vector<std::string> svSearchPaths,
                              std::vector<std::string> includePaths, bool firstWins) :
     mhdlBase_(std::move(mhdlBase)), ipBases_(std::move(ipBases)),
-    includePaths_(std::move(includePaths)), firstWins_(firstWins) {}
+    svSearchPaths_(std::move(svSearchPaths)), includePaths_(std::move(includePaths)),
+    firstWins_(firstWins) {}
+
+InputResolver::InputResolver(std::string mhdlBase, std::vector<std::string> ipBases,
+                             std::vector<std::string> includePaths, bool firstWins) :
+    InputResolver(std::move(mhdlBase), std::move(ipBases), {}, std::move(includePaths),
+                  firstWins) {}
 
 void InputResolver::scan() {
   files_.clear();
@@ -72,6 +79,26 @@ void InputResolver::scan() {
     addRoot(mhdlBase_, "-mb");
   for (const auto& base : ipBases_)
     addRoot(base, "-ib");
+
+  // -y roots are searched non-recursively: only direct .v/.sv source files
+  // are indexed (no subdirectories, no .mhdl, no headers).
+  for (const auto& dir : svSearchPaths_) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec))
+      throw UsageError("-y directory '" + dir + "' does not exist");
+    for (const auto& entry : fs::directory_iterator(
+             dir, fs::directory_options::skip_permission_denied)) {
+      std::error_code fileEc;
+      if (!entry.is_regular_file(fileEc))
+        continue;
+      const std::string ext = entry.path().extension().string();
+      if (ext != ".v" && ext != ".sv")
+        continue;
+      std::string path = entry.path().string();
+      if (seen.insert(path).second)
+        files_.push_back(std::move(path));
+    }
+  }
 
   std::sort(files_.begin(), files_.end());
   for (const auto& file : files_) {
@@ -110,6 +137,10 @@ std::optional<std::string> InputResolver::findFile(std::string_view name) const 
   }
   for (const auto& base : ipBases_) {
     if (auto found = searchBase(base))
+      return found;
+  }
+  for (const auto& dir : svSearchPaths_) {
+    if (auto found = searchBase(dir))
       return found;
   }
 

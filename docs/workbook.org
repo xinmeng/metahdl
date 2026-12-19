@@ -1124,6 +1124,21 @@ AnnotateMacros = 1 << 5
     `e2e-basic` 与 `driver` 各 2 场景（含 Verilator lint）。Review 仅 1 个
     Low 已修复（`-f` 目录检测，同 item 17）；无其它 findings。
 
+19. [X] 修正 `-y` 语义（2026-12-19 用户需求）：`-y` 不再作为 `-ib` 别名；
+    `-y DIR` 只增加单个非递归 SV search path（仅搜索该目录直接包含的
+    `.v`/`.sv` 文件，不递归子目录，不加入 include path/header 查找）；
+    `-ib DIR` 保持递归搜索（含子目录及 header/include path）。需更新
+    usage/用户手册（org/tex/pdf）、options/e2e/driver 测试（原 -y alias 测试
+    改为 svSearchPaths/非递归对照 -ib 递归）、workbook 与独立 Review。
+    （已完成（2026-12-19）：`Options::svSearchPaths` 独立于 `ipBases`；
+    `-y` 仅非递归索引直接 `.v`/`.sv` 并校验目录存在
+    （`-y directory '<dir>' does not exist`），不索引 `.mhdl`/header、不加入
+    include path；`findFile` 直接候选在 `-ib` 之后、`byFileName_` 之前；
+    `-ib` 递归与 include/header 行为不变。usage/手册（org/tex/pdf 123 页）
+    与 options/input-resolver/e2e_compile/e2e-basic/driver 测试同步；独立
+    Review 仅 2 个 Low 文档项并已修复。详见文末开发记录。）
+
+** 编译器：全面 Review 发现的问题（2026-12-15）
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
 前端、推断、Lowering、测试/文档四路独立 Review 的结论。先记录待办，
@@ -7127,3 +7142,52 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   通过（322.20 s；首次全量 e2e-basic `screen_tty` 偶发失败，单独重复 5 次及
   组合运行通过后全量重跑通过）；手册 org/tex/pdf 同步 123 页且 PDF `cmp`
   一致；未跑全量 `dwc-x16-strip`；`git diff --check` 干净。
+
+* 开发记录（2026-12-19）：修正 `-y` 语义为非递归单个 SV search path
+
+- 范围与报告：待办 item 19（`-y` 不再作为 `-ib` 别名，`-y DIR` 仅非递归
+  搜索该目录直接 `.v`/`.sv`，`-ib DIR` 递归；计划
+  `docs/plans/2026-12-19-y-nonrecursive.md`），2026-12-19 用户需求。实现/
+  测试/文档/修复/评审报告
+  `/tmp/mhdlc-sdd/y-nonrecursive/{task-1-report.md,task-2-tests.md,task-docs.md,review.md,fix-low-report.md}`；
+  主 worktree 既有未提交改动与 tests 仓库改动保留；未 commit。
+- 实现：`options.hh/.cpp` 新增 `svSearchPaths`；`-y` push 到
+  `svSearchPaths`，`-ib` 仍 push 到 `ipBases`（各自保留命令行顺序；跨选项
+  不保留交错顺序，且 `findFile` 恒先查 `ipBases_`）；usage 更新为
+  `-y DIR` 非递归单目录/仅直接 `.v`/`.sv`/not an include path，
+  `-ib` 递归说明。响应文件 `-f` 与 design-analysis-mode 透传保持。
+  `preprocessorIncludePaths` 不变（仅 `-I`/`+incdir+`/`-mb`/`-ib`）。
+  `input_resolver.hh/.cpp` 新增 5 参构造（保留 4 参兼容重载供既有测试）；
+  `scan()` 校验每个 `-y` 目录存在（`UsageError("-y directory '<dir>' does
+  not exist")`，文件/目录不存在同样），使用非递归 `directory_iterator`，
+  仅直接 regular `.v`/`.sv` 入 `files_`/`byModule_`/`byFileName_`（共享
+  `seen` 去重）；不递归、不索引 `.mhdl`、不入 `headerFiles`/
+  `byHeaderStem_`；`findFile` 增加直接 `-y` 候选（位于 `-I`/`+incdir+`/
+  `-mb`/`-ib` 之后、`byFileName_` 之前）；`-ib` 递归与
+  include/header 行为不变；`driver.cpp` 传入 5 参构造。
+- 测试：`options_test`（替换 alias 用例为 svSearchPaths/ipBases 区分、
+  重复/混用顺序、缺值/`-yip1`/响应文件/design-analysis 透传、usage 断言）、
+  `input_resolver_test`（`-y` 直接 `.v`/`.sv`、嵌套忽略、`.mhdl`/header
+  忽略、`-ib` 递归、`findFile` bare name、目录缺失精确错误）、
+  `e2e_compile_test`（direct/nested 对照、`.mhdl`/`.svh`/`.vh`/include
+  行为、`-y`+`-ib` 双顺序、missing dir/file-as-dir、bare input）、
+  `e2e-basic`/`driver` 新增 `vcs_y_nonrecursive` 场景（Verilator lint）与
+  `-y` 缺目录/`-h` 断言。C++ e2e 用 `elaborationError`，shell 用 Verilator
+  gate；`tests/README.md` 无 VCS/-y 文本无需改。
+- 文档：`docs/user_manual/org/metahdl_doc.org` 选项表/VCS 段/include
+  path/示例/Known Limitations 全部更新为非递归 `-y` 语义并移除别名/等价旧
+  说法；tex/PDF 重建 123 页，`docs/user_manual/metahdl_doc.pdf` 与 org 下
+  PDF `cmp` 一致。Review 修复：手册混用 `-y`/`-ib` 顺序表述改为各选项列表
+  内部保序（不声称跨选项交错），`-h` `-y` usage 补 `not an include path`
+  并同步 `options_test` 精确断言。
+- Review 与修复：独立 Review 判定实现/测试无缺陷，仅 2 个 Low 文档项
+  （上述）已修复；无其它 findings。验证数据：`cmake --build build -j8`
+  无新告警；`mhdlc_tests` 969 用例/13127 断言通过；`test_scripts.sh` 29 组
+  通过；定向 `ctest -R '^(options|input-resolver|e2e-compile|e2e-basic|driver|scripts-harness)$'`
+  6/6 通过；全量 `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure`
+  47/47 通过（367.11 s）；`git diff --check` 主/tests 均干净；tests 仅 5 个
+  预期修改文件；无 source 写入与额外 report 产物；未运行全量 `dwc-x16-strip`。
+- 边界/偏差：`-y` 短选项不支持 `-yDIR` 粘连形式；显式输入名经 `findFile`
+  直接 `-y` 候选不按扩展名过滤（`.svh`/`.mhdl` 显式作为输入文件仍可解析，
+  但 header 索引/include path/模块索引均不含它们）；`-y` 指向普通文件报
+  `-y directory '<dir>' does not exist`；跨 `-y`/`-ib` 交错顺序不保留。

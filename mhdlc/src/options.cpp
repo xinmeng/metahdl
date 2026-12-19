@@ -216,7 +216,7 @@ options:
              and may list several directories separated by `+'.
   -mb        Specify MetaHDL Base directory, all subdirectories are searched.
   -ib        Specify IP Base directory, all subdirectories are searched.
-  -y DIR     Alias for -ib; specify an IP Base directory (may be repeated).
+  -y DIR     Add a single SV search directory (not recursive); only direct .v/.sv files are searched; not an include path.
   -D         Define macro as used in VCS or GCC.
   +define+NAME[=VALUE][+...]
              VCS-style macro definition(s); equivalent to -D. May be repeated
@@ -383,8 +383,10 @@ Options parseCommandLine(int argc, char** argv) {
       if (opt.mhdlBase.empty())
         throw UsageError("-mb requires a non-empty directory");
     }
-    else if (arg == "-ib" || arg == "-y")
+    else if (arg == "-ib")
       opt.ipBases.push_back(requireValue(argc, argv, i, arg));
+    else if (arg == "-y")
+      opt.svSearchPaths.push_back(requireValue(argc, argv, i, arg));
     else if (arg == "--no-sanity-check")
       opt.noSanityCheck.push_back(requireValue(argc, argv, i, arg));
     else if (arg == "-h")

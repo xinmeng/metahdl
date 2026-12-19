@@ -17,6 +17,7 @@ struct Options {
   std::vector<std::string> fileLists;    // -f response files encountered, including nested
   std::vector<std::string> includePaths; // -I
   std::vector<std::string> ipBases;      // -ib
+  std::vector<std::string> svSearchPaths; // -y (non-recursive SV search dirs)
   std::string mhdlBase;                  // -mb
   std::string outputBase = ".";
   std::vector<std::string> defines; // -D

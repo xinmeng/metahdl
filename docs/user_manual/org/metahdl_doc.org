@@ -762,7 +762,7 @@ ram u_flat ( addr(addr), .din(din), we; dout(dout) );
 Parameters are overridden in the usual named form
 ~module #(.NAME(value)) inst (...);~; positional overrides are also
 accepted.  The compiler resolves the instantiated module through the
-search path (~-mb~, ~-ib~ and ~-I~), so directions and widths are
+search path (~-mb~, ~-ib~, ~-y~ and ~-I~), so directions and widths are
 known and connection widths are traced into the wrapper.
 
 An instance may be an array, with one or more dimensions; the array
@@ -1835,8 +1835,10 @@ A macro is defined with ~`define~ and used as ~`name~; function-like
 macros take arguments in the SystemVerilog form.  ~`undef~ removes one
 macro, ~`undefineall~ removes every macro, and ~`include~ searches the
 include path: the ~-I~ and ~+incdir+~ directories in command-line
-order, then the ~-mb~ and ~-ib~ / ~-y~ trees with all their
+order, then the ~-mb~ and ~-ib~ trees with all their
 subdirectories, then the directories listed in ~METAHDL_SEARCH_PATH~.
+The ~-y~ library search directory is not an include path and is not
+searched by ~`include~.
 Macros may also be defined from the command line with ~-D~ or
 ~+define+~.  In generated code a
 remaining expansion can be annotated with the original call (see
@@ -2532,7 +2534,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~+incdir+~           | dir[+dir...]| Add one or more MetaHDL/SystemVerilog include search paths, separated by ~+~; equivalent to repeated ~-I~. May be repeated. |
 | ~-mb~               | directory   | MetaHDL base directory; all subdirectories are searched. May be given only once.  |
 | ~-ib~               | directory   | IP base directory; all subdirectories are searched. May be repeated.              |
-| ~-y~                 | directory   | Alias for ~-ib~: IP base directory; all subdirectories are searched. May be repeated. |
+| ~-y~                 | directory   | Add one SystemVerilog library search directory (non-recursive); only ~.v~ / ~.sv~ files directly in it are searched for modules and sources. May be repeated. Use ~-ib~ for a recursive tree and includes, or ~-I~ / ~+incdir+~ for includes. |
 | ~-D~                 | name[=value]| Define a preprocessor macro, as in GCC or VCS. Can be repeated.                   |
 | ~+define+~           | name[=value][+...] | Define one or more preprocessor macros, separated by ~+~; equivalent to repeated ~-D~. May be repeated. |
 | ~-f~                 | file        | Read additional command-line arguments (options and input files) from a response file; may be repeated and nested. Tokens are separated by whitespace or newlines; ~//~ starts a comment to end of line (whole line or inline); blank lines and legacy ~#~ lines are ignored. |
@@ -2563,11 +2565,11 @@ The recognized options are listed below.  Options are case sensitive;
 | ~-h~                 |             | Print the usage message.                                                          |
 |----------------------+-------------+----------------------------------------------------------------------------------|
 
-The VCS-style options ~+incdir+~, ~+define+~ and ~-y~ are equivalents
-of ~-I~, ~-D~ and ~-ib~.  ~+incdir+DIR~ appends a directory to the
-include search path, ~+define+NAME~ or ~+define+NAME=VALUE~ defines a
-preprocessor macro, and ~-y DIR~ adds an IP base directory.  Each may
-be repeated and may be freely mixed with its ~-I~ / ~-D~ / ~-ib~
+The VCS-style options ~+incdir+~ and ~+define+~ are equivalents
+of ~-I~ and ~-D~.  ~+incdir+DIR~ appends a directory to the
+include search path, and ~+define+NAME~ or ~+define+NAME=VALUE~
+defines a preprocessor macro.  Each may
+be repeated and may be freely mixed with its ~-I~ / ~-D~
 counterpart, preserving command-line order.  The argument of ~+incdir+~
 or ~+define+~ may list several values separated by ~+~:
 ~+incdir+inc1+inc2~ is equivalent to ~-I inc1 -I inc2~, and
@@ -2577,11 +2579,25 @@ segments, including a bare ~+incdir+~ or ~+define+~, a leading or
 trailing ~+~, or repeated ~++~, are ignored without error.  Because
 ~+~ is always a separator, a directory path or macro value that
 itself contains ~+~ cannot be expressed with ~+incdir+~ or
-~+define+~; use ~-I~ or ~-D~ instead.  ~-y~ accepts its directory as
-a separate argument (~-y DIR~, not ~-yDIR~); a missing value or a
-following argument starting with ~-~ is a usage error:
-~mhdlc: no value provided to -y~, exit status 2.  All of these options
-may appear in ~-f~ response files like any other argument.
+~+define+~; use ~-I~ or ~-D~ instead.
+
+The VCS-style ~-y DIR~ option is not an alias for ~-ib~.  It adds one
+SystemVerilog library search directory, searched non-recursively: only
+the ~.v~ and ~.sv~ files directly in ~DIR~ are indexed for module and
+source lookup.  Its subdirectories are not searched; ~.mhdl~ sources
+and ~.svh~ / ~.vh~ headers in ~DIR~ are not indexed, and ~DIR~ is not
+added to the preprocessor include path.  Use ~-ib DIR~ for a recursive
+IP tree (all subdirectories, headers and include paths), and ~-I~ or
+~+incdir+~ for include directories.  ~-y~ may be repeated and freely
+mixed with ~-ib~ and other options; repeated ~-y~ directories keep
+their own command-line order (as do repeated ~-ib~ directories).
+~-y~ accepts its directory as a separate argument (~-y DIR~, not
+~-yDIR~); a missing value or a following argument starting with ~-~
+is a usage error: ~mhdlc: no value provided to -y~, exit status 2.
+A directory that does not exist is likewise a usage error:
+~mhdlc: -y directory '<dir>' does not exist~, exit status 2.  All of
+these options may appear in ~-f~ response files like any other
+argument.
 
 The log file name may be attached to the option (~-lcompile.log~) or
 passed as the next argument.  The log contains three kinds of lines.
@@ -2638,7 +2654,7 @@ given with ~-l~ cannot be opened, the compiler reports
 prints the log lines on screen.  The
 preprocessor include path is built in a
 fixed order: the ~-I~ and ~+incdir+~ directories in command-line
-order, then the ~-mb~ tree and every ~-ib~ / ~-y~ tree with all their
+order, then the ~-mb~ tree and every ~-ib~ tree with all their
 subdirectories (sorted), then the directories in
 the ~METAHDL_SEARCH_PATH~ environment variable (space separated).
 Invalid directories in that variable produce a warning and are
@@ -2691,11 +2707,12 @@ generated code.
 # Compile one module from the rtl tree into build/
 mhdlc -mb rtl -o build rtl/top.mhdl
 
-# Compile a whole file list with IP libraries and macros
+# Compile a whole file list with recursive IP libraries and macros
 mhdlc -mb rtl -ib ip -I include -D FPGA -o build -f files.lst
 
-# VCS-style +define+, +incdir+ and -y (may also appear inside -f files)
-mhdlc +define+WIDTH=8+BAR +incdir+inc1+inc2 -y ipdir -mb rtl -o build top.mhdl
+# VCS-style +define+, +incdir+ and non-recursive -y library
+# (may also appear inside -f files)
+mhdlc +define+WIDTH=8+BAR +incdir+inc1+inc2 -y libdir -mb rtl -o build top.mhdl
 
 # Expand several response files in command-line order (may be nested)
 mhdlc -f defs.lst -f files.lst
@@ -3900,10 +3917,20 @@ inside a generate region at this location").
 - Empty ~+define+~ / ~+incdir+~ arguments and empty segments (a
   leading, trailing or repeated ~+~) are ignored silently without a
   usage error.
-- ~-y~ is only an alias for ~-ib~ and accepts a separate directory
-  argument (~-y DIR~), not an attached ~-yDIR~ form.  A missing value
-  or a following argument starting with ~-~ reports
-  ~mhdlc: no value provided to -y~ and exits with status 2.
+- ~-y~ is not an alias for ~-ib~.  It adds a single non-recursive
+  SystemVerilog library search directory: only ~.v~ and ~.sv~ files
+  directly in ~DIR~ are indexed for module and source lookup.  Its
+  subdirectories are not searched; ~.mhdl~ files and ~.svh~ / ~.vh~
+  headers in ~DIR~ are not indexed, and ~DIR~ is not added to the
+  preprocessor include path.  Use ~-ib~ for a recursive tree (all
+  subdirectories, headers and include paths), and ~-I~ or ~+incdir+~
+  for include directories.
+- ~-y~ accepts a separate directory argument (~-y DIR~), not an
+  attached ~-yDIR~ form, and may be repeated or mixed with ~-ib~.  A
+  missing value or a following argument starting with ~-~ reports
+  ~mhdlc: no value provided to -y~ and exits with status 2.  A
+  directory that does not exist reports
+  ~mhdlc: -y directory '<dir>' does not exist~ and exits with status 2.
 - These options are recognized in compiler mode only.  In
   ~design-analysis-mode~ they are passed through to the Python package
   unchanged and are not parsed or validated by the launcher.
