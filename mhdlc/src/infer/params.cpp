@@ -1,5 +1,6 @@
 #include "mhdlc/infer/params.hh"
 
+#include <algorithm>
 #include <cctype>
 #include <map>
 #include <memory>
@@ -438,6 +439,40 @@ PackageDeclarations collectPackageDeclarations(
     declarations.emplace_back(name, printCompact(*member));
   }
   return declarations;
+}
+
+std::vector<std::string> collectGlobalDeclarations(
+    const MetaHDLModuleSyntax& unit, BufferID rootBuffer) {
+  std::vector<std::string> imports;
+  std::vector<std::string> declarations;
+  for (auto* member : unit.members) {
+    if (!member)
+      continue;
+    const bool isImport =
+        member->kind == SyntaxKind::PackageImportDeclaration;
+    if (!isImport &&
+        member->kind != SyntaxKind::FunctionDeclaration &&
+        member->kind != SyntaxKind::TaskDeclaration &&
+        member->kind != SyntaxKind::TypedefDeclaration)
+      continue;
+    const SourceLocation start = member->sourceRange().start();
+    if (!start.valid() || start.buffer() == rootBuffer)
+      continue;
+    // A declaration with a missing token comes from a file with parse errors;
+    // its text would break every oracle body it is put into.
+    if (hasMissingToken(*member))
+      continue;
+    std::string text = printCompact(*member);
+    if (text.empty())
+      continue;
+    std::vector<std::string>& target = isImport ? imports : declarations;
+    if (std::find(target.begin(), target.end(), text) == target.end())
+      target.push_back(std::move(text));
+  }
+  // Imports come first so functions/typedefs in the preamble see the names
+  // they bring into scope.
+  imports.insert(imports.end(), declarations.begin(), declarations.end());
+  return imports;
 }
 
 void ParamEnv::bind(std::string name, WidthExpr value) {

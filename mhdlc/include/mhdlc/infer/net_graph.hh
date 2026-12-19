@@ -14,6 +14,10 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceLocation.h"
 
+namespace slang {
+class SourceManager;
+} // namespace slang
+
 namespace mhdlc::infer {
 
 /// How an instance port connection was written in the MetaHDL source.
@@ -46,6 +50,12 @@ struct InstanceConnection {
   /// Base net the port connects to. Empty when the port is unconnected, the
   /// connection is a literal/non-lvalue, or the port is an interface port.
   std::string netName;
+  /// Modport selected by an interface connection actual (`t.sendmode`).
+  /// Empty when no modport was written. Lowering appends `.modport` after the
+  /// mapped instance name when @c expr is null; array-element actuals keep the
+  /// complete source expression in @c expr (which already contains the
+  /// selected modport).
+  std::string modport;
   /// Replaced literal text when a numeric connection-rule replacement turned
   /// the port into a constant (legacy mhdlc prints, e.g., `.port(1'b0)`).
   /// Empty when the connection is a net. Mutually exclusive with @c netName.
@@ -124,8 +134,11 @@ inline bool identicalTypeState(const TypeState& lhs, const TypeState& rhs) {
 /// Resolves every instance connection rule of @a ir into concrete net names.
 /// Emits `mhdl::infer.unknown-module` warnings for modules missing from the
 /// database and `mhdl::infer.unknown-port` errors for bad explicit ports.
+/// When @a sourceManager is provided, the `unknown-port` message ends with the
+/// port name's `(<line>:<column>)`.
 std::vector<ResolvedInstance> resolveInstances(const ModuleIR& ir, const mhdlc::ModuleDB& db,
-                                               std::vector<Diagnostic>& diagnostics);
+                                               std::vector<Diagnostic>& diagnostics,
+                                               const slang::SourceManager* sourceManager = nullptr);
 
 /// Cumulative connection-rule work of this process.
 ///

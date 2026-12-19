@@ -5,6 +5,11 @@
 #include <vector>
 
 #include "mhdlc/module_db.hh"
+#include "slang/text/SourceLocation.h"
+
+namespace slang {
+class SourceManager;
+}
 
 namespace slang::syntax {
 struct MetaHDLModuleSyntax;
@@ -17,6 +22,24 @@ namespace mhdlc {
 /// result stays package-scoped: callers apply package import visibility
 /// themselves, so unimported package types never enter unqualified lookup.
 PackageTypes collectPackageTypes(const slang::syntax::MetaHDLModuleSyntax& unit);
+
+/// Extracts interface definitions from the interface declarations of a MetaHDL
+/// compilation unit (including declarations pulled in through `include, which
+/// the preprocessor has already expanded into the unit). Package,
+/// compilation-unit-scope included and interface-local typedefs in the unit are
+/// added to the local type table so signal widths resolve exactly as in
+/// parseIbFile.
+std::vector<IbInterfaceInfo> collectUnitInterfaces(
+    const slang::syntax::MetaHDLModuleSyntax& unit,
+    const slang::SourceManager& sourceManager, const std::string& path);
+
+/// Extracts compilation-unit-scope typedefs that come from included buffers of
+/// a MetaHDL unit, as unqualified global types. Typedefs declared by the root
+/// `.mhdl` file itself stay module-local and are not returned. Package
+/// declarations in the unit are included in the local type table so included
+/// global typedefs can refer to imported package types.
+std::vector<IbTypeInfo> collectUnitTypes(
+    const slang::syntax::MetaHDLModuleSyntax& unit, slang::BufferID rootBuffer);
 
 /// Extracts the interface of one module from a SystemVerilog / Verilog file.
 /// @a includePaths adds `include search directories (-I); @a defines adds

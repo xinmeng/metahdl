@@ -777,7 +777,368 @@ AnnotateMacros = 1 << 5
     手册 Packages 补充校验规则，org/tex/pdf 同步（102 页）。定向 ctest
     12/12、全量 ctest 45/45 通过；独立 Review 通过（无 Critical/Important，
     minor 已处理）。
+9. [X] 整理 `tests/slang-mhdlc/` 目录与测试运行框架（2026-12-18 用户需求）：
+   创建 `source/` 统一存放所有 mhdl 测试源码与配套资产（示例：
+   `realproj/security_smmu/mhdl/security -> source/realproj/security`、
+   `realproj/security_smmu/mhdl/smmu -> source/realproj/smmu`、
+   `realproj/dwc/mhdl -> source/realproj/dwc`、
+   `realproj/dwc/x16_strip/mhdl -> source/realproj/x16_strip`、
+   `syntax/autogen -> source/syntax/autogen/{mhdl,ip}`，其它目录按同风格
+   迁移；用户确认整套资产迁入：expected/manifest/cases.conf 等一并搬入
+   source/，原套件目录只保留 run_test.sh/Makefile/README 等脚本与文档）；
+   创建 `scripts/` 保存可复用测试环境构造/执行/报告工具并重构全部 shell
+   测试脚本：每次测试在 `tests/slang-mhdlc/run_<YYYYMMDD>_<HHMMSS>/` 创建
+   测试根目录（每次新建并保留，gitignore），内含 `build/`（构建 mhdlc）、
+   `mhdl/`（作为 `-mb`，内含一个或多个指向 source 目录的符号链接）、
+   `sv/`（生成的 SV）、`run_test.log`、`report.html`（汇总各类错误数量；
+   表格 `| source | result (pass|fail) | error | warning | sv |`；result
+   可跳到 run_test.log 对应行，source 可跳到对应源文件，sv 可跳到对应
+   生成文件）。x16_strip 及 refresh 脚本的外部/生成语料快照放 source/。
+   全部 shell 套件（syntax/*、preprocessor/*、parameter/driver、
+   realproj/*、infer/top_integration 等）统一改用 scripts/ 工具与
+   run_<时间戳>/、report.html，保留各自断言语义；C++ Catch2 单测仍走
+   ctest，仅迁移其 fixture 源码到 source/。
+   （2026-12-19 完成：计划 `docs/plans/2026-12-18-tests-reorg.md`，分析
+   `/tmp/mhdlc-sdd/tests-reorg/analysis.md`，任务/Review 报告
+   `/tmp/mhdlc-sdd/tests-reorg/task-*.md`。`tests/slang-mhdlc/source/` 统一
+   存放全部测试资产：`realproj/{security,smmu,dwc,x16_strip,pcie,security_smmu,compare_wx}`、
+   `infer/top_integration`、`syntax/{autogen,golden,svug,e2e-basic}`、
+   `preprocessor/{dwc_macro_include,legacy_directives,preprocess_expand,preprocessor_syntax}`、
+   `parameter/driver`、`fixtures`（38 个）；x16 快照 540 个 `.mhdl` +
+   `testdata/` + `DWC_pcie_ctl.local.f` + `modules.tsv`，e2e/driver 确定性
+   生成 fixture 提升为 source 快照；原 suite 目录保留
+   `run_test.sh`/`run_probe.sh`/`run_compare_regression.sh`/`Makefile`/`README`/
+   refresh 脚本/helper/C++ 测试；删除 stale `parse_exec.mhdl` 与
+   `compare_wx/results.json`。`scripts/` 新增 `runner_env.sh`（原子唯一创建并
+   保留 `run_<YYYYMMDD>_<HHMMSS>`、相对 `mhdl` symlink、build staging
+   symlink/copy+lock/freshness、结果 API、EXIT trap、`RUNNER_REPORT_STATUS`、
+   `--source-root`、拒绝写入 source）、`report.py`（`report.html` +
+   行锚 `run_test.log.html`、诊断 code 汇总、五行表、多源/SV 链接、missing
+   校验、`--extra-summary`、`--suite-status`）与 `test_scripts.sh` 自测
+   （23 组）；迁移 `runner_log.sh`/`runner_build.sh`/`runner_build.mk`/
+   `verilator_lint.sh`。17 个 shell 入口（16 个 run_test/probe + compare_wx）
+   全部接入 runner_env，保留原断言/skip/退出码与
+   `--clean/--build/--update/--refresh`；普通 run 只读 source；x16 普通 run
+   用 source 快照，`--refresh` 生成并校验后有序替换快照（保留 testdata/
+   filelist）；security 用真实 `mhdl` 目录 + 文件 symlink（编译器不 follow
+   目录 symlink）并在报告说明；compare_wx 私有 copy 豁免已文档化；top/perf
+   使用 root `mhdl` symlink。文档更新 `tests/README.md`、6 个 suite README
+   与 `coverage_audit.md`、`AGENTS.md` 的 `scripts/verilator_lint.sh` 路径、
+   `.gitignore`（忽略 `run_*/`、source 不忽略）、CMake source/fixtures 宏与
+   `scripts-harness` ctest。验证：build rc 0；单测 `mhdlc_tests` 903 用例/
+   11955 断言；`test_scripts.sh` 23 组；代表性 suite 计数 autogen 111、
+   golden 59、svug 73/0/9、e2e-basic 38 行（174/14）、driver 39 行、
+   security 41 行（33 ok/8 error）、top 50（32/18）、real 75（61/14）、
+   dwc 11、compare_wx 52 行（28 BOTH_OK/0 drift，785/67）、perf 4、probe 4；
+   独立 Review F1–F9（High：slang-analysis 旧 helper 路径；Medium：report
+   诊断汇总、x16 报告状态；其余 help 无 run 目录、probe symlink、x16
+   refresh 顺序替换、security flat 残留、run dir 重试/source-root、文档/脚本）
+   全部修复并经 scoped re-review 通过（仅剩 L1 文档问题由 Task 7e 修复）；
+   并发 ctest -j4 7/7；130+ run 报告链接/锚点 0 缺失；source 未被写。
+   x16 最终单次回归（2026-12-19）：
+   `bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`
+   rc 0，run 目录 `tests/slang-mhdlc/run_20261219_012604`，543 source files /
+   540 modules，compile ok 313 / failed 227；分类 MATCH 7 /
+   MISSING_DECL_UNUSED 99 / MISSING_DECL_USED 4 / DECL_TYPE_DIFF 176 /
+   EXTRA_DECL 14 / BODY_DIFF 13 / MODULE_MISMATCH 0 / COMPILE_FAIL 227；首错
+   unknown-port 127 / mda-shape-unresolved 47 / unknown-type 26 /
+   unresolved-width 14 / instance-width-conflict 6 /
+   generate-bounds-unresolved 2 / generate-cross-block-reference 2 /
+   mda-select-out-of-bounds 2 / unknown-package 1；unresolved-interface 0 /
+   modport-mismatch 0；report.html 540 行（313 pass/227 fail），Status PASS
+   （`RUNNER_REPORT_STATUS` override banner），0 data-missing，
+   `report.tsv`/`report.md` 在 run 目录；MISSING_DECL_UNUSED/USED 101/2 ->
+   99/4 属既有 legacy 分类抖动（compile ok 数不变）。任务报告验证
+   scripts-harness/analysis-regression/并行子集/各 suite 通过；controller
+   最终全量 ctest `-E '^dwc-x16-strip$' --output-on-failure` 47/47 通过
+   （303.73 s，rc 0）。）
+10. [X] tests 报告与 mhdlc `--verbose` 增强（2026-12-19 用户需求）：
+    1) 检查 `tests/slang-mhdlc/{parameter,preprocessor,realproj,syntax}` 与
+       `source/` 是否仍有重复内容；重复的删除，仅剩脚本/C++ 单测/helper 等
+       非重复内容保留（已核查当前无内容重复，保留全部脚本与单测源）。
+    2) `report.html` 所有链接点击在新标签页打开（`target="_blank"` +
+       `rel="noopener noreferrer"`）。
+    3) 打开 mhdl/sv 文件时浏览器中带语法高亮，但不得生成额外 HTML 文件
+       （不再生成 `run_test.log.html`；把 source/sv/log 内容内嵌进
+       `report.html`，用内联 JS 查看器+轻量语法高亮，按 `report.html#view=...`
+       在新标签页显示；点击结果跳到内嵌日志对应行）。
+    4) `mhdlc` 增加 `--verbose` 选项：把 `-l` 写入 log 文件的内容原样打印到
+       屏幕（stdout），与 `-l` 可同时使用；测试套件正常编译带 `--verbose`
+       使 `-l` log 进入屏幕/run_test.log，`report.html` 需包含该 log 内容
+       （内嵌日志查看器 + `mhdlc -l` log 展示区）。需补定向测试、独立
+       Review、用户手册同步（org/tex/pdf）与 workbook 记录。
+    已完成（2026-12-19）：(1) 重复目录核查：对
+    `tests/slang-mhdlc/{parameter,preprocessor,realproj,syntax}` 与
+    `source/` 做 SHA-256 比较，0 重复文件、0 空目录；仅保留脚本/C++ 单测/
+    helper/README，全部保留。(2) `report.py` 重写：只生成 `report.html`
+    （旧 154 个 `run_test.log.html` 已删除，不再生成/链接）；所有链接
+    `target="_blank" rel="noopener noreferrer"`，source/sv/result 改为
+    `report.html#view=source:<rel>` / `#view=sv:<rel>` /
+    `#view=log&line=<n>`，footer 链到 raw `run_test.log`/`results.tsv`/
+    `report.html`；内嵌 `<script type="application/json" id="viewer-data">`
+    （source/sv/log，JSON 转义 `<`/`>`/`&`/U+2028/U+2029），内联 CSS/JS
+    查看器带行号、`.mhdl`/`.sv`/`.v`/`.vh`/`.svh` 轻量语法高亮、日志
+    `id="L<n>"` 行锚与越界/缺失提示、`hashchange` 路由；`id="compiler-log"`
+    区块解析并转义展示 `-l` log 行（新格式+旧格式兼容），诊断解析跳过
+    这些行；修复独立 Review F2–F4（空日志越界提示、`Object.create(null)`
+    关键字表、Python/JS 统一按 LF 分行并保留行内 U+2028/U+2029）。(3)
+    `mhdlc --verbose`：`options.hh/cpp` 解析并在 usage 说明，`driver.cpp`
+    `appendLog` 将 `-l` 日志行原样写到 stdout，可带/不带 `-l`（带 `-l` 时
+    与文件逐字节一致，不带时仅屏幕输出不建文件）；Review F1 修复：日志
+    文件打不开时仍打印 `--verbose` 行。所有 shell suite 正常编译加
+    `--verbose`（usage/version 探针保持原样），run log/report 含 `-l` 内容；
+    各 suite README 去掉旧 `run_test.log.html`，`tests/README.md` 同步
+    查看器/compiler-log/verbose 说明。(4) 定向测试与 Review：`options_test`
+    `--verbose` 解析/usage，`e2e_compile` 8 个 `[verbose]` 变体 + F1，
+    `test_scripts.sh` 23→27 组（链接/查看器/viewer-data 注入/转义/JS node
+    检查/compiler-log/外部 run dir/runner verbose 集成/F2–F4）；最终
+    `mhdlc_tests` 926 用例/12144 断言、`test_scripts.sh` 27 组、
+    `ctest -E 'dwc-x16-strip'` 46/46 通过；用户手册 org/tex/pdf 已同步
+    （118 页）。已知偏差：run_test.log 因 `--verbose` 变长且报告内嵌数据
+    未压缩（x16 样例 report ~28.6 MB，生成 <1 s）；内嵌日志/源码将 CRLF
+    规范化为 LF（孤立 CR 与 U+2028/U+2029 保留行内）；旧保留 run 目录中
+    旧版 report.html 对已删除 `run_test.log.html` 的引用失效。
+11. [X] `mhdl::infer.unknown-port` 报错补充端口在 mhdl 源文件中的位置
+    （`(<line>:<column>)`），例如
+    `... error: module 'perseus1_ptwrp_stub' has no port 'dft_dummy_in' (149:4) [mhdl::infer.unknown-port]`
+    （2026-12-19 用户需求）。`resolveInstances` 当前只有 `SourceLocation`；
+    需把 `SourceManager*` 传入（`inferModule` 可选参数由 driver 传
+    `parsed->sourceManager()`，generate 上下文转发；direct unit callers
+    默认 null 时行为不变/无法计算时回退），在 unknown-port 消息末尾在
+    location 有效时追加 ` (<line>:<column>)`；补定向测试与 e2e/CLI 验证，
+    确保现有测试/断言与 manifest 校验不破坏；若用户可见诊断消息变化按
+    AGENTS 同步用户手册（org/tex/pdf）与 workbook。
+    已完成（2026-12-19）：`resolveInstances` 增加可选尾参
+    `const slang::SourceManager* sourceManager = nullptr`，`inferModule`
+    增加同名可选尾参并将 `GenerateInferenceContext.sourceManager` 在
+    infer/generate 路径转发；driver 唯一调用点传
+    `&parsed->sourceManager()`，直接单测调用默认 `nullptr` 保持旧行为。
+    `net_graph.cpp` 在 `sourceManager && location.valid()` 时于
+    `module '<m>' has no port '<p>'` 末尾追加 ` (<line>:<column>)`
+    （取端口名 token 位置，诊断前缀不变），无效/缺失时回退旧消息。
+    定向测试：`e2e_compile` 4 变体（显式 named、implicit named、generate
+    内实例、多 unknown-port 跨行列）断言精确前缀与后缀；`infer_direction`
+    直接调用 fallback 单测；CLI probe 得到
+    `module 'modexpr' has no port 'o' (4:66) [mhdl::infer.unknown-port]`。
+    用户手册 Known Limitations 的示例更新为 `(4:9)` 并说明列号来源与回退
+    （org/tex/pdf 118 页）。最终 `mhdlc_tests` 926/12144、27 harness 组、
+    ctest 46/46 通过。
+12. [X] `mhdlc` 编译结束时在屏幕打印本次编译的 Error/Warning 汇总表
+    （`severity | code | count`，按 error 优先、同 severity count 降序、
+    code 升序，类似 report.html 诊断表），并把原
+    `Fatal: Too many errors (M > N)` 放在表格之后（2026-12-19 用户需求，
+    附 report 表格截图示例）。需统计本次 invocation 实际打印的所有
+    error/warning 诊断（driver/control/slang parser/infer/lower；note 不列，
+    无 code 归 uncoded；仅当存在至少一条 error/warning 时打印表格以免污染
+    干净编译输出）；补定向测试与 e2e 适配、更新用户手册（org/tex/pdf）、
+    workbook 记录与独立 Review。
+    已完成（2026-12-19）：driver 新增
+    `std::map<std::pair<bool,std::string>, size_t> diagnosticCounts_` 与
+    `recordDiagnosticSummary`，在 `reportError`、control Error/Warning、
+    slang `printSlangDiagnostics` 回调（Error/Fatal/Warning，Note/Ignored
+    跳过）、infer Error/Warning（Note 跳过）、lower error 及 IB 解析 catch
+    `uncoded` 记录；`printDiagnosticSummary` 在统计行之后、`Fatal: Too many
+    errors (M > N)` 之前打印（Fatal 仍为最后一行），仅当存在 error/warning
+    时打印；列 `severity  code  count` 两空格分隔，列宽按表头/内容取最大，
+    code 左对齐、count 右对齐；排序 error 优先、同 severity count 降序、
+    code 升序；`-l`/`--verbose` 日志行、`[M-MSG]`/`[M-Exit]`、stats、
+    `cannot find file`/`unsupported source file` 等早期 direct 消息不计入，
+    干净编译 stdout 为空。定向测试：`e2e_compile` 6 组（干净/仅 warning/
+    多 code 排序与对齐/`--max-allowed-errors` 表格在 Fatal 前/IB catch
+    `uncoded`/verbose 交互不计日志行），适配
+    `legacy_directives/expected/{protect,protected,unprotected}.err` 与
+    e2e-basic 诊断行计数断言；probe 验证多 code、limit、warning、
+    exitonwarning、干净编译与 uncoded。用户手册汇总表章节与 F2 修正
+    （仅统计标准 error/warning 诊断；早期 driver 消息 exit 1/2 且不产生
+    表格；`Fatal` 位置说明）已同步（org/tex/pdf 118 页）。
+13. [X] 调整 `-l`/`--verbose` 日志行格式（2026-12-19 用户需求）：
+    - 实例行由 `instance <mod> <source> <file>:<line>:<col>` 改为
+      `<file>:<line>:<col> instantiate '<mod>' [with parameters <list>].`
+      （带参数覆盖时输出中括号内容，如
+      `mhdl/pcie_x4_ram_parity_check.mhdl:20:1 instantiate 'pcie_parity_check' [with parameters .DATA_WD(9), .PROT_WD(2), .PROT_RANGE(8), .PARITY_MODE(1)].`；
+      无参数覆盖省略 `[with parameters ...]`，仅保留末尾 `.`；不再在实例行列 module source 路径）。
+    - 模块/接口 found 行由 `<mod> <source> ports=N params=M` 改为
+      `'<mod>' found <source> ports=N params=M`。
+    - 同步更新 `report.py` compiler-log 解析（兼容新格式/旧日志可选）、
+      测试（e2e_compile instance-log、scripts test_scripts compiler-log 等）、
+      文档（tests README/用户手册如提及行格式，PDF 重建）与 workbook 记录；
+      补定向测试 + 独立 Review。
+    已完成（2026-12-19）：driver `logInterfaces` 输出
+    `'<name>' found <source> ports=<N> params=<M>`；实例日志改为
+    `<file>:<line>:<column> instantiate '<module>' [with parameters <list>].`
+    （无 override 省略中括号，实例行不再含 module source；`<module>` 可为
+    模块或 interface）。参数覆盖由 `compactSyntaxText`/
+    `formatParameterOverrides` 生成：按源序 `, ` 分隔，named 与 MetaHDL
+    `P = expr` 统一为 `.P(expr)`，ordered 保留紧凑表达式文本（多行折叠、
+    based literal/inside/字符串等保真，仅规范化 token 间空白），空 `#()`
+    无中括号；generate 内实例与 unresolved 实例同样记录。`report.py`
+    `INSTANCE_LOG_RE`/`INTERFACE_LOG_RE` 同时接受新格式与旧
+    `instance <mod> <source> <loc>` / `<module> <source> ports=...` 日志，
+    诊断解析跳过日志行；Review 确认接口声明实例仅记 instantiate 行、
+    无 found 行（用户手册据此修正 F1）。测试：`e2e_compile` 旧断言适配 +
+    `[instance-log]` 参数覆盖变体/unresolved/generate/interface（`[verbose]`
+    12 例、`[instance-log]` 等共 19 例）、`parameter/driver` 与
+    `test_scripts.sh`（27 组，新增 new-format-only 组与混合旧日志兼容）；
+    `mhdlc_tests` 926/12144、27 harness、ctest 46/46 通过。用户手册
+    日志格式章节、选项表与 tests README 说明更新（org/tex/pdf 118 页）。
+14. [X] report.html 诊断汇总表（`diagnostic-codes` 表）列宽自适应内容
+    （2026-12-19 用户需求）：当前 `.diag-table` 继承 `width: 100%` 导致
+    浏览器把列拉宽/不均；改为按内容自适应列宽（`width: auto`/
+    `table-layout: auto`，必要时 nowrap/fit-content），保持表头/排序/
+    count 右对齐/链接等行为不变；补/更新 report.py harness 测试并核对
+    实际 report.html。
+    已完成（2026-12-19）：`report.py` CSS 将 `table.diag-table` 从共享
+    `width: 100%` 组拆出，改为 `width: auto; max-width: 100%;
+    table-layout: auto;`；severity/首列与 `.num` nowrap，code 列
+    `overflow-wrap: anywhere; word-break: break-word`，诊断表保持表头/
+    排序/count 右对齐/链接/`sev-error`/`sev-warning` 不变；
+    `table.results`/`table.extra-table`/`table.kv-table` 仍为
+    `width: 100%`。测试：`test_scripts.sh` 的 `report_diag_mixed` 增加
+    CSS 契约解析断言（diagnostic-codes 结构/行/class/num、diag-table 显式
+    `width:auto`+`table-layout:auto`/`max-width`、无 `width:100%` 覆盖、
+    其它三表仍 `width:100%`），27 组通过；Review 核对 fresh run report CSS
+    及 Node 语法/运行时验证通过。
+15. [X] 解析错误消息补充实际 token；编译结束输出 Pass/Fail 总判定行
+    （2026-12-19 用户需求）：
+    1) `ExpectedExpression` 等期望类解析诊断消息改为
+       `expected <what>, but got '<actual>'`，例如
+       `for_directive_3.mhdl:4:54: error: expected expression, but got ':' [ExpectedExpression]`
+       （在 mhdlc 打印 slang 诊断时提取 location 处实际 token；至少覆盖
+       ExpectedExpression，可扩展其它以 `expected ` 开头且非 `... in constant ...`
+       的解析诊断；EOF 用 end of file；补测试并更新 preprocessor_syntax 期望）。
+    2) 编译结束输出总判定行（即使无诊断/全警告）：
+       - 有错误/失败：`mhdlc compile Fail: total error (N), total warning (M).`
+       - 无错误：`mhdlc compile Pass: total warning (N).`
+       汇总表若存在仍先打印，表/诊断后空一行再输出判定行；若触发
+       `Fatal: Too many errors (M > N)`，Fatal 保留在表后、判定行最后。
+       error 个数非 0 必须判定编译失败（exit 非 0）；clean 编译也打印 Pass 行
+       （`total warning (0)`）；早期 `cannot find file`/`unsupported source file`
+       也计入 error（uncoded）确保状态一致。同步更新所有受输出变化影响的
+       测试/快照、用户手册（org/tex/pdf）、workbook 与独立 Review。
+    已完成（2026-12-19）：`frontend.cpp` `printSlangDiagnostics` 统一经
+    `formatDiagnosticMessage` 渲染，`extractTokenAt` 在 location 处提取实际
+    token；仅对以 `expected ` 开头、不含 ` in constant `（Bad*Digit 等保持
+    原样）且未含 `but got` 的解析诊断追加 `, but got '<token>'`（EOF 为
+    `end of file`；跳过空白/注释，覆盖标识符/关键字/字面量/字符串/转义标识符
+    与最长操作符，含 `<<<`/`>>>`/`<<<=`/`>>>=`/`->>`/`~&`/`~|`/`~^`/`^~`）。
+    宏展开位置经 `getFullyOriginalLoc` 取真实 token（宏定义体/参数/嵌套/
+    `-D`）；未定义宏输出完整 `` `UNDEF``/`` `UNDEF(1)``/`` `ID(`UNDEF)``，
+    宏展开 EOF 输出 `end of file`，不退化为 lone backtick。判定行：driver
+    `diagnosticCounts_` 统计标准 error/warning（driver/control/slang/infer/
+    lower/IB catch uncoded；note/Ignored/日志跳过），输出顺序为诊断 ->
+    `printDiagnosticSummary` 汇总表 -> `Fatal: Too many errors (M > N)`（若
+    超限）-> 空行（表或 Fatal 存在时）-> 末行判定：Fail
+    `mhdlc compile Fail: total error (N), total warning (M).` / Pass
+    `mhdlc compile Pass: total warning (N).`（clean 为 Pass(0)）；`totalErrors
+    > 0` 强制失败并 exit 非 0；早期 `cannot find file`/`unsupported source
+    file` 记 uncoded error 并调用 `checkErrorLimit()`；`-h`/`--version` 无
+    判定行。测试/快照适配：`e2e_compile`（got 19 变体 + macro/undefined/EOF/
+    operators + verdict/error-limit）、`e2e-basic`（Fatal/空行/Fail 顺序
+    helper、early limit、`cli_help_version`）、`preprocessor_syntax`
+    （for_directive_3）、legacy `.err`、`test_scripts` 28→29 组（verdict/info
+    行不计诊断）；manifest `security_smmu` 2 行与 `pcie` 1 行刷新为实际
+    `expected ..., but got '...'` 文本（属 item15/16 修复）。手册新增
+    Diagnostics 与判定行顺序/示例（本项后 119 页；item16 初步文档后 120 页；
+    Review 修复后最终 121 页）。Review M1（宏展开 token）/M2（CRLF
+    endprotect 行）/Low3–9 与宏残留已修复，scoped re-review Approved。
+16. [X] `` `protect `` ... `` `endprotect `` 原样透传到生成 SV 并在 log 输出
+    info 提示（2026-12-19 用户需求）：两 directive 之间的内容（包括这两个
+    directive 本身）不做任何处理，像 rawcode 一样原样输出到 sv；并在 `-l` /
+    `--verbose` log 中给出 info 提示用户；补定向测试（含内容含指令/宏/多块/
+    无 end 处理/报告 compiler-log）、用户手册（org/tex/pdf）、workbook 与
+    独立 Review。
+    已完成（2026-12-19）：`frontend.cpp` `transformProtectBlocks` 在
+    `parseFile` 前扫描原文，仅匹配行首（可空白）成对
+    `` `protect``/`` `endprotect``（跳过注释/字符串、要求 directive 词边界；
+    `protected`/`unprotected`/行中/未配对不转换，保持既有 `UnknownDirective`
+    错误），用 `rawcode`/`endrawcode` 包装且保持行数（后续行号与 `line` 锚点
+    不变），块内（含两端 directive、缩进、宏/指令文本、CRLF 与 `endprotect`
+    行 `\r`）逐字节原样输出；`--preserve-postpp-file` 输出 rawcode 形式。
+    `frontend.hh` 新增 `ProtectBlockInfo` 与
+    `ParsedMetaHDLFile::protectBlocks()`；解析后按 AST 中实际存活的
+    `MetaHDLRawCodeSyntax` 起始行过滤，仅实际进入解析的块输出 info
+    （inactive `` `ifdef`` 不输出 info 也无块）。driver 在 `parseFile` 成功后
+    按源序经 `appendLog` 输出
+    `<path>:<line>:<col> info: protect block preserved verbatim (endprotect at <line>:<col>)`
+    （`-l`/`--verbose` 一致，日志文件不含判定行、stdout 含日志+判定行；
+    `report.py` 新增 `INFO_LOG_RE` 归入 compiler-log，不计诊断）。下游：
+    `golden_elaborate.cpp` 启用 `LexerOptions.enableLegacyProtect`、合法内容过
+    Verilator 5.050 gate；`legacy_directives` 扩展 protect 正例（inner
+    directives/macros、comments/strings、indented、multi、ports、ifdef
+    active/inactive）、错误快照（protected/unprotected/unmatched_protect/
+    orphan_endprotect/midline_protect）、include 内 protect 仍报
+    `UnknownDirective` 的 fixture、`protect_ports` 文本快照（parse/elaborate/
+    Verilator gate 豁免，runner 与 tests README 说明）、CRLF 字节测试（含
+    CRLF EOF/LF 回归）。已知边界：include 文件不支持、protected 内容含字面量
+    `endrawcode` 会提前终止、嵌套以首个 `endprotect` 结束、行中/未配对/旧
+    directive 报错、未闭合注释/字符串、generate 内 rawcode 标记透传属既有
+    行为。手册补 Protect Blocks/Known Limitations/Compiler Usage 日志段落
+    （含 Review Low7 句子修复）与 CRLF/ifdef/include 说明（最终 121 页）。
+    Review M2/Low3/4/8/9 已修复，最终 Approved。
 
+17. [X] 调整 `-f` 命令行参数处理（2026-12-19 用户需求）：
+    1) `-f` 可在命令行出现多次，每个 `-f` 后的文件逐个（按命令行出现顺序）
+       处理并展开；
+    2) `-f` 文件内容作为 mhdlc 的命令行参数解析（可含选项与输入文件），
+       以空格或换行分隔；
+    3) 文件内 `//` 后内容为注释（支持行内 `//`：前半行有效，后半行注释）；
+       保留空行与 legacy `#` 行首注释；支持嵌套 `-f`（检测递归/不可读错误）；
+    需更新 usage/用户手册（org/tex/pdf）、补定向测试（options/e2e/driver）、
+    workbook 与独立 Review。
+    已完成（2026-12-19）：计划 `docs/plans/2026-12-19-file-list-cli-args.md`，
+    报告 `/tmp/mhdlc-sdd/filelist-cli/task-1-report.md`、`task-2-tests.md`、
+    `task-docs.md`。`options.cpp` `parseCommandLine` 在解析前递归展开 `-f`：
+    可多次出现并按命令行顺序原位展开；文件内容作为 mhdlc 命令行参数按空白/
+    换行分词（选项与输入文件均可）；支持 `//` 整行与行内注释（前半行有效，
+    首个字面 `//` 截断）、空行与 legacy `#` 行首注释（含前导空白）、CRLF；
+    支持嵌套 `-f`（深度上限 32、`weakly_canonical` 循环检测、不可读/目录/
+    symlink 目录/读失败/缺值均报用法错误 rc2，消息为 `cannot open file list
+    '<path>'` / `recursive file list '<path>'` / `file list nesting too deep
+    for '<path>'` / `no value provided to -f`）；tokens 相对 cwd 解析。
+    `Options::fileLists` 记录 encountered 路径（命令行+嵌套，pre-order）；
+    driver 删除旧 `expandFileLists` 直接使用 `opt_.files`；design-analysis-mode
+    的 `-f` 仍原样透传 Python。已知边界：无引号、空白分词、`//` 字面截断、
+    相对 cwd。usage 与用户手册（Compiler Mode/Usage/Known Limitations/
+    design-analysis-mode 说明）更新，PDF 122 页（后续 VCS 文档 123 页）。
+    测试扩展 `options_test`、`e2e_compile`、`e2e-basic`、`driver`。Review 发现
+    `-f <directory>` 被静默接受的 Low 已修复（`fs::is_directory` 覆盖
+    symlink 目录、`list.bad()` 读失败均报 `cannot open file list`）并补
+    `[options][file-list]` 测试。
+18. [X] 支持 VCS 风格命令行参数（2026-12-19 用户需求）：
+    1) `+define+` 定义宏，可多个（支持 `+define+A=1+B=2` 与多次出现，等价 -D）；
+    2) `+incdir+` 增加 include path，可多个（支持 `+incdir+d1+d2` 与多次出现，等价 -I）；
+    3) `-y <dir>` 作为 `-ib` 的别名，用于增加 SV search path（可多个/多次）；
+    需更新 usage、用户手册（org/tex/pdf）、options/e2e 测试、workbook 与
+    独立 Review。
+    已完成（2026-12-19）：计划 `docs/plans/2026-12-19-vcs-plus-options.md`，
+    报告 `/tmp/mhdlc-sdd/vcs-options/task-1-report.md`、`task-2-tests.md`、
+    `task-docs.md`、`task-fix.md`、`task-fix-tests.md`、`review.md`。
+    `options.cpp` 在未知选项回退前支持：`+define+NAME[=VALUE][+...]`（多次/
+    `+` 分隔/空片段静默跳过/等价 `-D` 保持命令行顺序/值不含 `+`）、
+    `+incdir+DIR[+...]`（多次/`+` 分隔/空片段跳过/等价 `-I` 保持顺序/路径
+    不含 `+`）、`-y DIR` 为 `-ib` 别名（同 `requireValue`/可多次与 `-ib`
+    混用/缺值 rc2 `no value provided to -y`）；三项在 `-f` 响应文件内生效，
+    design-analysis-mode 原样透传。usage 与用户手册更新（Compiler Usage
+    选项表/说明/示例、Known Limitations 新增 VCS-style Options，PDF 123 页）。
+    测试：`options_test` 6 用例、`e2e_compile` 4 用例（`[vcs-options]`）、
+    `e2e-basic` 与 `driver` 各 2 场景（含 Verilator lint）。Review 仅 1 个
+    Low 已修复（`-f` 目录检测，同 item 17）；无其它 findings。
+
+19. [X] 修正 `-y` 语义（2026-12-19 用户需求）：`-y` 不再作为 `-ib` 别名；
+    `-y DIR` 只增加单个非递归 SV search path（仅搜索该目录直接包含的
+    `.v`/`.sv` 文件，不递归子目录，不加入 include path/header 查找）；
+    `-ib DIR` 保持递归搜索（含子目录及 header/include path）。需更新
+    usage/用户手册（org/tex/pdf）、options/e2e/driver 测试（原 -y alias 测试
+    改为 svSearchPaths/非递归对照 -ib 递归）、workbook 与独立 Review。
+    （已完成（2026-12-19）：`Options::svSearchPaths` 独立于 `ipBases`；
+    `-y` 仅非递归索引直接 `.v`/`.sv` 并校验目录存在
+    （`-y directory '<dir>' does not exist`），不索引 `.mhdl`/header、不加入
+    include path；`findFile` 直接候选在 `-ib` 之后、`byFileName_` 之前；
+    `-ib` 递归与 include/header 行为不变。usage/手册（org/tex/pdf 123 页）
+    与 options/input-resolver/e2e_compile/e2e-basic/driver 测试同步；独立
+    Review 仅 2 个 Low 文档项并已修复。详见文末开发记录。）
+
+** 编译器：全面 Review 发现的问题（2026-12-15）
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
 前端、推断、Lowering、测试/文档四路独立 Review 的结论。先记录待办，
@@ -1739,6 +2100,98 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     命令）；实测最后一行 `Fatal: Too many errors (14 > 5)`、
     `Fatal: Too many errors (6 > 5)`；用户手册 org/tex/pdf 已同步
     （PDF 113 页）。
+37. [X] 全局定义的 interface、function、typedef、package 等在一次编译中全局可见：
+    x16_strip 回归中 5 个模块首错为 `mhdl::infer.modport-mismatch`（2 个错误
+    点），报接口不定义所需 modport，但接口定义（`svif/*.svh`）中确实有该
+    modport。用户要求（2026-12-18）：这类全局定义的 interface、function、
+    typedef、package 等在一次编译中应全局可见。
+    根因（2026-12-18 分析完成；分析报告 `/tmp/mhdlc-sdd/modport-mismatch/analysis.md`）：
+    - Gap 1：`InputResolver::isSourceFile`（`input_resolver.cpp:13-16`）只索引
+      `.mhdl/.v/.sv`，DWC 的 86 个被引用接口类型定义全部只在 `<name>.svh`
+      文件中，`ModuleDB::find` 的同名懒加载永远找不到；
+    - Gap 2：即使 `.mhdl` 通过 `include` 引入了 `svif/*.svh`（第二个错误点
+      `pex16_DWC_pcie_ordrb_tlpel.mhdl` 已经 include 了 `el_adj_if.svh`），
+      MetaHDL 解析器把 `InterfaceDeclaration` 解析进 `MetaHDLModuleSyntax`
+      的成员，但 `compileMetaHDL` 只收集 package/package types，从不收集
+      interface，接口定义进不了 `ModuleDB`；
+    - 诊断 `infer.cpp:2757-2775` 把“定义为空”与“接口没有该 modport”合并为
+      同一条 `modport-mismatch`；`infer.cpp:4631-4645` 的显式接口端口校验在
+      定义为空时静默跳过（TODO 19）。
+    影响面：86 个被引用接口类型全部只有 `.svh` 定义，基线没有任何接口定义能
+    解析；9 个模块共 62 条 `modport-mismatch`（报告只记首错 5 个模块：2 个
+    xdlh、3 个 ordrb）；21 个模块的 include 闭包缺少部分/全部接口头（24 个缺失
+    接口类型）；26 个引用接口的模块因静默跳过而 rc=0。16/89 个 `svif/*.svh`
+    单独 parse 会因未定义配置宏失败，但都被其引用模块 include（展开后的 AST
+    可覆盖）。同一次调用的多个 `.mhdl` 输入之间：package 已全局可见（待办
+    28）；接口未登记；include 里的全局 typedef/function 对后续文件不可见
+    （探针：a.mhdl include 的 `nibble_t` 在 b.mhdl 报 `unknown-type`，`twice`
+    在 b.mhdl 里静默按 1 位推断）。
+    修复方向（计划：`docs/plans/2026-12-18-global-definitions-visibility.md`）：
+    - 从 `compileMetaHDL` 解析出的 AST（include 已展开）收集全局定义登记到编译
+      全局表：interface（含 modports/参数/信号，复用 `collectInterfaceInfos`）；
+      include 缓冲区里的顶层 typedef 登记为全局类型；include 缓冲区里的顶层
+      function/task 登记为全局声明并进入后续 unit 的 oracle 前导声明；package
+      保持现有（待办 28/31）；
+    - 增加接口 `<name>.svh` 懒查找（独立于模块查找，不改变 `.mhdl/.v/.sv`
+      规则），解析失败（未定义宏等）不中止整个推断；
+    - 拆开诊断：定义为空报单独的“接口定义未找到”诊断码/消息；有定义但无该
+      modport 仍报 `modport-mismatch`；显式接口端口校验在定义为空时不再静默
+      跳过（TODO 19）；
+    - `.port(inst.modport)` 实参的 `unresolved-interface`（待办 SVUG 3）仍是
+      单独限制，本次不处理。
+    完成后做一次 x16_strip 回归。
+    已完成（2026-12-18）：接口、include 头文件中的全局 typedef/
+    function/task 与 package 在一次编译中全局可见。`compileMetaHDL`
+    从预处理后的 `.mhdl` AST 收集 `interface`（含 modport/参数/信号）
+    登记到 `ModuleDB`；include 缓冲区顶层 typedef 进入全局类型表，
+    顶层 function/task 进入后续 unit 的 oracle 前导声明（package 原有
+    机制不变）。`InputResolver` 单独索引 `-mb`/`-ib` 下的
+    `.svh`/`.vh`；`ModuleDB::findInterface` 未命中时按同名文件懒加载，
+    单独解析失败（未定义宏等）按未找到处理、不中止推断；模块查找仍
+    忽略头文件。诊断拆分：未找到定义报
+    `mhdl::infer.interface-definition-not-found`（消息点名接口与所需
+    modport），定义存在但无该 modport 仍报
+    `mhdl::infer.modport-mismatch`；显式接口端口校验在定义缺失时不再
+    静默跳过，改为报 `interface-definition-not-found`。保留限制：
+    `.port(inst.modport)` 实参仍报 `mhdl::infer.unresolved-interface`
+    （待办 SVUG 3）。验证：`cmake --build build -j8` 无工作；
+    `mhdlc_tests "[e2e][compile]"` 50 用例/466 断言、
+    `"[infer][direction]"` 119/2053、`"[ib-parser]"` 28/437、
+    `"[infer]"` 423/7331、`"[infer][generate]"` 127/1753、
+    `"[lower]"` 192/1606、`"[e2e]"` 51/477 全部通过；golden 59 个
+    用例通过；e2e-basic 带 `--build` 与不带均 rc 0；x16_strip 探针
+    `pex16_xdlh_common.mhdl` 与 `pex16_DWC_pcie_ordrb_tlpel.mhdl` 均为
+    0 条 `modport-mismatch`；用户手册 org/tex/pdf 已同步（PDF 113 页）。
+    Review 修正（两轮）：第一轮把全局 function/typedef 声明从 oracle 合成
+    module 的 body 移到 preamble（并把 tentative 模块声明移到 oracle module
+    body 之前，`type_oracle.cpp`），package 闭包扫描同时纳入全局声明文本；
+    `collectUnitInterfaces` 类型表纳入 include 顶层 typedef；接口
+    `sourcePath` 改用声明所在文件；`attemptedInterfaceHeaders_` 改名、
+    `parseCount_` 按尝试计数。第二轮把 include 缓冲区里的顶层
+    `PackageImportDeclaration` 收入全局声明并排在 function/typedef 之前
+    （preamble 只要还有非 import 全局声明就保留 import，避免后续 unit
+    自带 `import p::*;` 时丢 import）；补 `global-vis` 测试至 8 个用例/
+    99 断言。保留的 Low：仅由根 `.mhdl` 顶层 import 提供非限定类型、被
+    include 头里的全局函数使用的场景仍不解析（非回归，遵循根 `.mhdl`
+    声明不全局化的规则）；import 文本按 `"import "` 前缀识别。最终验证：
+    `[e2e][compile]` 57 用例/555 断言、`"[infer][direction]"` 119/2053、
+    `"[ib-parser]"` 28/437、`"[infer]"` 423/7331、`"[infer][generate]"`
+    127/1753、`"[lower]"` 192/1606、`"[e2e]"` 58/566，golden 59，
+    e2e-basic 两种模式 rc 0，两处 x16_strip 探针 0 条 `modport-mismatch` /
+    `interface-definition-not-found`。x16_strip 回归（2026-12-18，提交
+    `3f21086` 后一次运行，rc=0，540 个模块）：
+    - 编译失败 228 -> 228，MATCH 7 -> 7，其余分类计数不变（仅
+      `pex16_phy_if_cpcie` 与 `pex16_serdes_pipe_rx_128b130b_decode` 在
+      MISSING_DECL_UNUSED/USED 之间互换，属待办 32 记录的
+      `decl_emit.cpp` 悬空视图导致的分类随机翻转）；
+    - 首错 `mhdl::infer.modport-mismatch` 5 -> 0，5 个模块改报
+      `mhdl::infer.unresolved-interface`（0 -> 5）：`pex16_xdlh_128b`、
+      `pex16_xdlh_common`（`pex16_xdlh_common.mhdl:17` `.port(inst.modport)`
+      实参）、`pex16_DWC_pcie_ordrb_gc`/`_mtrx`/`_tlpel`
+      （`pex16_DWC_pcie_ordrb_tlpel.mhdl:48`，同类的 `.port(inst.modport)`
+      实参），即待办 SVUG 3 记录的单独限制，模块仍编译失败但不再误报
+      modport；其余 4 个之前只在依赖中带 `modport-mismatch` 的模块同样
+      转为该限制；无新增回归失败模块。
 
 ** 编译器：SVUG 套件暴露的限制（2026-12-14）
 
@@ -1753,10 +2206,88 @@ body 的 over-deletion（例 `pex16_xplh_cxl_null_gen` 的 `core_clk`/
     9.2.2.4，slang 报 `[AlwaysFFEventControl]`。用例
     `c05_ff_multiple_events`（Ch.5 p.109）。期望：与 `always` 同语义的
     合法化（拆进程或保留 `always`）并保持寄存器语义。
-3. [ ] 显式 modport 实际参数 `.try_port(t.sendmode)` 被拒绝
+3. [X] 显式 modport 实际参数 `.try_port(t.sendmode)` 被拒绝
     `[mhdl::infer.unresolved-interface]`（只接受简单实例名）。用例
     `c06_modport_select`（Ch.6 pp.131、138）。期望：实际参数可为
     `inst.modport`，按所选 modport 校验成员方向。
+    计划：`docs/plans/2026-12-18-svug-modport-actual.md`；分析报告
+    `/tmp/mhdlc-sdd/modport-actual/analysis.md`（D1–D8）。
+    已完成（2026-12-18）：接口端口连接实际参数支持 `inst.modport`
+    （如 `.try_port(t.sendmode)`），涵盖标量、数组元素
+    `inst[i].modport`、整数组 `inst.modport`、参数化接口实例、
+    generate loop/branch 及裸 `generate ... endgenerate` 区域。
+    实现要点：
+    - D1/D6：`interfaceActual` 解析可选的单个尾部 modport 后缀
+      （`ScopedName(Dot)` / `MemberAccessExpression`，位选链基名；
+      深链、索引成员、part-select、括号等返回 `nullopt`）；
+      `InstanceConnection.modport` 保存选择，lowering 在 `expr == nullptr`
+      时输出 `.modport`，数组元素保留完整源表达式且不重复追加后缀。
+    - D2：非 modport 后缀（数据成员/未知名）与无法解析的复合实参仍报
+      `mhdl::infer.unresolved-interface`，消息保留旧短语并扩展为
+      "requires an interface instance name or array element, or a
+      modport selection, got '...'"；既有 `.bus(bus.req)` 行为不变。
+    - D3：接口定义按需懒查找；形式端口或实际参数带 modport 时校验定义，
+      缺失定义报 `mhdl::infer.interface-definition-not-found`（形式端口
+      保留原消息，仅实际参数侧消息点名所选 modport），定义缺少所需
+      modport 或实际/形式 modport 不一致报 `mhdl::infer.modport-mismatch`；
+      非 modport 后缀不报 modport-mismatch；每条连接最多一条 modport 诊断。
+    - D4：声明了 modport 的显式接口端口不能再在连接中选 modport（同名或
+      不同名均报 `mhdl::infer.modport-mismatch` "already declares modport
+      ...; connection cannot select modport ..."），裸透传保持可用；
+      非 modport 后缀走 D2。
+    - D5：未声明基名带显式 modport 时推断无 modport（unqualified）接口
+      端口，每连接保留各自选择；同 base 多 modport 不报
+      `interface-port-conflict`；早先裸实参推断的 modport 被降级，后续
+      裸实参接受；类型/数组形状冲突和两条裸实参不同形式 modport 仍冲突。
+    - D7：generate 共享实际参数解析，generate 局部接口实例带 modport
+      连接不再推断多余 enclosure 端口；局部实例的非 modport 后缀仍报
+      `unresolved-interface`。
+    - D8：父侧已声明实例访问不受连接所选 modport 限制（SV 25.10）；
+      `.mhdl` 子模块显式端口方向校验保持原行为；外部 SV 子模块体由下游
+      slang/Verilator 校验。
+    - `-verilog` 仍对接口连接（含 modport 实参）报
+      `mhdl::verilog-unsupported` 且不产出。
+    - SVUG `c06_modport_select` 已移出 skip，README/计数与 fixture 注释
+      同步；新增 fixtures `try_if.sv`、`try_sender.sv`、
+      `try_receiver.sv`、`if_master_ip.sv`。
+    - Review 修正（Task 2b）：F1 把显式 modport 端口上的非 modport 后缀
+      改回 D2 `unresolved-interface`（仅对已定义 modport 报 D4）；F2
+      generate 局部接口实例的非 modport 单成员后缀恢复
+      `unresolved-interface`；F3 增加 wrapped-parent 的 Verilator gate
+      （`if_modport_undecl`）。
+    验证：`cmake --build build -j8` 无警告；`[modport]` 29 个用例/
+    826 断言，完整单测 903 用例/11955 断言；定向 ctest
+    `infer-direction|infer-ir|infer-generate|lower-inst|lower-generate|
+    lower-verilog|e2e-compile` 7/7 通过；SVUG 73 passed / 0 failed /
+    9 skipped（c06=13，Verilator 73/73）；golden 59 个用例通过；
+    e2e-basic `--build` 与普通运行均 rc=0（`if_modport`、
+    `if_modport_elem`、`if_modport_undecl` Verilator gate 通过）；
+    用户手册 org/tex/pdf 已同步（PDF 117 页）。
+    Verilator 5.050 已知限制：在 unqualified 数组接口端口上选 modport
+    （如 `module w ( iface p [1:0] ); child u (.p(p.m));`）被 Verilator
+    拒绝（slang 接受）；unqualified 标量接口端口作为 lint top 直接 lint
+    也被 Verilator 拒绝，但用连接接口实例的 parent wrapper 可通过
+    （`module parent; try_if x(); top t(.t(x)); endmodule`，
+    `--top-module parent`），slang 两种形式均接受；e2e-basic 门禁覆盖
+    已声明标量/数组元素实参与 wrapped-parent 的 D5 标量形式，unqualified
+    数组组合不入门禁并在手册/工作簿记录。
+    x16_strip 回归（2026-12-18，提交 `2b1c6bb` 后一次运行，`bash
+    tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`，rc=0，
+    540 个模块）：编译通过 312 -> 313、编译失败 228 -> 227、MATCH 7 -> 7；
+    首错 `mhdl::infer.unresolved-interface` 5 -> 0，`modport-mismatch`
+    保持 0，无新错误类别。分类：COMPILE_FAIL 228 -> 227、MATCH 7 -> 7、
+    MISSING_DECL_UNUSED 100 -> 101、MISSING_DECL_USED 3 -> 2、
+    DECL_TYPE_DIFF 175 -> 176、EXTRA_DECL 14 -> 14、BODY_DIFF 13 -> 13、
+    MODULE_MISMATCH 0 -> 0。5 个原 `unresolved-interface` 模块：
+    `pex16_xdlh_common` 变为 DECL_TYPE_DIFF（compile_rc 0，如 `core_clk`
+    input -> input logic）；`pex16_xdlh_128b` 仍 COMPILE_FAIL，首错推进为
+    `unresolved-width`（`xdlh_retrybuf.mhdl:251:17`）；
+    `pex16_DWC_pcie_ordrb_gc`/`_mtrx`/`_tlpel` 仍 COMPILE_FAIL，首错推进为
+    `unknown-port`（`pex16_DWC_pcie_ordrb_tlpel.mhdl:60:5`，`..._push_ctrl`
+    has no port 'b_clk'）；均为 `.port(inst.modport)` 障碍解除后暴露的
+    既有后续问题。除上述 5 个模块外，仅 `pex16_phy_if_cpcie` 有
+    MISSING_DECL_USED -> MISSING_DECL_UNUSED 的既有 legacy 分类抖动
+    （compile_rc 不变），无其它 classification/compile_rc 变化。
 4. [ ] interface 自身端口在实例连接时被静默丢弃：生成
     `iface inst();` 无诊断。用例 `c06_iface_instance_ports`
     （Ch.6 p.148）。期望：保留实参连接（`inst(.clock(clock), ...)`）或
@@ -5876,7 +6407,7 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   | Interface instances inside generate blocks | STILL_VALID | generate 内无括号 `bus_if bus;` 报 `mhdl::infer.generate-unsupported`（"MetaHDL 'instance' is not supported ..."）；带括号 `bus_if bus();` 原样透传、不推断/校验、不产生 enclosure port。 |
   | Interface member direction/modport access | PARTIALLY_VALID | 未知成员报 `mhdl::infer.interface-member-unknown`（"interface 'access_if' has no member 'unknown'..."）；显式/推断端口按 modport 报 `interface-member-direction`/`interface-member-not-accessible`；声明实例层次访问不受 modport 限制。补充单层成员与无信号表 interface 不检查的边界。 |
   | Unpacked interface signals | PARTIALLY_VALID / NEEDS_FIX（TODO 17） | unpacked 整体赋值/选择报 `mhdl::infer.unpacked-assignment`，同类型拷贝允许并告警 `unpacked-type`，cast/pattern 依直接/alias-package-inline 报 `unpacked-assignment` 或 `m2-unsupported`；接口信号 declarator unpacked 维度未入信号表（`bus.mem[0]` 读报警 `m2-unsupported`、写静默透传），已记 TODO 17。 |
-  | Explicit modport actual | STILL_VALID | `.try_port(t.sendmode)` 报 `mhdl::infer.unresolved-interface`（精确消息 "requires an interface instance name or array element, got 't . sendmode'"）；既有 TODO SVUG 3。 |
+  | Explicit modport actual | 已支持（原限制解除） | `.try_port(t.sendmode)`、数组元素/整数组/参数化/generate 形式均支持并输出所选 modport；modport 不存在或非 modport 后缀报 `unresolved-interface`，形式/实际不一致与显式 modport 端口重选报 `modport-mismatch`，定义缺失报 `interface-definition-not-found`；未声明 base 推断 unqualified 端口并保留每连接选择。剩余限制：外部 SV 子模块成员方向由下游 slang/Verilator 校验、父侧访问边界；Verilator 5.050 拒绝 unqualified 数组接口端口选 modport 及将 unqualified 标量接口端口直接作为 lint top（wrapped parent 通过），slang 均接受。TODO SVUG 3 已完成。 |
   | Interface instances with own ports | STILL_VALID | `ports_if inst(.clk(clk));` 静默生成 `ports_if inst();`；既有 TODO SVUG 4。 |
   | Undeclared nets inside generate loops | STILL_VALID | 循环内 `assign x=1'b0` 不计 driver，块外读仍推断 `input logic x`；命名 generate-local 信号块外引用报 `mhdl::infer.generate-cross-block-reference`（精确文案已补）；未声明实例连接网按现规则提升。既有 TODO（仓库与工具 7），手册补示例。 |
   | Generate Constructs（两个条目） | STILL_VALID | 未知条件/选择/边界报 `mhdl::infer.generate-bounds-unresolved`；激活 generate 内不支持的 MetaHDL 声明/实例/ff/fsm/命令报 `mhdl::infer.generate-unsupported`，文案引用源位置并给出迁移建议。 |
@@ -6156,3 +6687,507 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
 
 - 10 个模块转为编译通过，5 个原先通过的模块转为失败（纯 SV generate 新
   遍历暴露的未声明 net 形状/宽度错误），记为待办 35。
+
+* 开发记录（2026-12-18）：SVUG 待办 3 显式 modport 实际参数 `inst.modport`
+
+- 范围与计划：`docs/plans/2026-12-18-svug-modport-actual.md`（D1–D8、
+  Global Constraints），分析报告 `/tmp/mhdlc-sdd/modport-actual/analysis.md`；
+  实现/Review/测试报告在 `/tmp/mhdlc-sdd/modport-actual/task-*-report.md`、
+  `task-3-review.md`。实现后经独立 Review 及 Task 2b 修正（F1 显式 modport
+  端口非 modport 后缀回 D2 `unresolved-interface`；F2 generate 局部接口实例
+  非 modport 单成员后缀恢复 `unresolved-interface`；F3 增加 wrapped-parent
+  Verilator gate `if_modport_undecl`）；提交 `2b1c6bb`。
+- 实现要点（D1–D8）：
+  * D1/D6：`InterfaceActual` 增加可选单个尾部 modport 后缀，解析
+    `ScopedName(Dot)`/`MemberAccessExpression` 及位选链基名（标量、数组元素、
+    整数组、参数化接口、generate loop/region）；`InstanceConnection.modport`
+    保存选择；lowering 在 `expr == nullptr` 时追加 `.modport`，数组元素保留
+    完整源表达式且不重复追加后缀。
+  * D2：无法解析的复合实参与非 modport 后缀（数据成员/未知名）报
+    `mhdl::infer.unresolved-interface`，消息为 "interface port '<port>' of
+    module '<mod>' requires an interface instance name or array element, or a
+    modport selection, got '<printCompact>'"；既有 `.bus(bus.req)` 用例保持
+    通过（code/location/旧短语不变）。
+  * D3：形式端口或实际参数带 modport 时懒查找接口定义；缺失定义报
+    `mhdl::infer.interface-definition-not-found`（形式端口保留原消息，仅实际
+    参数侧为 "port '...' of module '...' selects modport '...' of interface
+    '...', but no interface definition was found"）；形式 modport 不存在或
+    实际/形式不一致报 `mhdl::infer.modport-mismatch`；每条连接最多一条
+    modport 诊断。
+  * D4：已声明 modport 的显式接口端口不能在连接上再选 modport（同名/不同名
+    均报 `modport-mismatch` "interface port '...' already declares modport
+    '...'; connection cannot select modport '...'"）；裸透传不变，非 modport
+    后缀走 D2。
+  * D5：未声明 base 带显式 modport 推断无 modport（unqualified）接口端口，
+    每连接保留 `connection.modport`；同 base 多 modport 不报
+    `interface-port-conflict`；早先裸实参推断的 modport 被降级，后续裸实参
+    接受；类型/数组形状冲突及两条裸实参不同形式 modport 保持原冲突行为。
+  * D7：generate 共享实际参数解析，generate 局部接口实例带 `.port(bus.modport)`
+    不再推断 enclosure 端口；裸 `generate ... endgenerate` 区域原样保留
+    modport 连接；局部实例的非 modport 后缀仍报 `unresolved-interface`。
+  * D8：父侧已声明实例访问不受连接所选 modport 限制（SV 25.10）；`.mhdl`
+    子模块显式端口方向校验不变；外部 SV 子模块体由下游 slang/Verilator 校验。
+  * `-verilog` 仍拒绝接口连接（含 modport 实参）为 `mhdl::verilog-unsupported`
+    且无输出。
+- 测试与 fixtures：新增 `try_if.sv`、`try_sender.sv`、`try_receiver.sv`、
+  `if_master_ip.sv`；`[modport]` 标签覆盖推断（14 个用例含数组/未声明/定义
+  缺失/信号冲突/D8 等变体）、lowering（3）、generate 推断（5）、
+  lower_generate（4）、`-verilog`（1）、e2e 编译（2）；SVUG
+  `c06_modport_select` 移出 skip 并更新 README/计数/fixture 注释；e2e-basic
+  新增 `if_modport`、`if_modport_elem`、`if_modport_undecl` 编译与 Verilator
+  gate。
+- 验证（提交 `2b1c6bb` 前工作树）：
+  * `cmake --build build -j8` 无警告；
+  * `./build/tests/slang-mhdlc/mhdlc_tests "[modport]"`：29 用例/826 断言
+    通过；完整单测 903 用例/11955 断言通过；
+  * 定向 ctest `infer-direction|infer-ir|infer-generate|lower-inst|
+    lower-generate|lower-verilog|e2e-compile` 7/7 通过；
+  * SVUG `run_test.sh --build`：73 passed / 0 failed / 9 skipped，c06=13，
+    Verilator 73/73；
+  * golden `run_test.sh --build`：59 个用例通过；
+  * e2e-basic `run_test.sh --build` 与普通运行均 rc=0，包含
+    `if_modport`、`if_modport_elem`、`if_modport_undecl` Verilator gate。
+- 已知限制（已同步手册）：
+  * Verilator 5.050 拒绝在 unqualified 数组接口端口上选 modport（如
+    `module w ( iface p [1:0] ); child u (.p(p.m));`），slang 接受；
+    unqualified 标量接口端口作为 lint top 直接被 Verilator 拒绝，但用
+    连接接口实例的 parent wrapper 可通过（`module parent; try_if x(); top
+    t(.t(x)); endmodule`，`--top-module parent`），slang 均接受；
+  * 外部 SV child body 的成员方向由下游 slang/Verilator 校验；未声明 base
+    推断 unqualified 端口后父侧访问只检查成员存在；父侧已声明实例访问
+    不受连接所选 modport 限制（SV 25.10）。
+- 手册（`docs/user_manual/org/metahdl_doc.org`）：重写 Interfaces 连接/
+  数组/显式端口/成员访问段落，新增显式 modport 实参正反例（含不匹配、显式
+  modport 端口重选、非 modport 后缀、定义缺失），更新 Known Limitations
+  （接口连接、类型/modport 校验、显式端口、generate、成员方向边界、
+  残留限制与 Verilator 限制）及 `-verilog` 输出模式条目；替换不存在的
+  `try_ip` fixture 引用为 `try_if`/`try_sender`/`try_receiver`/
+  `if_master_ip` 等现有 fixtures。重建 PDF：在 `docs/user_manual/org`
+  执行 pty `make metahdl_doc.pdf`，`rc=0`，
+  `Output written on metahdl_doc.pdf (117 pages)`；同步到
+  `docs/user_manual/metahdl_doc.pdf`（`cmp` 一致，`pdfinfo`：Pages 117，
+  387180 bytes），org/tex/pdf 均已更新。
+- x16_strip 回归（2026-12-18，提交 `2b1c6bb` / tests `c436f10` 后唯一一次
+  运行，`bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`，
+  rc=0；540 modules / 543 source files）：
+
+  | 项目 | 改前 | 改后 |
+  |---|---|---|
+  | 编译通过 | 312 | 313 |
+  | 编译失败（COMPILE_FAIL） | 228 | 227 |
+  | MATCH | 7 | 7 |
+  | MISSING_DECL_UNUSED | 100 | 101 |
+  | MISSING_DECL_USED | 3 | 2 |
+  | DECL_TYPE_DIFF | 175 | 176 |
+  | EXTRA_DECL | 14 | 14 |
+  | BODY_DIFF | 13 | 13 |
+  | MODULE_MISMATCH | 0 | 0 |
+  | 首错 `mhdl::infer.unresolved-interface` | 5 | 0 |
+  | 首错 `mhdl::infer.modport-mismatch` | 0 | 0 |
+  | 首错 `mhdl::infer.unknown-port` | 124 | 127 |
+  | 首错 `mhdl::infer.unresolved-width` | 13 | 14 |
+  | 首错总数 | 228 | 227 |
+
+  其余首错计数不变（`unknown-type` 26 -> 26、`mda-shape-unresolved`
+  47 -> 47、`instance-width-conflict` 6 -> 6、`generate-bounds-unresolved`
+  2 -> 2、`generate-cross-block-reference` 2 -> 2、
+  `mda-select-out-of-bounds` 2 -> 2、`unknown-package` 1 -> 1）。
+
+- 原 5 个 `unresolved-interface` 模块（12 个 `.port(base.modport)` 点）：
+  * `pex16_xdlh_common`：COMPILE_FAIL -> DECL_TYPE_DIFF（compile_rc 0，
+    type diff `PORT core_clk: input -> input logic` 等）；
+  * `pex16_xdlh_128b`：仍 COMPILE_FAIL，首错推进为
+    `xdlh_retrybuf.mhdl:251:17` `mhdl::infer.unresolved-width`（net
+    'xdlh_retryram_bus_regout' symbolic width candidates）；
+  * `pex16_DWC_pcie_ordrb_gc`、`pex16_DWC_pcie_ordrb_mtrx`、
+    `pex16_DWC_pcie_ordrb_tlpel`：仍 COMPILE_FAIL，首错推进为
+    `pex16_DWC_pcie_ordrb_tlpel.mhdl:60:5` `mhdl::infer.unknown-port`
+    （`pex16_DWC_pcie_ordrb_tlpel_push_ctrl` has no port 'b_clk'）。
+- 540 个模块中仅上述 5 个发生变化；另 `pex16_phy_if_cpcie` 为
+  MISSING_DECL_USED -> MISSING_DECL_UNUSED 的既有 legacy 分类抖动
+  （compile_rc 不变，与待办 32 记录一致），无其它 classification/
+  compile_rc 变化；未出现新错误类别，`unresolved-interface` 消失，
+  `modport-mismatch` 保持 0。新出现的首错（unknown-port/unresolved-width）
+  是 `.port(inst.modport)` 障碍解除后暴露的既有后续问题，不属本次回归。
+
+* 开发记录（2026-12-19）：tests/slang-mhdlc 重组（source/ + scripts/ + run_<时间戳>/report.html）
+
+- 范围与计划：`docs/plans/2026-12-18-tests-reorg.md`（Tasks 1–7），分析报告
+  `/tmp/mhdlc-sdd/tests-reorg/analysis.md`，任务/Review/修复报告
+  `/tmp/mhdlc-sdd/tests-reorg/task-{1,2,3,4,5,6,6b-fix,7-review,7b-fix,7c-tests,7d-rereview,7e-docs}.md`
+  与 `progress.md`。仅测试目录与测试文档整理，无编译器/前端行为变化，未改
+  用户手册；未提交（嵌套 `tests/` 仓库改动待 controller 提交）。
+- 目录与资产（`tests/slang-mhdlc/source/`）：输入资产全部迁入 source：
+  * realproj：`security`（34 mhdl + 5 vh）、`smmu`（7）、`dwc`（11 mhdl +
+    expected/interface_summary.txt + lint_stubs.sv）、`x16_strip`（540 mhdl
+    快照 + testdata 8 个 + DWC_pcie_ctl.local.f 673 行 + modules.tsv 540 行）、
+    `pcie`（75 manifest 行；保留无扩展名文件与相对 `.mhdl` alias symlink）、
+    `security_smmu/manifest.tsv`（41 行）、`compare_wx`（expected_logic.tsv
+    28 行基线 + repro）；
+  * `infer/top_integration`（95P 50 mhdl + manifest 50 行）；
+  * `syntax/{autogen/{mhdl,ip,inc},golden/{mhdl,ip,expected,cases.conf},
+    svug/{mhdl,ip},e2e-basic/{mhdl,ip,ipbad}}`（59 golden cases；e2e 的
+    mberr/screen_msg/ipbad 等确定性 fixture 提升）；
+  * `preprocessor/{dwc_macro_include,legacy_directives,preprocess_expand,
+    preprocessor_syntax}/{mhdl,expected}`；
+  * `parameter/driver`（49 tracked + promoted max_fold/parent/parent_missing/
+    sv_leaf + gen_ok.sv/gen_param.sv，共 55）；`fixtures`（38）。
+  x16 快照/refresh 目标迁至 source；删除 stale
+  `syntax/e2e-basic/mhdl/parse_exec.mhdl` 与 `compare_wx/results.json`；原
+  suite 目录只保留 runner/Makefile/README/helper/C++ 测试/refresh 脚本。
+- scripts 公共层（`tests/slang-mhdlc/scripts/`）：
+  * `runner_env.sh`：`run_<YYYYMMDD>_<HHMMSS>` 原子唯一创建并永久保留
+    （`SLANG_MHDL_RUN_DIR` 可覆盖；仅对已存在路径冲突等待 1s 重试，上限默认
+    60，其它 mkdir 失败立即报错）、相对 source symlink（`runner_link_source`，
+    拒绝写入 source 目录）、build staging（默认相对 symlink 到主构建，支持
+    `MHDL_TEST_BUILD_COPY=1` 复制；freshness 检查 + `mkdir` 锁；含
+    `dwc_strip_module` 的 target 映射）、结果 API（`runner_case_begin/end`、
+    `runner_record_result`、`runner_diag_counts`、`runner_skip_suite`）、EXIT
+    trap 关闭未结束 case 并生成报告且保留退出码、`RUNNER_REPORT_STATUS`、
+    `--source-root`；
+  * `report.py`：自包含 `report.html` + `run_test.log.html` 行锚、按
+    severity/code 诊断汇总（`[Code]`/Verilator/未分类）、
+    `| source | result (pass|fail|skip) | error | warning | sv |` 表、多源/
+    多 SV 链接、目标缺失校验、skip/fail 兜底、`--extra-summary`（x16 分类、
+    compare_wx 统计、perf）、`--suite-status` override（banner 注明 fail 行数）；
+  * 迁移 `runner_log.sh`/`runner_build.sh`/`runner_build.mk`/
+    `verilator_lint.sh`；新增 `test_scripts.sh`（23 组，覆盖 report/runner/
+    并发/skip/外部 run dir/help/source 只读）。
+- 套件重构：17 个 shell 入口（15 `run_test.sh` + `run_probe.sh` +
+  compare_wx `run_compare_regression.sh`）全部接入 `runner_env.sh`，保留原有
+  断言/日志语义/skip 退出码（x16 skip 4；dwc/security/top/real/比较/probe
+  等 skip 0）与 `--clean/--build/--update/--refresh`、位置/环境覆盖。普通 run
+  只读 source；`--update`/`--refresh` 才写 source。特殊布局已文档化：
+  security 用真实 `mhdl/{security,smmu}` 目录 + 相对文件 symlink（编译器
+  discovery 不 follow 目录 symlink）并将输出镜像搬移到 `sv/<rel>.sv`，编译前
+  清理旧 flat 候选、每例后清理未引用 flat 片段；top/perf 用 root
+  `run/mhdl -> ../source/infer/top_integration`；probe 用
+  `mhdl -> ../source/realproj/x16_strip/testdata`；compare_wx 保留私有 copy
+  `run/compare/work`（保留历史嵌套布局与 `expected_logic.tsv` 基线，输出改到
+  `run/compare/`+`run/extra_summary.json`，不再写 `$HOME/tmp`）作为已接受
+  豁免；x16 普通 run 使用 committed 540-module 快照，`--refresh` 在临时目录
+  生成/校验（module 集/map 一致、文件存在）后有序替换更新快照并删除废弃
+  module，保留 testdata/filelist；x16 COMPILE_FAIL 行保留 `result=fail`，
+  suite 成功退出 0 时以 `RUNNER_REPORT_STATUS=pass` 生成 PASS + override
+  banner。
+- Review 与修复：独立 Review（task-7-review）发现 F1–F9：F1 High
+  `tests/slang-analysis/run_test.sh`/`Makefile` 旧 helper 路径（及
+  `AGENTS.md` 旧 `verilator_lint.sh` 路径）导致 analysis-regression ctest
+  失败；F2 Medium e2e-basic/compare_wx 直接捕获的诊断未进 run_test.log，报告
+  汇总少于行总数；F3 Medium x16 exit 0 但报告 FAIL；F4 `--help` 创建 run
+  目录与 FAIL 报告；F5 probe 缺 mhdl symlink / compare_wx 布局；F6 x16
+  refresh 先删后移非原子；F7 security flat 输出可能取到旧文件；F8 run dir
+  重试/source-root 传递；F9 文档/注释/未跟踪脚本。修复（task-7b-fix，
+  F1–F8 + docs）：F2 日志注入 `[capture]` 使行/日志/汇总一致（e2e 174/14、
+  compare_wx 785/67）；F3 增加 `--suite-status`/`RUNNER_REPORT_STATUS`；
+  F4 6 个支持 `-h|--help` 的入口在 env 初始化前退出 0；F6 有序替换；F7
+  删除 stale flat 候选并清理未引用片段；F8 有界重试 + `--source-root`；
+  Task 7c 扩充 harness 至 23 组；Task 7e 修复 scoped re-review
+  （task-7d-rereview）唯一 L1 文档/注释问题（`--help` 无 run 目录说明），
+  复审通过。
+- 文档：`tests/README.md`、6 个 suite README（autogen、svug、dwc、
+  dwc/real、security_smmu、top_integration）与 `autogen/coverage_audit.md`、
+  `AGENTS.md` 的 `tests/slang-mhdlc/scripts/verilator_lint.sh` 路径、
+  `tests/.gitignore`（忽略 `run_*/`、反忽略 `source/**`）、
+  `tests/slang-mhdlc/CMakeLists.txt`（`MHDLC_FIXTURE_DIR=source/fixtures`、
+  unit scratch 移到 `build/.../unit/{mhdl,sv}`、新增 `scripts-harness` ctest
+  timeout 120）。无编译器用户可见变化，未修改用户手册。
+- 验证结果：
+  * `cmake --build build -j8` rc 0；`mhdlc_tests` 903 用例/11955 断言通过；
+  * `bash tests/slang-mhdlc/scripts/test_scripts.sh`：23 组通过（18.2 s），
+    ctest `scripts-harness` 通过；
+  * 各 suite 代表性运行通过：autogen 111 行、golden 59、svug 73/0/9（82 行）、
+    e2e-basic 38 行（174/14）、driver 39 行、security 41 行（33 ok/8 error）、
+    top 50（32/18）、real 75（61/14）、dwc 11、compare_wx 52 行（28 BOTH_OK/
+    0 drift，785/67）、perf 4、probe 4（真实 module 缺失时 3 pass + 1 skip）；
+  * 并发 `ctest -j4` 7/7 通过；130+ run 目录报告链接/锚点 0 缺失、
+    `data-missing` 0、`source/` 未被写（digest 不变、`git diff -- source`
+    为空）；
+  * 全量 ctest `-E '^dwc-x16-strip$'`：修复前 46/47（唯一失败为 F1
+    analysis-regression）；修复后 `scripts-harness`/`analysis-regression`/
+    `e2e-basic`/`wx-compare` 定向 4/4 通过；controller 最终全量运行
+    `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure`
+    rc 0，47/47 通过（Total Test time 303.73 s）。
+  * x16_strip 最终单次回归（2026-12-19，controller）：
+    `bash tests/slang-mhdlc/realproj/dwc/x16_strip/run_test.sh --build`
+    rc 0，run 目录 `tests/slang-mhdlc/run_20261219_012604`；543 source files /
+    540 modules，compile ok 313 / failed 227；分类 MATCH 7 /
+    MISSING_DECL_UNUSED 99 / MISSING_DECL_USED 4 / DECL_TYPE_DIFF 176 /
+    EXTRA_DECL 14 / BODY_DIFF 13 / MODULE_MISMATCH 0 / COMPILE_FAIL 227；首错
+    unknown-port 127 / mda-shape-unresolved 47 / unknown-type 26 /
+    unresolved-width 14 / instance-width-conflict 6 /
+    generate-bounds-unresolved 2 / generate-cross-block-reference 2 /
+    mda-select-out-of-bounds 2 / unknown-package 1；unresolved-interface 0 /
+    modport-mismatch 0；report.html 540 行（313 pass / 227 fail），Status PASS
+    （override banner `Suite passed by status override; 227 row(s) marked
+    fail; exit code 0.`），0 data-missing；`report.tsv`/`report.md` 在 run
+    目录。MISSING_DECL_UNUSED/USED 由上次 101/2 变为 99/4 属既有 legacy
+    分类抖动（compile ok 数不变）。
+- 已知偏差/豁免：security 真实目录 + 文件 symlink 树（目录 symlink 不被
+  编译器 follow）；compare_wx 私有 copy `run/compare/work`（不满足顶级
+  `mhdl/` symlink / `sv/` 布局）；top/perf 使用 root `mhdl` symlink；x16
+  新增 `modules.tsv` 快照并在 exit 0 时使用 `RUNNER_REPORT_STATUS=pass`
+  （行仍标 fail，banner 说明）；run 目录每次新建并永久保留（已 gitignore，
+  不自动清理）；`--update`/`--refresh` 写 source 且不可并发运行。
+
+* 开发记录（2026-12-19）：report.html 查看器/--verbose、unknown-port 位置、编译汇总表与日志格式
+
+- 范围与报告：待办 item 10–14（2026-12-19 用户需求）；任务/评审报告
+  `/tmp/mhdlc-sdd/{report-verbose,unknown-port,compile-summary,log-format,report-css}/`、
+  最终独立 Review `/tmp/mhdlc-sdd/final-review/{review.md,progress.md}`、
+  本次文档/验证报告 `/tmp/mhdlc-sdd/final-review/task-docs-workbook.md`。
+  主 worktree 既有未提交改动（driver.cpp log-format、手册 org/tex/pdf、
+  workbook、nested tests 仓库全部改动）全部保留；未 commit。
+- 编译器 `--verbose`（item 10）：`Options.verbose` 解析/usage 文档；`appendLog`
+  把 `-l` 日志行原样打印到 stdout，可与 `-l` 同用（stdout 与日志文件逐字节
+  一致）或单独使用（只打印不建文件）；日志文件打不开时保留
+  `mhdlc: cannot open log file '<file>'` 且 `--verbose` 仍输出（Review F1）。
+  所有 shell suite 正常编译加 `--verbose`（usage/version 探针不变），
+  `run_test.log` 与 report 包含 `-l` 内容。`tests/README.md` 与各 suite
+  README 同步查看器/verbose/compiler-log 说明（stale
+  `run_test.log.html` 引用移除）。
+- `report.html` 查看器（item 10）：`report.py` 重写为只生成 `report.html`；
+  旧 154 个 `run_test.log.html` 清理且不再生成/链接；所有链接
+  `target="_blank" rel="noopener noreferrer"`；source/sv/result href 改为
+  `#view=source:<rel>` / `#view=sv:<rel>` / `#view=log&line=<n>`（footer
+  链 raw log/results/report）。内嵌 `<script id="viewer-data">` 含
+  source/sv/log（JSON 转义 `<`/`>`/`&`/U+2028/U+2029，确定性输出），内联
+  CSS/JS 查看器支持行号、`.mhdl`/`.sv`/`.v`/`.vh`/`.svh` 语法高亮、日志
+  `id="L<n>"` 锚与高亮滚动、越界/缺失提示、`hashchange`；`id="compiler-log"`
+  解析并转义列新/旧格式 `-l` 行，诊断解析跳过日志行。Review F2–F4 修复：
+  空日志越界警告、关键字表 `Object.create(null)`、Python/JS 统一按 LF
+  分行（CRLF 规范化，孤立 CR/U+2028/U+2029 保留行内）。
+- unknown-port 位置（item 11）：`resolveInstances`/`inferModule` 可选尾参
+  `SourceManager*`，`GenerateInferenceContext` 在 infer/generate 转发，
+  driver 传 `&parsed->sourceManager()`；有效位置时消息末尾追加
+  ` (<line>:<column>)`（取端口名 token 位置，诊断前缀不变），null/无效
+  回退旧消息。测试：e2e 4 变体（显式/implicit/generate/多端口）、
+  infer_direction 直接调用 fallback 单测、CLI probe 与手册示例更新。
+- 编译汇总表（item 12）：driver `diagnosticCounts_` 统计标准
+  `error:`/`warning:` 诊断（driver reportError、control、slang parser
+  callback、infer、lower、IB parse catch `uncoded`；note/Ignored 跳过），
+  在统计行后、`Fatal: Too many errors (M > N)` 前打印；格式/列宽/排序
+  （error 优先、count 降序、code 升序、count 右对齐）；无诊断不打印，
+  `-l`/verbose 日志、stats、早期 direct 消息不计入。测试：e2e 6 组、
+  适配 legacy_directives `.err` 与 e2e-basic 诊断行计数；probe 覆盖多 code/
+  limit/warning/exitonwarning/clean/uncoded。手册明确仅统计标准诊断，
+  `cannot find file`/`unsupported source file` exit 1、usage 错误 exit 2
+  且不产生表格（Review F2）。
+- 日志行新格式（item 13）：found 行 `'<name>' found <source> ports=N params=M`；
+  实例行 `<file>:<line>:<col> instantiate '<module>' [with parameters <list>].`
+  （无覆盖省略中括号，不再含 module source）；参数覆盖 `.P(expr)`/
+  MetaHDL `A = expr`→`.A(expr)`/ordered 紧凑文本，源序 `, ` 分隔，
+  generate/unresolved 覆盖；接口声明实例仅 instantiate 行、无 found 行
+  （手册按 Review F1 准确说明；found 行仅 loaded/compiled module）。
+  `report.py` 兼容新/旧日志；e2e/parameter driver/test_scripts/手册/README
+  同步。
+- 诊断表 CSS（item 14）：`table.diag-table` 拆出 `width: auto;
+  max-width: 100%; table-layout: auto;`，severity/首列/.num nowrap，code
+  列 `overflow-wrap:anywhere; word-break:break-word`；results/extra/kv 保持
+  `width: 100%`；`test_scripts.sh` 增加 CSS 契约解析断言并核对实际
+  report.html。
+- 手册与文档：`docs/user_manual/org/metahdl_doc.org` 同步汇总表（F2）、
+  `--verbose`/日志新格式（F1 interface found 修正）、unknown-port `(4:9)`
+  示例与 compiler mode `-l --verbose` 示例；PTY 重建 118 页，
+  `docs/user_manual/org/metahdl_doc.pdf` 与 `docs/user_manual/metahdl_doc.pdf`
+  `cmp` 一致（tex 同步导出）。`tests/README.md` 检查后与新实现一致，无需
+  修改。`git diff --check` 无输出。
+- 验证数据：最终独立 Review（2026-12-19）确认无代码/测试缺陷，仅 F1/F2
+  两项 Low 文档问题且本次已修复；`mhdlc_tests` 926 用例/12144 断言；
+  `test_scripts.sh` 27 组；`ctest --test-dir build -E 'dwc-x16-strip' -j4`
+  46/46（94.08 s，含 `dwc-x16-strip-probe`）；未运行全量 `dwc-x16-strip`；
+  `tests/slang-mhdlc/source/` 无额外写入、无 `run_test.log.html` 残留；
+  重复目录核查 0 重复文件/0 空目录；x16 样例 report ~28.6 MB/生成 <1 s。
+- 偏差与风险：
+  * 既有偏差保留：旧保留 run 目录的旧版 `report.html` 对已删除
+    `run_test.log.html` 的链接失效；compare_wx 私有 copy
+    `run/compare/work`；security 真实目录+文件 symlink 树；top/perf root
+    `mhdl` symlink；x16 `modules.tsv` 快照与 exit 0 时
+    `RUNNER_REPORT_STATUS=pass` override；run 目录保留不自动清理；
+    `--update`/`--refresh` 写 source 且不可并发。
+  * 本次新增：`--verbose` 使 `run_test.log` 变长且 report 内嵌数据未压缩
+    （x16 样例 ~28.6 MB）；内嵌日志/源码 CRLF 规范化为 LF（孤立 CR 与
+    U+2028/U+2029 保留行内，非原始字节等价）；接口声明不产生 found 行
+    与早期 driver 消息不进汇总表为有意行为并已在手册说明；
+    `mhdlc: cannot open log file` 可能按 appendLog 批次数重复打印且 exit 0。
+  * 既有未处理小项：`source/preprocessor/preprocess_expand/expand.err`
+    为未被 runner 引用的旧 warning-only 快照（Review 观察，未改动）。
+
+* 开发记录（2026-12-19）：解析 got token / Pass-Fail 判定行 / protect 原样透传
+
+- 范围与报告：待办 item 15（解析错误补实际 token + 编译结束 Pass/Fail 判定
+  行）与 item 16（`` `protect `` ... `` `endprotect `` 原样透传 + info 日志），
+  2026-12-19 用户需求。实现/测试/文档报告
+  `/tmp/mhdlc-sdd/{parser-verdict,protect}/`；独立 Review 与修复
+  `/tmp/mhdlc-sdd/final-review2/{review.md,rereview.md,progress.md}`。主
+  worktree 既有未提交改动（frontend.hh/frontend.cpp/driver.cpp、手册
+  org/tex/pdf、workbook、nested tests 仓库全部改动）保留；未 commit。
+- item 15（解析 got token）：`frontend.cpp` `printSlangDiagnostics` 统一经
+  `formatDiagnosticMessage` 渲染，`extractTokenAt` 提取 location 处实际
+  token；仅对以 `expected ` 开头、不含 ` in constant `（Bad*Digit 保持原样）
+  且未含 `but got` 的解析诊断追加 `, but got '<token>'`（EOF 为
+  `end of file`；跳过空白/注释，支持标识符/关键字/字面量/字符串/转义标识符
+  与最长操作符，含 `<<<`/`>>>`/`<<<=`/`>>>=`/`->>`/`~&`/`~|`/`~^`/`^~`）。
+  宏展开位置经 `getFullyOriginalLoc` 取真实 token（宏定义体/参数/嵌套/
+  `-D`）；未定义宏输出完整 `` `UNDEF``/`` `UNDEF(1)``/`` `ID(`UNDEF)``，
+  宏展开 EOF 输出 `end of file`，不退化为 lone backtick。
+- item 15（Pass/Fail 判定）：driver `diagnosticCounts_` 统计全部标准
+  error/warning（driver/control/slang parser callback/infer/lower 与 IB catch
+  uncoded；note/Ignored 与日志跳过）；输出顺序为诊断 -> `printDiagnosticSummary`
+  汇总表 -> `Fatal: Too many errors (M > N)`（若超限）-> 空行（表或 Fatal
+  存在时）-> 末行判定：失败
+  `mhdlc compile Fail: total error (N), total warning (M).`，成功
+  `mhdlc compile Pass: total warning (N).`（clean 为 Pass(0)）；error 数 > 0
+  强制 `hadError_` 与 exit 非 0；早期 `cannot find file`/`unsupported source
+  file` 记 uncoded error 并调用 `checkErrorLimit()`；`-h`/`--version` 无判定
+  行。测试/快照：`e2e_compile`（got 19 变体与 macro/undefined/EOF/operators、
+  verdict/error-limit）、`e2e-basic`（Fatal/空行/Fail 顺序 helper、early
+  limit、`cli_help_version`）、`preprocessor_syntax`（for_directive_3）、
+  legacy `.err`、manifest `security_smmu` 2 行与 `pcie` 1 行刷新为实际
+  `expected ..., but got '...'` 文本、`test_scripts` 28→29 组（新增
+  `report_compiler_log_info`，verdict/表/Fatal/info 行不计诊断）。
+- item 16（protect 透传）：`frontend.cpp` `transformProtectBlocks` 在
+  `parseFile` 前扫描原文，仅匹配行首（可空白）成对
+  `` `protect``/`` `endprotect``（跳过注释/字符串、要求 directive 词边界；
+  `protected`/`unprotected`/行中/未配对不转换，保持既有 `UnknownDirective`
+  错误）。用 `rawcode`/`endrawcode` 包装且保持行数（后续行号与 `line` 锚点
+  不变），块内（两端 directive、缩进、宏/指令文本、CRLF 与 `endprotect` 行
+  `\r`）逐字节原样输出；`--preserve-postpp-file` 输出 rawcode 形式。
+  `frontend.hh` 新增 `ProtectBlockInfo` 与
+  `ParsedMetaHDLFile::protectBlocks()`；解析后遍历 AST 收集根 buffer 中实际
+  存活的 `MetaHDLRawCodeSyntax` 起始行并过滤，仅实际进入解析的块输出 info
+  （inactive `` `ifdef`` 不输出 info 也无块）。driver `parseFile` 成功后按源序
+  经 `appendLog` 输出
+  `<path>:<line>:<col> info: protect block preserved verbatim (endprotect at <line>:<col>)`
+  （`-l`/`--verbose` 一致，日志文件不含判定行、stdout 含日志+判定行；
+  `report.py` 新增 `INFO_LOG_RE` 显示在 report compiler-log，不计诊断）。
+- item 16（下游/测试）：`golden_elaborate.cpp` 两处 `SyntaxTree::fromFile`
+  启用 `LexerOptions.enableLegacyProtect = true`，合法 protect 内容过
+  Verilator 5.050 gate；`legacy_directives` 扩展 protect 正例（inner
+  directives/macros、comments/strings、indented、multi、ports、ifdef
+  active/inactive）、错误快照（protected/unprotected/unmatched_protect/
+  orphan_endprotect/midline_protect）、include 内 protect 报
+  `UnknownDirective` 的 fixture、`protect_ports` 文本快照（parse/elaborate/
+  Verilator gate 豁免，runner 与 `tests/README.md` 明示）、CRLF 字节测试
+  （含 CRLF EOF 与 LF 回归，精确校验 `endprotect` 行 `\r`）。
+- 手册与文档：`docs/user_manual/org/metahdl_doc.org` 新增 Diagnostics 与
+  Protect Blocks 小节，更新 Compiler Usage 判定行顺序/示例、日志段落与
+  `--max-allowed-errors` 说明、Known Limitations（include 不支持、
+  `endrawcode` 字面量、嵌套、未闭合注释/字符串、行中/未配对等）；Review
+  修复被插入段落打断的日志句子并补充 CRLF/ifdef/include 边界；最终 PDF
+  121 页（item15 后 119、item16 初步文档后 120、Review 修复后 121），
+  `docs/user_manual/org/metahdl_doc.pdf` 与交付 PDF `cmp` 一致；tex 同步。
+  `tests/README.md` 补 Protect blocks 说明与 gate 豁免。
+- Review 与修复：独立 Review 发现 M1（宏展开 got 为 lone backtick）、M2
+  （CRLF `endprotect` 行丢 `\r`）及 Low3–9（include protect 未文档化、
+  inactive ifdef 假 info、最长操作符缺项、早期错误未调用 `checkErrorLimit`、
+  手册日志句子断裂、manifest 文本过期、`protect_ports` gate 豁免未文档化），
+  全部修复并补测试；随后追加修复残余宏边界（未定义宏输出完整调用名、宏展开
+  EOF 输出 `end of file`）。Scoped re-review Approved，无剩余 Medium/Low
+  Finding；仅 Nit：其它 SV 操作符 `==?`/`!=?`/`|->`/`|=>`/`<->` 未加入最长
+  匹配表、generate 透传内 rawcode 标记属既有 lowerer 行为、CRLF
+  `--preserve-postpp-file` 内部标记细节不影响生成 SV 字节。
+- 验证数据：`cmake --build build -j8` 成功无新增告警；`mhdlc_tests` 938 用例/
+  12536 断言通过；`test_scripts.sh` 29 组通过；全量
+  `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure` 47/47
+  通过（311.64 s；此前一次 e2e-basic `screen_tty` 偶发失败单独重跑 3 次通过
+  后全量复跑通过）；`git diff --check` 干净；tests 新增 30 个文件 + `support/`
+  由 controller 统一 `git add`；未运行全量 `dwc-x16-strip`。
+- 已知限制/偏差：仅扫描主 `.mhdl` 文件，include 内 protect 保留原文并报
+  `UnknownDirective`；protected 内容含字面量 `endrawcode` 会提前终止 rawcode
+  lexer；嵌套 protect 以首个 `endprotect` 结束；行中/未配对/旧
+  `protected`/`unprotected` 仍报 `UnknownDirective`；未闭合注释/字符串可能
+  影响后续终止行识别；generate 透传分支内 rawcode 标记透传属既有行为；块内
+  CRLF 原样保留而块外生成 SV 由 lowerer 统一 LF；剩余 SV 操作符未入最长
+  匹配表仅影响诊断文本保真度。
+
+* 开发记录（2026-12-19）：-f 响应文件命令行参数展开与 VCS 风格选项
+
+- 范围与报告：待办 item 17（`-f` 响应文件命令行参数展开，计划
+  `docs/plans/2026-12-19-file-list-cli-args.md`）与 item 18（VCS 风格
+  `+define+`/`+incdir+`/`-y`，计划 `docs/plans/2026-12-19-vcs-plus-options.md`），
+  2026-12-19 用户需求。实现/测试/文档/修复/评审报告
+  `/tmp/mhdlc-sdd/filelist-cli/{task-1-report.md,task-2-tests.md,task-docs.md}`、
+  `/tmp/mhdlc-sdd/vcs-options/{task-1-report.md,task-2-tests.md,task-docs.md,task-fix.md,task-fix-tests.md,review.md}`。
+  主 worktree 既有未提交改动与 tests 仓库改动保留；未 commit。
+- item 17（`-f` 展开）：`options.cpp` `parseCommandLine` 在解析前递归展开
+  `-f`：可多次出现并按命令行顺序原位展开；文件内容作为 mhdlc 命令行参数按
+  空白/换行分词（选项与输入文件均可）；`//` 整行/行内注释（前半行有效）、
+  空行、legacy `#` 行首（含前导空白）跳过、支持 CRLF；支持嵌套 `-f`
+  （深度上限 32、canonical cycle 检测；不可读/目录/symlink 目录/读失败/缺值
+  均 rc2 并报告 `cannot open file list '<path>'`、`recursive file list
+  '<path>'`、`file list nesting too deep for '<path>'`、`no value provided
+  to -f`）；tokens 相对 cwd。`Options::fileLists` 记录 encountered 路径
+  （命令行+嵌套）；driver 删除旧 `expandFileLists` 直接使用 `opt_.files`；
+  design-analysis-mode 的 `-f` 仍透传 Python。边界：无引号、空白分词、
+  `//` 字面截断。usage/用户手册更新（PDF 122 页，后续 VCS 文档 123 页）。
+- item 18（VCS 选项）：`options.cpp` 在未知选项前支持 `+define+NAME[=VALUE][+...]`
+  （多次/`+` 分隔/空片段跳过/等价 `-D` 顺序/值不含 `+`）、`+incdir+DIR[+...]`
+  （多次/`+` 分隔/空片段跳过/等价 `-I` 顺序/路径不含 `+`）、`-y DIR` 为 `-ib`
+  别名（`requireValue`/多次混用/缺值 rc2 `no value provided to -y`）；响应
+  文件 `-f` 内生效；design-analysis-mode 透传。usage/用户手册更新（选项表、
+  说明、示例、Known Limitations，PDF 123 页）。
+- 测试：`options_test`（`[options][file-list]` 含目录/symlink 修复回归；
+  VCS 6 用例）、`e2e_compile`（file-list 端到端与 `[vcs-options]` 4 用例）、
+  `e2e-basic`/`driver` 各 2 场景（含 Verilator lint）；共 4 个测试文件改动
+  （options_test/e2e_compile/e2e-basic/driver），由 controller 提交。
+- Review 与修复：独立 Review 仅发现 1 个 Low：`-f <directory>` 在 POSIX 下
+  被 `std::ifstream` 静默当作空响应文件接受；已在 `expandFileList` 用
+  `fs::is_directory`（覆盖 symlink 目录）与 `list.bad()` 检测并报
+  `cannot open file list '<path>'`（rc2），补 `[options][file-list]` 测试；
+  scoped re-review 无其它 findings。
+- 验证数据：`cmake --build build -j8` 无告警；`mhdlc_tests` 966 用例/12989
+  断言通过；`test_scripts.sh` 29 组通过；最终全量
+  `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure` 47/47
+  通过（322.20 s；首次全量 e2e-basic `screen_tty` 偶发失败，单独重复 5 次及
+  组合运行通过后全量重跑通过）；手册 org/tex/pdf 同步 123 页且 PDF `cmp`
+  一致；未跑全量 `dwc-x16-strip`；`git diff --check` 干净。
+
+* 开发记录（2026-12-19）：修正 `-y` 语义为非递归单个 SV search path
+
+- 范围与报告：待办 item 19（`-y` 不再作为 `-ib` 别名，`-y DIR` 仅非递归
+  搜索该目录直接 `.v`/`.sv`，`-ib DIR` 递归；计划
+  `docs/plans/2026-12-19-y-nonrecursive.md`），2026-12-19 用户需求。实现/
+  测试/文档/修复/评审报告
+  `/tmp/mhdlc-sdd/y-nonrecursive/{task-1-report.md,task-2-tests.md,task-docs.md,review.md,fix-low-report.md}`；
+  主 worktree 既有未提交改动与 tests 仓库改动保留；未 commit。
+- 实现：`options.hh/.cpp` 新增 `svSearchPaths`；`-y` push 到
+  `svSearchPaths`，`-ib` 仍 push 到 `ipBases`（各自保留命令行顺序；跨选项
+  不保留交错顺序，且 `findFile` 恒先查 `ipBases_`）；usage 更新为
+  `-y DIR` 非递归单目录/仅直接 `.v`/`.sv`/not an include path，
+  `-ib` 递归说明。响应文件 `-f` 与 design-analysis-mode 透传保持。
+  `preprocessorIncludePaths` 不变（仅 `-I`/`+incdir+`/`-mb`/`-ib`）。
+  `input_resolver.hh/.cpp` 新增 5 参构造（保留 4 参兼容重载供既有测试）；
+  `scan()` 校验每个 `-y` 目录存在（`UsageError("-y directory '<dir>' does
+  not exist")`，文件/目录不存在同样），使用非递归 `directory_iterator`，
+  仅直接 regular `.v`/`.sv` 入 `files_`/`byModule_`/`byFileName_`（共享
+  `seen` 去重）；不递归、不索引 `.mhdl`、不入 `headerFiles`/
+  `byHeaderStem_`；`findFile` 增加直接 `-y` 候选（位于 `-I`/`+incdir+`/
+  `-mb`/`-ib` 之后、`byFileName_` 之前）；`-ib` 递归与
+  include/header 行为不变；`driver.cpp` 传入 5 参构造。
+- 测试：`options_test`（替换 alias 用例为 svSearchPaths/ipBases 区分、
+  重复/混用顺序、缺值/`-yip1`/响应文件/design-analysis 透传、usage 断言）、
+  `input_resolver_test`（`-y` 直接 `.v`/`.sv`、嵌套忽略、`.mhdl`/header
+  忽略、`-ib` 递归、`findFile` bare name、目录缺失精确错误）、
+  `e2e_compile_test`（direct/nested 对照、`.mhdl`/`.svh`/`.vh`/include
+  行为、`-y`+`-ib` 双顺序、missing dir/file-as-dir、bare input）、
+  `e2e-basic`/`driver` 新增 `vcs_y_nonrecursive` 场景（Verilator lint）与
+  `-y` 缺目录/`-h` 断言。C++ e2e 用 `elaborationError`，shell 用 Verilator
+  gate；`tests/README.md` 无 VCS/-y 文本无需改。
+- 文档：`docs/user_manual/org/metahdl_doc.org` 选项表/VCS 段/include
+  path/示例/Known Limitations 全部更新为非递归 `-y` 语义并移除别名/等价旧
+  说法；tex/PDF 重建 123 页，`docs/user_manual/metahdl_doc.pdf` 与 org 下
+  PDF `cmp` 一致。Review 修复：手册混用 `-y`/`-ib` 顺序表述改为各选项列表
+  内部保序（不声称跨选项交错），`-h` `-y` usage 补 `not an include path`
+  并同步 `options_test` 精确断言。
+- Review 与修复：独立 Review 判定实现/测试无缺陷，仅 2 个 Low 文档项
+  （上述）已修复；无其它 findings。验证数据：`cmake --build build -j8`
+  无新告警；`mhdlc_tests` 969 用例/13127 断言通过；`test_scripts.sh` 29 组
+  通过；定向 `ctest -R '^(options|input-resolver|e2e-compile|e2e-basic|driver|scripts-harness)$'`
+  6/6 通过；全量 `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure`
+  47/47 通过（367.11 s）；`git diff --check` 主/tests 均干净；tests 仅 5 个
+  预期修改文件；无 source 写入与额外 report 产物；未运行全量 `dwc-x16-strip`。
+- 边界/偏差：`-y` 短选项不支持 `-yDIR` 粘连形式；显式输入名经 `findFile`
+  直接 `-y` 候选不按扩展名过滤（`.svh`/`.mhdl` 显式作为输入文件仍可解析，
+  但 header 索引/include path/模块索引均不含它们）；`-y` 指向普通文件报
+  `-y directory '<dir>' does not exist`；跨 `-y`/`-ib` 交错顺序不保留。

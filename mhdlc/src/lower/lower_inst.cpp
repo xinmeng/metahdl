@@ -79,8 +79,14 @@ std::string connectionExpression(const infer::InstanceConnection& connection,
   // replaced literal text because legacy mhdlc prints the literal itself.
   if (!connection.constantText.empty())
     return connection.constantText;
-  if (!connection.expr)
-    return mapGeneratedName(ctx, connection.netName);
+  if (!connection.expr) {
+    std::string text = mapGeneratedName(ctx, connection.netName);
+    if (!connection.modport.empty() && !text.empty()) {
+      text += '.';
+      text += connection.modport;
+    }
+    return text;
+  }
 
   const std::string text = generatedExpressionText(*connection.expr, ctx);
   if (connection.netName.empty()) {
@@ -574,10 +580,13 @@ void appendInstanceBlock(std::string& out, const infer::InferredInstance& instan
   }
 
   // Interface connections are validated during inference (M2 Tasks 4/5): a
-  // resolved connection carries the interface instance name, so it prints as a
-  // plain `.port(instance)` for scalar and arrayed ports alike. Verilog-2001
-  // has no interfaces at all, so any interface connection is a fatal
-  // diagnostic there (validation rejects it before emission).
+  // resolved connection carries the interface instance name and any selected
+  // modport, so it prints as `.port(instance)` or `.port(instance.modport)`
+  // for scalar and arrayed ports alike. An array-element actual keeps its
+  // complete source expression (which already carries the modport), so no
+  // second suffix is appended. Verilog-2001 has no interfaces at all, so any
+  // interface connection is a fatal diagnostic there (validation rejects it
+  // before emission).
   //
   // Legacy mhdlc prints connections in the alphabetical order of its port map,
   // independent of the module's declaration order. Ordered connections are the

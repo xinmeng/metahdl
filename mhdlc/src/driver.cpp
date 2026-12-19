@@ -1,10 +1,12 @@
 #include "mhdlc/driver.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -30,28 +32,131 @@ namespace {
 
 namespace fs = std::filesystem;
 
-/// Appends @a lines to the -l log file.
+/// Appends @a lines to the -l log file and, with --verbose, prints the same
+/// lines to stdout.
 void appendLog(const Options& opt, const std::vector<std::string>& lines) {
-  if (opt.logFile.empty() || lines.empty())
+  if (lines.empty() || (opt.logFile.empty() && !opt.verbose))
     return;
 
-  std::ofstream log(opt.logFile, std::ios_base::app);
-  if (!log) {
-    screenPrintf("mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
-    return;
+  if (!opt.logFile.empty()) {
+    std::ofstream log(opt.logFile, std::ios_base::app);
+    if (!log) {
+      screenPrintf("mhdlc: cannot open log file '%s'\n", opt.logFile.c_str());
+    } else {
+      for (const auto& line : lines)
+        log << line << '\n';
+    }
   }
-  for (const auto& line : lines)
-    log << line << '\n';
+  if (opt.verbose) {
+    for (const auto& line : lines)
+      screenPrintf("%s\n", line.c_str());
+  }
 }
 
 void logInterfaces(const Options& opt, const std::vector<ModuleInterface>& interfaces) {
   std::vector<std::string> lines;
   for (const auto& interface : interfaces) {
-    lines.push_back(interface.name + ' ' + interface.sourcePath + " ports=" +
+    lines.push_back('\'' + interface.name + "' found " + interface.sourcePath + " ports=" +
                    std::to_string(interface.ports.size()) + " params=" +
                    std::to_string(interface.params.size()));
   }
   appendLog(opt, lines);
+}
+
+/// True for characters that would merge adjacent tokens if printed without
+/// whitespace between them (identifiers, keywords, literals, system names).
+bool isCompactWordChar(char c) {
+  const unsigned char uc = static_cast<unsigned char>(c);
+  return std::isalnum(uc) != 0 || c == '_' || c == '$';
+}
+
+/// Prints @a node's tokens compactly on one line: trivia is dropped and a
+/// single space is inserted only where two adjacent tokens would otherwise
+/// merge. Token spelling, including based-literal and escaped-identifier text,
+/// is preserved; newlines/tabs inside a token are flattened to spaces so the
+/// result is always safe for a single log line.
+std::string compactSyntaxText(const slang::syntax::SyntaxNode& node) {
+  std::string result;
+  bool hasPrev = false;
+  bool prevWasIntegerBase = false;
+  char prevLast = '\0';
+  for (auto it = node.tokens_begin(); it != node.tokens_end(); ++it) {
+    const slang::parsing::Token token = *it;
+    if (token.isMissing())
+      continue;
+    const std::string_view raw = token.rawText();
+    if (raw.empty())
+      continue;
+    // `8'hff` is stored as `8` / `'h` / `ff` tokens; the IntegerBase token
+    // must stay glued to its digits, so it never triggers a separator.
+    if (hasPrev && !prevWasIntegerBase && isCompactWordChar(prevLast) &&
+        isCompactWordChar(raw.front()))
+      result += ' ';
+    for (char c : raw) {
+      if (c == '\r' || c == '\n' || c == '\t')
+        result += ' ';
+      else
+        result += c;
+    }
+    prevLast = result.back();
+    prevWasIntegerBase = token.kind == slang::parsing::TokenKind::IntegerBase;
+    hasPrev = true;
+  }
+  return result;
+}
+
+/// Formats parameter overrides in source order: named overrides and MetaHDL
+/// `A = expr` spellings as `.A(expr)`, ordered overrides as their expression
+/// text, comma+space separated without extra whitespace.
+std::string formatParameterOverrides(
+    const slang::syntax::ParameterValueAssignmentSyntax* parameters) {
+  using namespace slang::syntax;
+  if (!parameters)
+    return {};
+
+  std::vector<std::string> parts;
+  for (const auto* assignment : parameters->parameters) {
+    if (!assignment)
+      continue;
+    if (assignment->kind == SyntaxKind::NamedParamAssignment) {
+      const auto& named = assignment->as<NamedParamAssignmentSyntax>();
+      std::string part = ".";
+      part += named.name.valueText();
+      part += '(';
+      if (named.expr)
+        part += compactSyntaxText(*named.expr);
+      part += ')';
+      parts.push_back(std::move(part));
+      continue;
+    }
+
+    const auto& ordered = assignment->as<OrderedParamAssignmentSyntax>();
+    const ExpressionSyntax* expr = ordered.expr;
+    // MetaHDL spells named parameter overrides as `A = 2`; the parser stores
+    // them as an assignment expression in an ordered slot.
+    if (expr && expr->kind == SyntaxKind::AssignmentExpression) {
+      const auto& binary = expr->as<BinaryExpressionSyntax>();
+      if (binary.left && binary.left->kind == SyntaxKind::IdentifierName &&
+          binary.right) {
+        std::string part = ".";
+        part += binary.left->as<IdentifierNameSyntax>().identifier.valueText();
+        part += '(';
+        part += compactSyntaxText(*binary.right);
+        part += ')';
+        parts.push_back(std::move(part));
+        continue;
+      }
+    }
+    parts.push_back(expr ? compactSyntaxText(*expr) : std::string());
+  }
+
+  std::string result;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i != 0)
+      result += ", ";
+    result += parts[i];
+  }
+  return result;
 }
 
 std::string canonicalPath(const std::string& path) {
@@ -115,6 +220,9 @@ void printDiagnostic(const slang::SourceManager& sourceManager, ControlSeverity 
 struct DependencyRef {
   std::string moduleName;
   slang::SourceLocation location;
+  /// Parameter override clause of a MetaHDL instance; null for instances
+  /// without overrides and for W3 data-declaration instances.
+  const slang::syntax::ParameterValueAssignmentSyntax* parameters = nullptr;
 };
 
 struct StackEntry {
@@ -138,7 +246,6 @@ public:
 
 private:
   void indexSources();
-  std::vector<std::string> expandFileLists() const;
   std::vector<std::string> resolveInputs(const std::vector<std::string>& rawInputs);
   void indexExplicitSources(const std::vector<std::string>& inputs);
 
@@ -198,6 +305,13 @@ private:
   }
   void reportError(std::string code, std::string message, slang::SourceLocation location = {},
                    const slang::SourceManager* sourceManager = nullptr);
+  /// Records one printed error/warning for the end-of-compile summary table.
+  void recordDiagnosticSummary(bool error, std::string_view code) {
+    ++diagnosticCounts_[{error, std::string(code)}];
+  }
+  /// Prints the summary table when this invocation emitted any error/warning.
+  /// Returns whether a table was printed.
+  bool printDiagnosticSummary() const;
 
   const Options& opt_;
   InputResolver& resolver_;
@@ -227,11 +341,17 @@ private:
   infer::PackageConstants packageConstants_;
   infer::PackageDeclarations packageDeclarations_;
   PackageTypes packageTypes_;
+  /// Compact declarations of globally visible functions/tasks and typedefs
+  /// defined in included buffers, in parse order. Later units' oracles prepend
+  /// them so calls and declarations resolve like module-level ones.
+  std::vector<std::string> globalDeclarations_;
   bool hadError_ = false;
   bool fatalWarning_ = false;
   bool exitRequested_ = false;
   /// Number of error diagnostics printed so far in this invocation.
   size_t reportedErrors_ = 0;
+  /// Printed error/warning counts keyed by (isError, code) for the summary.
+  std::map<std::pair<bool, std::string>, size_t> diagnosticCounts_;
   /// Set when the error count passed --max-allowed-errors; no further file is
   /// parsed.
   bool errorLimitExceeded_ = false;
@@ -246,26 +366,6 @@ void Compiler::indexSources() {
   }
 }
 
-std::vector<std::string> Compiler::expandFileLists() const {
-  std::vector<std::string> files = opt_.files;
-  for (const auto& listPath : opt_.fileLists) {
-    std::ifstream list(listPath);
-    if (!list)
-      throw UsageError("cannot open file list '" + listPath + "'");
-    std::string line;
-    while (std::getline(list, line)) {
-      if (!line.empty() && line.back() == '\r')
-        line.pop_back();
-      // Legacy semantics: blank lines and lines whose first character is '#'
-      // are skipped; no whitespace trimming is performed.
-      if (line.empty() || line.front() == '#')
-        continue;
-      files.push_back(line);
-    }
-  }
-  return files;
-}
-
 std::vector<std::string> Compiler::resolveInputs(const std::vector<std::string>& rawInputs) {
   std::vector<std::string> result;
   std::unordered_set<std::string> seen;
@@ -274,6 +374,9 @@ std::vector<std::string> Compiler::resolveInputs(const std::vector<std::string>&
     if (!resolved) {
       screenPrintf("mhdlc: cannot find file '%s'\n", input.c_str());
       hadError_ = true;
+      ++reportedErrors_;
+      recordDiagnosticSummary(true, "uncoded");
+      checkErrorLimit();
       continue;
     }
     const std::string canonical = canonicalPath(*resolved);
@@ -325,21 +428,18 @@ std::vector<std::string> Compiler::preferredModuleSources(std::string_view name)
   return {};
 }
 
-/// The source file an instantiated name resolves to, for the -l log.
+/// The instance log line for the -l log: `<file>:<line>:<col> instantiate
+/// '<module>' [with parameters <list>].` The module definition source is
+/// reported by the separate found line.
 std::string Compiler::instanceLogLine(const DependencyRef& dependency,
                                        const slang::SourceManager& sourceManager) const {
-  std::string source;
-  const std::vector<std::string> preferred = preferredModuleSources(dependency.moduleName);
-  if (!preferred.empty() && (preferred.size() == 1 || opt_.fastDepend))
-    source = preferred.front();
-  else if (const ModuleInterface* module = moduleDb_.findLoaded(dependency.moduleName))
-    source = module->sourcePath;
-  else if (const IbInterfaceInfo* interface = moduleDb_.findInterface(dependency.moduleName))
-    source = interface->sourcePath;
-  else
-    source = "<unresolved>";
-  return "instance " + dependency.moduleName + ' ' + source + ' ' +
-         formatSourceLocation(sourceManager, dependency.location);
+  std::string line = formatSourceLocation(sourceManager, dependency.location) +
+                     " instantiate '" + dependency.moduleName + "'";
+  const std::string overrides = formatParameterOverrides(dependency.parameters);
+  if (!overrides.empty())
+    line += " [with parameters " + overrides + "]";
+  line += '.';
+  return line;
 }
 
 std::optional<std::string> Compiler::findModuleSource(std::string_view name,
@@ -385,7 +485,7 @@ void Compiler::collectMemberDependencies(
       if (!instance.moduleName.isMissing())
         dependencies.push_back(
             DependencyRef{std::string(instance.moduleName.valueText()),
-                          instance.moduleName.location()});
+                          instance.moduleName.location(), instance.parameters});
       return;
     }
     case SyntaxKind::GenerateRegion:
@@ -464,6 +564,7 @@ void Compiler::reportError(std::string code, std::string message,
                            const slang::SourceManager* sourceManager) {
   hadError_ = true;
   ++reportedErrors_;
+  recordDiagnosticSummary(true, code);
   if (sourceManager)
     printLocationPrefix(*sourceManager, location);
   else
@@ -481,9 +582,12 @@ void Compiler::reportControlDiagnostics(const MetaHDLVariables& variables,
     if (diagnostic.severity == ControlSeverity::Error) {
       hadError_ = true;
       ++reportedErrors_;
+      recordDiagnosticSummary(true, diagnostic.code);
     }
-    else if (variables.warningIsFatal(diagnostic.location)) {
-      fatalWarning_ = true;
+    else if (diagnostic.severity == ControlSeverity::Warning) {
+      recordDiagnosticSummary(false, diagnostic.code);
+      if (variables.warningIsFatal(diagnostic.location))
+        fatalWarning_ = true;
     }
   }
   checkErrorLimit();
@@ -494,7 +598,10 @@ void Compiler::reportParserDiagnostics(const slang::SourceManager& sourceManager
                                        const MetaHDLVariables& variables) {
   // Successful parses can still carry warnings (e.g. a redefined macro); they
   // must be visible even when the driver exits 0.
-  printSlangDiagnostics(sourceManager, diagnostics);
+  printSlangDiagnostics(sourceManager, diagnostics,
+                        [this](bool isError, std::string_view code) {
+                          recordDiagnosticSummary(isError, code);
+                        });
   for (const auto& diagnostic : diagnostics) {
     if (diagnostic.isError()) {
       ++reportedErrors_;
@@ -520,9 +627,11 @@ void Compiler::reportInferDiagnostics(const infer::InferredModule& inferred,
         severity = "error";
         hadError_ = true;
         ++reportedErrors_;
+        recordDiagnosticSummary(true, diagnostic.code);
         break;
       case infer::Severity::Warning:
         severity = "warning";
+        recordDiagnosticSummary(false, diagnostic.code);
         break;
       case infer::Severity::Note:
         severity = "note";
@@ -555,11 +664,77 @@ void Compiler::reportLowerError(const lower::LowerError& error,
   hadError_ = true;
   ++reportedErrors_;
   const lower::Diagnostic& diagnostic = error.diagnostic();
+  recordDiagnosticSummary(true, diagnostic.code);
   printLocationPrefix(sourceManager, diagnostic.location);
   printSeverityLabel("error");
   screenPrintf(": %s [%s]\n", diagnostic.message.c_str(),
                diagnostic.code.c_str());
   checkErrorLimit();
+}
+
+bool Compiler::printDiagnosticSummary() const {
+  if (diagnosticCounts_.empty())
+    return false;
+
+  struct Row {
+    bool error;
+    std::string code;
+    size_t count;
+  };
+  std::vector<Row> rows;
+  rows.reserve(diagnosticCounts_.size());
+  for (const auto& [key, count] : diagnosticCounts_)
+    rows.push_back(Row{key.first, key.second, count});
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    if (a.error != b.error)
+      return a.error;
+    if (a.count != b.count)
+      return a.count > b.count;
+    return a.code < b.code;
+  });
+
+  size_t severityWidth = std::string_view("severity").size();
+  size_t codeWidth = std::string_view("code").size();
+  size_t countWidth = std::string_view("count").size();
+  for (const auto& row : rows) {
+    severityWidth = std::max(
+        severityWidth, std::string_view(row.error ? "error" : "warning").size());
+    codeWidth = std::max(codeWidth, row.code.size());
+    countWidth = std::max(countWidth, std::to_string(row.count).size());
+  }
+
+  auto padRight = [](std::string_view text, size_t width) {
+    std::string result(text);
+    if (result.size() < width)
+      result.append(width - result.size(), ' ');
+    return result;
+  };
+  auto padLeft = [](std::string_view text, size_t width) {
+    std::string result;
+    if (text.size() < width)
+      result.append(width - text.size(), ' ');
+    result += text;
+    return result;
+  };
+  std::string table;
+  auto appendRow = [&](std::string_view severity, std::string_view code,
+                       std::string_view count) {
+    table += padRight(severity, severityWidth);
+    table += "  ";
+    table += padRight(code, codeWidth);
+    table += "  ";
+    table += padLeft(count, countWidth);
+    table += '\n';
+  };
+  appendRow("severity", "code", "count");
+  appendRow(std::string(severityWidth, '-'), std::string(codeWidth, '-'),
+            std::string(countWidth, '-'));
+  for (const auto& row : rows) {
+    appendRow(row.error ? "error" : "warning", row.code,
+              std::to_string(row.count));
+  }
+  screenWrite(table);
+  return true;
 }
 
 void Compiler::registerInterface(const ModuleInterface& iface, std::string_view lookupName) {
@@ -713,6 +888,7 @@ bool Compiler::loadSystemVerilogFile(const std::string& path, std::string_view e
       // instantiating location when one is available.
       hadError_ = true;
       ++reportedErrors_;
+      recordDiagnosticSummary(true, "uncoded");
       if (sourceManager)
         printLocationPrefix(*sourceManager, location);
       else
@@ -822,6 +998,24 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     return false;
   }
 
+  // `protect ... `endprotect blocks are emitted verbatim like rawcode; tell
+  // the user in the -l / --verbose log where each preserved block came from.
+  std::vector<std::string> protectLogLines;
+  for (const auto& block : parsed->protectBlocks()) {
+    std::string line = parsed->path();
+    line += ':';
+    line += std::to_string(block.startLine);
+    line += ':';
+    line += std::to_string(block.startColumn);
+    line += " info: protect block preserved verbatim (endprotect at ";
+    line += std::to_string(block.endLine);
+    line += ':';
+    line += std::to_string(block.endColumn);
+    line += ')';
+    protectLogLines.push_back(std::move(line));
+  }
+  appendLog(opt_, protectLogLines);
+
   // The post-processed file exists for inspecting the expansion, so it is
   // written as soon as the source was read and parsed -- before inference or
   // lowering can fail. A parse that throws above writes nothing.
@@ -850,6 +1044,19 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
   }
   for (auto& [name, types] : collectPackageTypes(*unit))
     packageTypes_.insert_or_assign(std::move(name), std::move(types));
+  // Interface definitions in the preprocessed unit (including interfaces
+  // pulled in by `include) are globally visible for this invocation.
+  moduleDb_.addInterfaces(
+      collectUnitInterfaces(*unit, parsed->sourceManager(), path));
+  // Compilation-unit-scope typedefs from included buffers are global; the
+  // root .mhdl file's own typedefs stay module-local.
+  moduleDb_.addTypes(collectUnitTypes(*unit, parsed->rootBuffer().id));
+  for (auto& declaration : infer::collectGlobalDeclarations(*unit,
+                                                            parsed->rootBuffer().id)) {
+    if (std::find(globalDeclarations_.begin(), globalDeclarations_.end(),
+                  declaration) == globalDeclarations_.end())
+      globalDeclarations_.push_back(std::move(declaration));
+  }
 
   const std::string defaultName = stemOf(path);
   MetaHDLVariables variables = parseMetaHDLVariables(*unit, defaultName);
@@ -946,7 +1153,8 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     inferred = infer::inferModule(
         *unit, variables.modname, moduleDb_, &packageConstants_,
         infer::InferOptions{.warnWidthMismatch = opt_.warnWidthMismatch},
-        &packageDeclarations_, &packageTypes_);
+        &packageDeclarations_, &packageTypes_, &globalDeclarations_,
+        &parsed->sourceManager());
   }
   catch (const std::exception& e) {
     reportError("mhdl::driver.infer", "inference failed for module '" + variables.modname +
@@ -1009,7 +1217,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 int Compiler::run() {
   infer::resetConnectionRuleStats();
   indexSources();
-  const std::vector<std::string> inputs = resolveInputs(expandFileLists());
+  const std::vector<std::string> inputs = resolveInputs(opt_.files);
   indexExplicitSources(inputs);
 
   // Load explicit SystemVerilog inputs first so MetaHDL modules can instantiate
@@ -1034,6 +1242,9 @@ int Compiler::run() {
       continue;
     screenPrintf("mhdlc: unsupported source file '%s'\n", path.c_str());
     hadError_ = true;
+    ++reportedErrors_;
+    recordDiagnosticSummary(true, "uncoded");
+    checkErrorLimit();
   }
 
   // Opt-in work counters for the performance test. Normal runs are silent.
@@ -1045,23 +1256,45 @@ int Compiler::run() {
                  stats.rules, stats.regexCompiles, stats.applications);
   }
 
-  // Printed last so that the user sees why the compiler stopped.
+  size_t totalErrors = 0;
+  size_t totalWarnings = 0;
+  for (const auto& [key, count] : diagnosticCounts_) {
+    if (key.first)
+      totalErrors += count;
+    else
+      totalWarnings += count;
+  }
+  if (totalErrors > 0)
+    hadError_ = true;
+
+  const bool printedSummary = printDiagnosticSummary();
+
+  // Printed after the summary table so that the user sees why the compiler
+  // stopped and the table still comes first.
   if (errorLimitExceeded_) {
     screenWriteColored("\x1b[1;38;5;198m", "Fatal", screenColorsEnabled());
     screenPrintf(": Too many errors (%zu > %d)\n", reportedErrors_,
                  opt_.maxAllowedErrors);
   }
 
-  if (exitRequested_ || hadError_ || fatalWarning_)
-    return 1;
-  return 0;
+  if (printedSummary || errorLimitExceeded_)
+    screenWrite("\n");
+
+  const bool failed = exitRequested_ || hadError_ || fatalWarning_ || totalErrors > 0;
+  if (failed)
+    screenPrintf("mhdlc compile Fail: total error (%zu), total warning (%zu).\n",
+                 totalErrors, totalWarnings);
+  else
+    screenPrintf("mhdlc compile Pass: total warning (%zu).\n", totalWarnings);
+  return failed ? 1 : 0;
 }
 
 } // namespace
 
 int runCompiler(const Options& opt) {
   const std::vector<std::string> includePaths = preprocessorIncludePaths(opt);
-  InputResolver resolver(opt.mhdlBase, opt.ipBases, opt.includePaths, opt.fastDepend);
+  InputResolver resolver(opt.mhdlBase, opt.ipBases, opt.svSearchPaths,
+                         opt.includePaths, opt.fastDepend);
   resolver.scan();
   ModuleDB moduleDb(resolver, includePaths, opt.defines);
   Compiler compiler(opt, resolver, moduleDb, includePaths);

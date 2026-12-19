@@ -159,6 +159,24 @@ stream, `define and the MetaHDL directives expand in place (see
 [[id:073de3e5-37a1-4eb2-8e38-962cf499beb3][Preprocessor]]), and
 ~metahdl parse "..."~ splices additional source text into the body.
 
+Definitions that are global in a compilation are visible to every
+input and check of one ~mhdlc~ invocation: interfaces (including
+their modports, parameters and signals), packages, top-level
+typedefs, and top-level functions and tasks.  A global definition is
+visible whether it is declared in a ~.mhdl~ file or in a header that
+the file includes (the compiler reads the preprocessed AST), or --
+for an interface definition -- in a header file named ~<name>.svh~
+or ~<name>.vh~ under an indexed ~-mb~ or ~-ib~ tree, which is found
+lazily by its file stem.  Module lookup still considers only ~.mhdl~,
+~.v~ and ~.sv~ sources; headers are never used as module sources.  A
+header that fails to parse on its own (for example because it uses a
+macro defined elsewhere) is treated as a missing interface definition
+rather than aborting inference.  Top-level typedefs, functions and
+tasks from included headers become global and participate in the
+width inference of later inputs; the ~.mhdl~ file's own top-level
+typedefs, functions and tasks stay local to its module.  Package
+lookup and reachability are described under Packages.
+
 #+caption: A complete mhdl module
 #+begin_src verilog -n
 // file stage.mhdl: module "stage" is implicit
@@ -445,14 +463,20 @@ ranges.  Package-scoped struct and enum types follow the same rule;
 the struct example above shows the synthesized
 ~import msg_pkg::*;~.
 
-A package that is declared in another ~.mhdl~ file of the same
-compilation is available in full: its constants, ~$bits~ of its
-constants, its functions and its typedefs resolve in importing files
-exactly as when the package is declared in the same file.  A package
-is known because its file is included or listed on the command line;
-the compiler does not search for packages.  A package declared in a
-SystemVerilog input file is known by name only; widths that need its
-functions or typedefs stay unresolved.
+Packages are global for the whole compilation, like interfaces and
+global typedefs/functions: once parsed, a package is visible to
+every input in the same ~mhdlc~ invocation.  See
+[[id:syntax-compilation-unit][Compilation Unit]] for the general
+reachability rules.  A package that is declared in another ~.mhdl~
+file of the same compilation is available in full: its constants,
+~$bits~ of its constants, its functions and its typedefs resolve in
+importing files exactly as when the package is declared in the same
+file.  A package is known because its file is included or listed on
+the command line; the compiler does not search for packages.  A
+package declared in a SystemVerilog input file is known by name only;
+widths that need its functions or typedefs stay unresolved.  A header
+loaded lazily for an interface definition also registers the packages
+and package-scoped typedefs it declares.
 
 Every ~import pkg::item;~ and ~import pkg::*;~ statement in an
 ~.mhdl~ source is checked during compilation.  The imported package
@@ -738,7 +762,7 @@ ram u_flat ( addr(addr), .din(din), we; dout(dout) );
 Parameters are overridden in the usual named form
 ~module #(.NAME(value)) inst (...);~; positional overrides are also
 accepted.  The compiler resolves the instantiated module through the
-search path (~-mb~, ~-ib~ and ~-I~), so directions and widths are
+search path (~-mb~, ~-ib~, ~-y~ and ~-I~), so directions and widths are
 known and connection widths are traced into the wrapper.
 
 An instance may be an array, with one or more dimensions; the array
@@ -985,11 +1009,66 @@ by mhdlc in this build:
 ** Interfaces
 SystemVerilog interfaces connect a group of related signals between
 modules.  The interface definition stays in SystemVerilog; the
-compiler reads it through the module database (an ~-ib~ tree) or from
-a source file listed on the command line, and validates the modport a
-consumer requires.  The definition must be reachable: keep it in the
-file named after an instantiated module (the lookup finds a module by
-its source file stem), or pass the interface source explicitly.
+compiler reads it through the module database (an ~-ib~ tree or a
+source file listed on the command line), from the preprocessed AST of
+a ~.mhdl~ file that embeds or includes the definition, or lazily from
+a header named ~<name>.svh~ or ~<name>.vh~ under an indexed ~-mb~ or
+~-ib~ tree.  Interface definitions (with their modports, parameters
+and signals) are global across one compilation; see
+[[id:syntax-compilation-unit][Compilation Unit]] for the reachability
+rules.  A module still finds a source by its file stem; an interface
+header is matched by stem only when a unique header exists, and
+module lookup ignores headers.
+
+A connection to a child port with a modport, an explicit modport
+selection on a connection actual, and an explicit interface port
+declaration are validated against the interface definition.  The
+actual of an interface port connection may name an interface instance
+or interface port, an array element selected by bit indices
+(~.bus(bus[k])~), or an explicit modport selection of either form:
+~.try_port(t.sendmode)~, an array element
+~.bus(bus[k].slave_mp)~, a whole array ~.bus(bus.slave_mp)~, or a
+parameterized interface instance such as ~bus_if #(.W(8)) t();~ with
+~.try_port(t.sendmode)~.  Modport selections are also accepted in
+generate loops and regions.  The base must name an interface instance,
+an explicit interface port, or an undeclared name that is inferred as
+an interface port; its interface type must match the child port's type
+(~mhdl::infer.interface-type-mismatch~ otherwise).  When no interface
+definition is found for a required formal modport or an actual-selected
+modport, the compiler reports
+~mhdl::infer.interface-definition-not-found~ with a message naming the
+interface and required modport and stating that no interface definition
+was found; when the child port declares no modport, the actual-only
+selection reports "port 'try_port' of module 'try_sender' selects
+modport 'sendmode' of interface 'try_if', but no interface definition
+was found".  When the definition exists but does
+not declare the required formal modport, the compiler reports
+~mhdl::infer.modport-mismatch~.  A selected modport must be declared by
+the interface definition: a trailing member that is not a modport (for
+example a data member ~.bus(bus.req)~ or an unknown name
+~.try_port(t.bogus)~), a deeper chain (~t.sendmode.extra~), or an
+indexed member (~t.sendmode[0]~) is rejected with
+~mhdl::infer.unresolved-interface~ ("interface port 'try_port' of module
+'try_sender' requires an interface instance name or array element, or a
+modport selection, got 't . bogus'").  When the child port declares a
+modport, an actual-selected modport must match it or the compiler
+reports ~mhdl::infer.modport-mismatch~ ("interface instance 't' selects
+modport 'sendmode', but port 'try_port' of module 'try_receiver'
+requires modport 'receivemode'"); a bare actual applies the formal
+modport.  When the child port declares no modport, an actual-selected
+modport is accepted and restricts access inside the child (see
+Interface member direction and modport access below for the validation
+boundary).  An explicit interface port that already declares a modport
+cannot be selected again in a connection, even with the same name:
+~try_if.sendmode t; try_sender u (.try_port(t.sendmode));~ reports
+~mhdl::infer.modport-mismatch~ ("interface port 't' already declares
+modport 'sendmode'; connection cannot select modport 'sendmode'"), and
+a bare pass-through (~.try_port(t)~) remains accepted.  An explicit
+interface port declaration itself is validated the same way: a missing
+definition is reported with
+~mhdl::infer.interface-definition-not-found~ instead of being skipped
+silently, and a declared modport that the definition lacks reports
+~mhdl::infer.modport-mismatch~.
 
 An interface instance is declared with the interface type, with or
 without parentheses: ~bus_if bus;~ or ~bus_if bus();~.  Interface and
@@ -1002,11 +1081,26 @@ module instantiated inside a generate loop (for example in a header
 included by that module), not only in the parent's own source file.
 The instance is emitted before the module instances.  A connection is
 an instance name, either explicit (~.bus(bus)~) or through the default
-same-name rule; a name that is not declared is not an error: the
-connection propagates upward as an enclosure interface port carrying
-the child port's type and modport, so the enclosing module exposes
-~bus_if.slave_mp bus;~ and an upper level connects or propagates it
-further.
+same-name rule, with an optional modport selection
+(~.bus(bus.slave_mp)~); a name that is not declared is not an error: a
+bare connection propagates upward as an enclosure interface port
+carrying the child port's type and modport, so the enclosing module
+exposes ~bus_if.slave_mp bus;~ and an upper level connects or
+propagates it further.  When an undeclared connection selects a modport
+explicitly (for example ~try_sender u (.try_port(t.sendmode));~ with no
+local ~t~), the inferred enclosure port is unqualified (no modport on
+the port, ~try_if t;~) and each connection keeps its own selection
+(~.try_port(t.sendmode)~, ~.try_port(t.receivemode)~), so the same base
+may be connected to different children with different modports without
+~mhdl::infer.interface-port-conflict~.  A later explicit selection
+downgrades an earlier inferred formal modport, and a later bare actual
+is accepted on the already-unqualified port.  Type and array-shape
+disagreements between connections still report
+~mhdl::infer.interface-port-conflict~, and two bare actuals with
+differing formal modports still conflict as before.  An undeclared base
+colliding with a signal or parameter keeps reporting
+~mhdl::infer.unresolved-interface~ ("declared as a signal; declare ...
+instead").
 
 An interface instance may carry an unpacked array dimension on the
 declaration: ~bus_if bus[3:0]();~, or with module parameters,
@@ -1032,8 +1126,15 @@ to a child arrayed interface port is rejected with the same code.  An
 undeclared indexed actual reports ~mhdl::infer.unresolved-interface~
 with a hint to declare the array instance.  A scalar instance or port
 connection requires a scalar child port.  An indexed actual selects an
-element (a chain of bit selects such as ~bus[i][j]~); compound actuals
-such as ~bus[i].req~ or ~bus[i][3:0]~ are rejected with
+element (a chain of bit selects such as ~bus[i][j]~) and may select a
+modport of that element, as in ~.bus(bus[i].slave_mp)~ inside a
+generate loop; the index expression is preserved in the generated
+connection and the modport is emitted once.  A whole-array connection
+may also select a modport (~.bus(bus.slave_mp)~ on an arrayed interface
+instance) when the child port is arrayed; the selected modport must
+exist in the interface definition.  Compound actuals such as the data
+member ~bus[i].req~, a part-select ~bus[i][3:0]~, or a deeper chain
+~bus[i].slave_mp.extra~ are rejected with
 ~mhdl::infer.unresolved-interface~.
 
 Element indices are bounds-checked against the folded declared array
@@ -1073,18 +1174,38 @@ expression in the generated declaration; the folded shape is only used to
 validate connections.  An arrayed explicit port accepts a whole-array
 connection or an indexed element connection; a scalar explicit port
 rejects an indexed connection with
-~mhdl::infer.interface-port-conflict~.
+~mhdl::infer.interface-port-conflict~.  A connection to an explicit
+interface port passes the port through bare (~.bus(bus)~); selecting a
+modport on an explicit interface port that already declares a modport
+is rejected with ~mhdl::infer.modport-mismatch~ (see above), and a bare
+pass-through keeps the port's declared modport.  An explicit interface
+port declaration in ~.mhdl~ names its modport (~iface.modport name;~),
+so an unqualified explicit port is not expressible; selecting a modport
+is used with declared interface instances and unqualified inferred
+ports.
 
 A member of a declared instance is referenced hierarchically,
 ~bus.req~.  IEEE Std 1800-2017 25.10 makes that access legal
 regardless of the modport, so only the member name is checked.
-Through an inferred or explicitly declared interface port the modport
-is enforced instead: reading a member the modport declares ~input~ and
-writing one it declares ~output~ are allowed; the opposite directions
-are rejected with ~mhdl::infer.interface-member-direction~.  One member
-level is resolved, and the interface declaration supplies the member's
-width (see [[#sec:known-limitations][Known Limitations]] for the
-remaining boundaries).
+Passing a declared interface instance ~t~ to a child with an explicit
+modport selection (~.try_port(t.sendmode)~) does not restrict the
+parent's own accesses through ~t~: the parent-side access stays
+hierarchical and unrestricted.  Through an inferred or explicitly
+declared interface port the modport is enforced instead: reading a member the modport
+declares ~input~ and writing one it declares ~output~ are allowed; the
+opposite directions are rejected with
+~mhdl::infer.interface-member-direction~.  When a child port has no
+formal modport and the connection selects one, the selected modport
+restricts accesses inside the child: an inferred or explicit interface
+port of a ~.mhdl~ child is validated against the modport declared on
+that child's port, while an external SystemVerilog child body is
+checked by downstream elaboration (slang/Verilator), not by mhdlc.
+For an undeclared base whose connection selects a modport, the inferred
+enclosure port is unqualified, so the parent's own accesses through it
+check member existence only.  One member level is resolved, and the
+interface declaration supplies the member's width (see
+[[#sec:known-limitations][Known Limitations]] for the remaining
+boundaries).
 
 #+caption: Interface definition and consumer (~bus_user.sv~)
 #+begin_src verilog -n
@@ -1156,6 +1277,38 @@ interface type and the scalar-port module may be defined in the
 compilation unit of the instantiated module; the generate dependency
 walk loads that unit before the module-level declaration is validated.
 
+Explicit modport actuals work on declared instances, array elements and
+undeclared bases:
+
+#+caption: Explicit modport actuals (~iface_modport_actual.mhdl~)
+#+begin_src verilog -n
+try_if t();
+try_if bus[1:0]();
+
+try_sender u_s (.try_port(t.sendmode));
+try_sender u_e (.try_port(bus[0].sendmode));
+#+end_src
+
+The generated connections keep the selected modport:
+~.try_port(t.sendmode)~ and ~.try_port(bus[0].sendmode)~; the element
+expression is emitted once (no doubled suffix).  The test fixtures
+~try_sender~ and ~try_receiver~ declare ~try_if.sendmode try_port~ and
+~try_if.receivemode try_port~ respectively; ~try_if~ declares modports
+~sendmode~ and ~receivemode~.
+
+#+caption: Undeclared base with two explicit modport selections (~iface_modport_prop.mhdl~)
+#+begin_src verilog -n
+try_sender   u_s (.try_port(t.sendmode));
+try_receiver u_r (.try_port(t.receivemode));
+#+end_src
+
+Both connections use the undeclared base ~t~; the generated module
+exposes one unqualified port ~try_if t;~ and keeps each connection's
+selection (~.try_port(t.sendmode)~ and ~.try_port(t.receivemode)~).
+Unlike a bare connection, the inferred port carries no modport; each
+connection's selection is validated against its child port and the
+interface definition.
+
 ** Generate Constructs
 :properties:
 :id: generate-constructs
@@ -1187,6 +1340,17 @@ a plain module instance in a bare region is accepted like a
 module-level one, while an interface instantiation there is rejected
 with ~mhdl::verilog-unsupported~, like a module-level interface
 instance.
+
+Interface port connections with an explicit modport selection
+(~.try_port(t.sendmode)~, ~.bus(bus[i].slave_mp)~) are accepted inside
+generate loops, branches and bare ~generate ... endgenerate~ regions.
+A generate-local interface instance (~bus_if bus();~ inside the block)
+connected with a modport selection is recognized as local and does not
+infer an enclosure interface port; a non-modport suffix on a local
+instance still reports ~mhdl::infer.unresolved-interface~.  A bare
+~generate ... endgenerate~ region keeps the interface instance and the
+modport selection verbatim; in ~-verilog~ output the interface
+connection is rejected with ~mhdl::verilog-unsupported~.
 
 A generate construct that contains a MetaHDL member is processed by
 lowering; members lowering cannot synthesize in that context are
@@ -1657,9 +1821,11 @@ meaning: ~`define~, ~`undef~, ~`undefineall~, ~`include~, ~`ifdef~,
 ~`ifndef~, ~`elsif~, ~`else~, ~`endif~, ~`line~, ~`timescale~,
 ~`default_nettype~, ~`resetall~, ~`celldefine~, ~`endcelldefine~,
 ~`begin_keywords~, ~`end_keywords~, ~`pragma~, ~`unconnected_drive~ and
-~`nounconnected_drive~.  The protected-envelope directives are accepted
-and ignored.  MetaHDL adds integer variables, ~`let~, ~`if~, ~`for~,
-~`foreach~, ~`while~ and ~`switch~.
+~`nounconnected_drive~.  A paired ~`protect~ ... ~`endprotect~ block is
+passed through verbatim (see [[#protect-blocks][Protect Blocks]]); the
+legacy ~`protected~ / ~`endprotected~ forms and ~`unprotected~ are not
+supported and report ~UnknownDirective~.  MetaHDL adds integer variables,
+~`let~, ~`if~, ~`for~, ~`foreach~, ~`while~ and ~`switch~.
 
 ** Macros and Includes
 :PROPERTIES:
@@ -1668,10 +1834,13 @@ and ignored.  MetaHDL adds integer variables, ~`let~, ~`if~, ~`for~,
 A macro is defined with ~`define~ and used as ~`name~; function-like
 macros take arguments in the SystemVerilog form.  ~`undef~ removes one
 macro, ~`undefineall~ removes every macro, and ~`include~ searches the
-include path: the ~-I~ directories in command-line order, then the
-~-mb~ and ~-ib~ trees with all their subdirectories, then the
-directories listed in ~METAHDL_SEARCH_PATH~.  Macros may also be
-defined from the command line with ~-D~.  In generated code a
+include path: the ~-I~ and ~+incdir+~ directories in command-line
+order, then the ~-mb~ and ~-ib~ trees with all their
+subdirectories, then the directories listed in ~METAHDL_SEARCH_PATH~.
+The ~-y~ library search directory is not an include path and is not
+searched by ~`include~.
+Macros may also be defined from the command line with ~-D~ or
+~+define+~.  In generated code a
 remaining expansion can be annotated with the original call (see
 Section [[#sec:compiler-usage][Compiler Usage]]): ~--annotate-macro 1~
 enables the annotation for the whole compilation, and the
@@ -1748,6 +1917,83 @@ metahdl message "width exceeds 64";
 nonport [7:0] narrow;
 `endif
 #+end_src
+
+** Protect Blocks
+:PROPERTIES:
+:CUSTOM_ID: protect-blocks
+:END:
+A paired line-leading ~`protect~ ... ~`endprotect~ block is passed
+through to the generated SystemVerilog unchanged, like ~rawcode~.  Both
+directive lines are preserved as well, and everything between them --
+comments, strings, macros, backticks, nested directive-looking text and
+all other source -- is emitted byte for byte without preprocessing,
+macro expansion or parsing.  Line endings (LF or CRLF) are part of the
+copied bytes and are not normalized, including the line ending of the
+~`endprotect~ line; source outside a protected block is emitted with
+the compiler's normal LF line endings.  The directives may be indented
+with spaces or tabs; the ~`protect~ and ~`endprotect~ words must be at
+the beginning of a line (only spaces or tabs may precede them).  Line
+numbers are not changed, so following source lines and ~`line~ anchors
+keep their original numbers.  The protected text must be valid
+SystemVerilog for the downstream tool; mhdlc does not parse or check
+it.
+
+#+caption: Protect block preserved verbatim
+#+begin_src verilog -n
+`protect
+input i;
+output o;
+assign o = i;
+`endprotect
+#+end_src
+
+With ~-CL~ the generated SystemVerilog contains the original block,
+including both directive lines:
+
+#+begin_example
+`line 1 "rtl/protect.mhdl" 0
+`protect
+input i;
+output o;
+assign o = i;
+`endprotect
+#+end_example
+
+Each preserved block writes one info line to the ~-l~ log (and to
+standard output with ~--verbose~) after the source is parsed:
+
+#+begin_example
+<path>:<startLine>:<startColumn> info: protect block preserved verbatim (endprotect at <endLine>:<endColumn>)
+#+end_example
+
+For example, ~rtl/protect.mhdl:1:1 info: protect block preserved
+verbatim (endprotect at 5:1)~.  The ~report.html~ compiler-log section
+shows these info lines alongside the ~found~ and ~instantiate~ log
+lines; they are informational and are not counted as errors or
+warnings.  With ~--preserve-postpp-file~, the post-preprocessed file
+shows the internal rawcode conversion: ~rawcode `protect~ at the start
+of the block and ~`endprotect endrawcode~ at the end.
+
+Preprocessor conditionals are applied first: a protect block inside an
+inactive ~`ifdef~ / ~`ifndef~ / ~`elsif~ / ~`else~ branch is dropped
+with that branch and produces no output and no info line.  A block in a
+taken branch is emitted and logged normally.
+
+Only the main ~.mhdl~ source file is scanned for protect blocks; files
+pulled in by ~`include~ are not scanned or transformed, so a protect
+block inside an included file is left as-is and its ~`protect~ /
+~`endprotect~ directives are reported as ~UnknownDirective~.  Keep
+protect blocks in the main ~.mhdl~ source file.
+
+Matching skips ~//~ line comments, ~/* ... */~ block comments and
+double-quoted strings, so directive-looking text inside them does not
+start or end a block.  Only the paired ~`protect~ / ~`endprotect~ form
+is supported.  An unpaired ~`protect~, an isolated ~`endprotect~, the
+legacy ~`protected~ / ~`endprotected~ / ~`unprotected~ directives, and
+a ~`protect~ that is not line-leading (for example after code or a
+comment on the same line) are not rewritten and report
+~UnknownDirective~.  Further boundaries are listed in
+[[#sec:known-limitations][Known Limitations]].
 
 ** MetaHDL Variables
 ~`let~ declares an integer or real variable:
@@ -2070,17 +2316,72 @@ The compiler mode command line is:
 mhdlc [options] file [file ...]
 #+end_example
 
-At least one input file or file list must be given, and ~-mb~ must be
-specified exactly once.  File names may be given directly or listed in
-a file passed with ~-f~; listed files are one per line, and blank
-lines and lines starting with ~#~ are ignored.  Inputs ending in
-~.mhdl~ are compiled; inputs ending in ~.v~ or ~.sv~ are parsed as IP
-and are available for instantiation.  Any other extension is an
-error.
+At least one input file must be given, directly or through a ~-f~
+response file, and ~-mb~ must be specified exactly once.  Inputs
+ending in ~.mhdl~ are compiled; inputs ending in ~.v~ or ~.sv~ are
+parsed as IP and are available for instantiation.  Any other extension
+is an error.
+
+Options and input files may also be read from response files passed
+with ~-f~.  The ~-f~ option may be repeated; each file is expanded in
+command-line order at the position where its option appears.  The
+contents of a response file are parsed as additional ~mhdlc~
+command-line arguments, so it may contain both options and input
+files.  Tokens are separated by spaces, tabs or newlines, and an
+option and its value are separate tokens (they may even be split across
+lines).  There is no quoting or escaping: a single token cannot contain
+whitespace.
+
+Inside a response file, ~//~ starts a comment to the end of the line,
+either on a line of its own or after valid text on the same line (the
+text before ~//~ is kept).  Blank lines and legacy ~#~ comment lines
+whose first non-blank character is ~#~ are ignored; a ~#~ inside a
+token is ordinary text.  Windows CRLF line endings are accepted.  A
+line may contain several tokens, so the old format of one path per
+line remains valid for single-token lines.  Response files may nest
+further ~-f~ options; nested files are expanded in place in the same
+order.
+
+Input paths and nested ~-f~ paths are resolved relative to the process
+current working directory, not relative to the directory containing
+the response file.  ~//~ is stripped at its first literal occurrence on
+each line, so a token containing ~//~ (for example a path) is
+truncated there.  An unreadable response file, a cyclic or too deeply
+nested ~-f~ reference (more than 32 levels), and a ~-f~ with no value
+are command-line usage errors: the compiler prints ~mhdlc: <message>~
+and exits with status 2 without starting compilation.  The messages
+are ~cannot open file list '<path>'~, ~recursive file list '<path>'~,
+~file list nesting too deep for '<path>'~ and
+~no value provided to -f~.
+
+Response-file expansion applies to compiler mode only.  In
+~design-analysis-mode~, ~-f~ arguments are passed through to the Python
+package unchanged and are not expanded by ~mhdlc~ (see [[#sec:design-analysis-mode][Design Analysis Mode]]).
+
+#+caption: Response file contents with options, comments and nested -f
+#+begin_example
+--- defs.lst ---
+-D WIDTH=8
+-I include               // inline comment: text before // is kept
+
+--- rtl.lst ---
+-mb rtl -o build         // options are accepted in the file
+-f more.lst              // nested response file
+rtl/top.mhdl rtl/child.mhdl
+# legacy # comment line and blank lines are ignored
+
+--- more.lst ---
+-D MODE=2
+#+end_example
+
+#+begin_example
+mhdlc -f defs.lst -f rtl.lst
+#+end_example
 
 All input files of one invocation share a single preprocessing
-session, processed in command-line (and file-list) order: macros
-created with `` `define `` and MetaHDL variables created with
+session, processed in command-line (including expanded response-file)
+order: macros created with `` `define `` and MetaHDL variables created
+with
 `` `let `` in an earlier file remain visible in later files, exactly
 as with the legacy compiler, until redefined or removed with
 `` `undef ``.  A common definitions file can therefore be listed once
@@ -2102,9 +2403,11 @@ declaration itself is synthesized in the declaration section.  Comments
 embedded in a module instance's port connection list (before or after a
 connection, between the port name and its parentheses, inside the
 parentheses, or between connections) are also preserved.  The
-compiler exits with status 0 on success, 1 when an error, a fatal
-warning or ~metahdl exit~ stopped the run, and 2 for a command-line
-usage error.
+compiler exits with status 0 on success, 1 when the run fails (an error,
+a fatal warning, ~metahdl exit~, or the error limit stopped it), and 2
+for a command-line usage error.  A compiler-mode run that starts
+compilation ends with a Pass or Fail verdict line described below;
+~-h~, ~--version~ and command-line usage errors do not print it.
 
 All messages the compiler prints for the user, including diagnostics, are
 written to standard output, so they can be redirected together with
@@ -2113,14 +2416,112 @@ written to standard output, so they can be redirected together with
 to a file or piped to another program the colors are removed automatically,
 and the environment variable ~NO_COLOR~ turns them off as well.
 
+A compiler-mode run finishes with its output in this order:
+
+1. Diagnostics and log lines are printed as they occur: standard
+   diagnostic lines (see [[#sec:diagnostics][Diagnostics]]), early driver
+   error lines, and ~-l~ / ~--verbose~ log lines.
+2. If at least one error or warning was recorded, a summary table is
+   printed.  The columns are ~severity~, ~code~ and ~count~, separated by
+   two spaces, and the ~count~ column is right-aligned.  Error rows come
+   before warning rows; rows of the same severity are sorted by
+   descending count and then by code.  ~note~ diagnostics are not listed,
+   errors without a code (for example an error caught while parsing an IB
+   source, or an early driver error) are listed as ~uncoded~, and ~-l~ /
+   ~--verbose~ log lines are not counted.
+3. If ~--max-allowed-errors~ stopped the run, ~Fatal: Too many errors
+   (M > N)~ is printed after the table; the table itself is printed
+   whenever the compiler recorded at least one error or warning.
+4. If the table or the ~Fatal~ line was printed, a blank line follows.
+5. The last line is the verdict line:
+   - ~mhdlc compile Fail: total error (N), total warning (M).~ when the
+     run fails, with exit status 1.  Any error makes the run fail,
+     including errors counted by the summary table; a failure caused
+     only by a fatal warning (~exitonwarning~ / ~exitonlintwarning~) or
+     ~metahdl exit~ reports ~total error (0)~.
+   - ~mhdlc compile Pass: total warning (N).~ when the run succeeds,
+     with exit status 0.  A clean compilation prints
+     ~mhdlc compile Pass: total warning (0).~; warnings that do not stop
+     the run are counted in ~N~ and still pass.
+
+Without a table or ~Fatal~ line there is no blank line before the
+verdict: for example, ~metahdl exit~ prints its ~[M-Exit]~ message and
+then the ~Fail~ verdict line, reporting ~total error (0)~ when no
+diagnostics were recorded.
+
+For example, a failed compilation with one error and two warnings ends
+with:
+
+#+begin_example
+severity  code                       count
+--------  -------------------------  -----
+error     mhdl::infer.unknown-port       1
+warning   mhdl::infer.unused-signal      2
+
+mhdlc compile Fail: total error (1), total warning (2).
+#+end_example
+
+A clean compilation without ~--verbose~ prints no table and only the
+Pass verdict line:
+
+#+begin_example
+mhdlc compile Pass: total warning (0).
+#+end_example
+
+A warning-only compilation that does not stop exits with status 0 and
+prints the warning table followed by the Pass verdict:
+
+#+begin_example
+rtl/top.mhdl:3:8: warning: net 'o' has 2 drivers [mhdl::infer.multi-driver]
+severity  code                      count
+--------  ------------------------  -----
+warning   mhdl::infer.multi-driver      1
+
+mhdlc compile Pass: total warning (1).
+#+end_example
+
+Early driver messages are printed directly when the input is processed:
+~mhdlc: cannot find file '<file>'~ and ~mhdlc: unsupported source file
+'<file>'~ are counted as one error with code ~uncoded~, so a run that
+fails only through such a message still prints the summary table, a
+blank line and the ~Fail~ verdict line, and exits with status 1.  For
+example:
+
+#+begin_example
+mhdlc: cannot find file 'missing.mhdl'
+severity  code     count
+--------  -------  -----
+error     uncoded      1
+
+mhdlc compile Fail: total error (1), total warning (0).
+#+end_example
+
+Command-line usage errors (unknown options, missing or invalid search
+directories, an unreadable, recursive or too deeply nested file list, a
+missing ~-f~ value) print ~mhdlc: <message>~ and exit
+with status 2 without a summary table or verdict line.  ~mhdlc: cannot
+open log file '<file>'~ is likewise printed directly and not summarized;
+the compilation continues and prints its normal verdict line.
+
 When a compilation produces many errors, ~--max-allowed-errors N~ stops it
 early: once more than ~N~ errors have been reported, no further file is
-parsed and the compiler exits with code 1 after printing
-~Fatal: Too many errors (M > N)~ as its last line, where ~M~ is the number
-of errors reported in this run: with ~--max-allowed-errors 5~ and 14 errors
-reported, the last line is ~Fatal: Too many errors (14 > 5)~.  Warnings are
-not counted, and the file in which the limit is crossed still reports all
-of its own errors.
+parsed.  The compiler prints the diagnostics reported so far, the summary
+table, then ~Fatal: Too many errors (M > N)~, a blank line and the
+~Fail~ verdict line, and exits with code 1.  ~M~ is the number of errors
+reported in this run: with ~--max-allowed-errors 5~ and 14 errors
+reported, the output ends with:
+
+#+begin_example
+severity  code                count
+--------  ------------------  -----
+error     ExpectedExpression     14
+Fatal: Too many errors (14 > 5)
+
+mhdlc compile Fail: total error (14), total warning (0).
+#+end_example
+
+Warnings are not counted, and the file in which the limit is crossed
+still reports all of its own errors.
 
 The recognized options are listed below.  Options are case sensitive;
 ~-l~ and ~-L~ are different options.
@@ -2130,12 +2531,16 @@ The recognized options are listed below.  Options are case sensitive;
 | Option               | Argument    | Description                                                                      |
 |----------------------+-------------+----------------------------------------------------------------------------------|
 | ~-I~                 | directory   | Add one MetaHDL/SystemVerilog include search path.                                |
+| ~+incdir+~           | dir[+dir...]| Add one or more MetaHDL/SystemVerilog include search paths, separated by ~+~; equivalent to repeated ~-I~. May be repeated. |
 | ~-mb~               | directory   | MetaHDL base directory; all subdirectories are searched. May be given only once.  |
 | ~-ib~               | directory   | IP base directory; all subdirectories are searched. May be repeated.              |
+| ~-y~                 | directory   | Add one SystemVerilog library search directory (non-recursive); only ~.v~ / ~.sv~ files directly in it are searched for modules and sources. May be repeated. Use ~-ib~ for a recursive tree and includes, or ~-I~ / ~+incdir+~ for includes. |
 | ~-D~                 | name[=value]| Define a preprocessor macro, as in GCC or VCS. Can be repeated.                   |
-| ~-f~                 | file        | Read additional input paths from a file list.                                     |
+| ~+define+~           | name[=value][+...] | Define one or more preprocessor macros, separated by ~+~; equivalent to repeated ~-D~. May be repeated. |
+| ~-f~                 | file        | Read additional command-line arguments (options and input files) from a response file; may be repeated and nested. Tokens are separated by whitespace or newlines; ~//~ starts a comment to end of line (whole line or inline); blank lines and legacy ~#~ lines are ignored. |
 | ~-o~                 | directory   | Output base directory (default: current directory).                              |
-| ~-l~                 | file        | Append the interface summary of loaded IP modules and the source file resolved for each instantiation to a log file. |
+| ~-l~                 | file        | Append a line for each loaded or compiled module (resolved source, port and parameter counts), each instantiation (location, module or interface, parameter overrides), and each preserved ~`protect~ block to a log file. |
+| ~--verbose~          |             | Print the content that ~-l~ writes to its log file to the screen (standard output) as well; may be used with ~-l~ or alone. |
 | ~-C~                 |             | Copy every ~.v~ / ~.sv~ source touched by the compiler into the output tree.      |
 | ~-CL~                |             | Emit source line directives that map generated code back to the .mhdl source.           |
 | ~-L~                 |             | Do not emit source line directives; overrides ~-CL~.                                    |
@@ -2153,30 +2558,104 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
 | ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it from its source position on (see [[#macros-and-includes][Macros and Includes]]). |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
-| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and ~Fatal: Too many errors (M > N)~ is printed as the last line before the compiler exits, where ~M~ is the number of errors reported in this run. The default is ~-1~: every error is reported. |
+| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and after the diagnostic summary table ~Fatal: Too many errors (M > N)~ is printed, followed by a blank line and the final ~mhdlc compile Fail~ verdict line before the compiler exits, where ~M~ is the number of errors reported in this run. The default is ~-1~: every error is reported. |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
 | ~--version~          |             | Print the compiler version, e.g. ~version 2.0 (slang 11.0.0)~.                     |
 | ~-h~                 |             | Print the usage message.                                                          |
 |----------------------+-------------+----------------------------------------------------------------------------------|
 
+The VCS-style options ~+incdir+~ and ~+define+~ are equivalents
+of ~-I~ and ~-D~.  ~+incdir+DIR~ appends a directory to the
+include search path, and ~+define+NAME~ or ~+define+NAME=VALUE~
+defines a preprocessor macro.  Each may
+be repeated and may be freely mixed with its ~-I~ / ~-D~
+counterpart, preserving command-line order.  The argument of ~+incdir+~
+or ~+define+~ may list several values separated by ~+~:
+~+incdir+inc1+inc2~ is equivalent to ~-I inc1 -I inc2~, and
+~+define+WIDTH=8+BAR~ is equivalent to ~-D WIDTH=8 -D BAR~ (as with
+~-D~, the attached form ~-DNAME[=VALUE]~ is also accepted).  Empty
+segments, including a bare ~+incdir+~ or ~+define+~, a leading or
+trailing ~+~, or repeated ~++~, are ignored without error.  Because
+~+~ is always a separator, a directory path or macro value that
+itself contains ~+~ cannot be expressed with ~+incdir+~ or
+~+define+~; use ~-I~ or ~-D~ instead.
+
+The VCS-style ~-y DIR~ option is not an alias for ~-ib~.  It adds one
+SystemVerilog library search directory, searched non-recursively: only
+the ~.v~ and ~.sv~ files directly in ~DIR~ are indexed for module and
+source lookup.  Its subdirectories are not searched; ~.mhdl~ sources
+and ~.svh~ / ~.vh~ headers in ~DIR~ are not indexed, and ~DIR~ is not
+added to the preprocessor include path.  Use ~-ib DIR~ for a recursive
+IP tree (all subdirectories, headers and include paths), and ~-I~ or
+~+incdir+~ for include directories.  ~-y~ may be repeated and freely
+mixed with ~-ib~ and other options; repeated ~-y~ directories keep
+their own command-line order (as do repeated ~-ib~ directories).
+~-y~ accepts its directory as a separate argument (~-y DIR~, not
+~-yDIR~); a missing value or a following argument starting with ~-~
+is a usage error: ~mhdlc: no value provided to -y~, exit status 2.
+A directory that does not exist is likewise a usage error:
+~mhdlc: -y directory '<dir>' does not exist~, exit status 2.  All of
+these options may appear in ~-f~ response files like any other
+argument.
+
 The log file name may be attached to the option (~-lcompile.log~) or
-passed as the next argument.  Each loaded module appends a summary line
-~<module> <source> ports=<N> params=<N>~.  While a MetaHDL source is
+passed as the next argument.  The log contains three kinds of lines.
+Each module definition the compiler loads or compiles appends a found
+line ~'<name>' found <source> ports=<N> params=<M>~, where ~<name>~ is
+its name, ~<source>~ is the source file the compiler resolved for it
+(a ~.mhdl~, ~.sv~ or ~.v~ file in the usual resolution order), and
+~ports~ / ~params~ are its port and parameter counts.  Interface
+declarations never append a found line.  While a MetaHDL source is
 compiled, every instantiation statement it contains (including those
 nested in generate blocks) appends a line
-~instance <name> <source> <file>:<line>:<col>~, where ~<name>~ is the
-instantiated module or interface, ~<source>~ is the source file the
-compiler resolved for it (a ~.mhdl~, ~.sv~ or ~.v~ file in the usual
-resolution order, or the file that defines an already loaded module or
-interface) and the last field is the location of the instantiated name.
-~<source>~ is ~<unresolved>~ when no source or loaded definition
-matches the name; the matching ~mhdl::driver.missing-module~ or
-~mhdl::driver.ambiguous-module~ diagnostic explains why.  The
+~<file>:<line>:<column> instantiate '<module>' [with parameters <list>].~
+where ~<file>:<line>:<column>~ is the location of the instantiated
+name and ~<module>~ is the instantiated module or interface.  The
+~[with parameters <list>]~ part is omitted when the instantiation has
+no parameter overrides.  Parameter overrides are listed in source
+order, separated by a comma and a space: named overrides and MetaHDL
+~P = expr~ overrides appear as ~.P(expr)~, and ordered expressions
+keep their expression text.  For example:
+
+#+begin_example
+top.mhdl:20:1 instantiate 'ram' [with parameters .DATA_WD(9), .PROT_WD(2)].
+'ram' found ip/ram.sv ports=4 params=7
+top.mhdl:4:1 instantiate 'child'.
+#+end_example
+
+The instance line does not include the instantiated module's source
+file; for a module instance the corresponding ~found~ line provides
+it.  An unresolved instance still logs its instantiation line but has
+no ~found~ line; the matching ~mhdl::driver.missing-module~ or
+~mhdl::driver.ambiguous-module~ diagnostic explains why.  An interface
+declaration instance (for example ~bus_if bus();~ for a SystemVerilog
+interface, or an inline MetaHDL interface declaration) likewise logs
+only its instantiation line and has no ~found~ line.
+
+Each paired ~`protect~ ... ~`endprotect~ block that survives
+preprocessing writes one info line to the ~-l~ log (and to standard
+output with ~--verbose~) after the source is parsed:
+~<file>:<line>:<column> info: protect block preserved verbatim (endprotect at <line>:<column>)~
+where the first location is the ~`protect~ directive and the second is
+the matching ~`endprotect~ (see [[#protect-blocks][Protect Blocks]]).
+These info lines never affect error or warning counts.  A block inside
+an inactive ~`ifdef~ / ~`ifndef~ branch is discarded with that branch:
+it is neither emitted nor logged, so no info line appears for it.
+A block in a taken branch is emitted and logged normally.
+
+The ~--verbose~ option prints the same log lines to the screen (standard
+output) as they are written to the log file.  It may be combined with
+~-l~, in which case the screen and the log file receive the same
+content, or used without ~-l~ to print the lines only on screen.
+Without ~--verbose~, ~-l~ keeps its usual behavior.  If the log file
+given with ~-l~ cannot be opened, the compiler reports
+~mhdlc: cannot open log file '<file>'~ and, with ~--verbose~, still
+prints the log lines on screen.  The
 preprocessor include path is built in a
-fixed order: the ~-I~
-directories in command-line order, then the ~-mb~ tree and every ~-ib~
-tree with all their subdirectories (sorted), then the directories in
+fixed order: the ~-I~ and ~+incdir+~ directories in command-line
+order, then the ~-mb~ tree and every ~-ib~ tree with all their
+subdirectories (sorted), then the directories in
 the ~METAHDL_SEARCH_PATH~ environment variable (space separated).
 Invalid directories in that variable produce a warning and are
 skipped.  The ~-env~ option displays the environment variables that
@@ -2228,17 +2707,75 @@ generated code.
 # Compile one module from the rtl tree into build/
 mhdlc -mb rtl -o build rtl/top.mhdl
 
-# Compile a whole file list with IP libraries and macros
+# Compile a whole file list with recursive IP libraries and macros
 mhdlc -mb rtl -ib ip -I include -D FPGA -o build -f files.lst
+
+# VCS-style +define+, +incdir+ and non-recursive -y library
+# (may also appear inside -f files)
+mhdlc +define+WIDTH=8+BAR +incdir+inc1+inc2 -y libdir -mb rtl -o build top.mhdl
+
+# Expand several response files in command-line order (may be nested)
+mhdlc -f defs.lst -f files.lst
+
+# Response files hold whitespace-separated options and files; // comments:
+#   files.lst:  -mb rtl -o build   // output directory
+#               rtl/top.mhdl
+mhdlc -f files.lst
 
 # Generate Verilog-2001 with case modifiers removed
 mhdlc -mb rtl -o build -verilog --eliminate-case-modifier rtl/top.mhdl
 
 # Keep `line directives so tool messages point at the .mhdl source
 mhdlc -mb rtl -o build -CL rtl/top.mhdl
+
+# Append the -l log lines to compile.log and also print them on screen
+mhdlc -mb rtl -o build -l compile.log --verbose rtl/top.mhdl
 #+end_src
 
+** Diagnostics
+:PROPERTIES:
+:CUSTOM_ID: sec:diagnostics
+:END:
+Diagnostics are printed with the source location, severity, message and
+the diagnostic code in square brackets.  For example:
+
+#+begin_example
+rtl/top.mhdl:3:8: warning: net 'o' has 2 drivers [mhdl::infer.multi-driver]
+#+end_example
+
+When a standard diagnostic has no source location, the prefix ~mhdlc:~
+is printed before the severity.  The severity label is colored on an
+interactive terminal.
+
+Parser and preprocessor diagnostics whose message starts with
+~expected~ followed by a space append the token actually found at the
+diagnostic location as ~, but got '<actual>'~.  For example:
+
+#+begin_example
+rtl/top.mhdl:4:54: error: expected expression, but got ':' [ExpectedExpression]
+rtl/top.mhdl:7:12: error: expected expression, but got ';' [ExpectedExpression]
+rtl/top.mhdl:9:11: error: expected expression, but got 'end of file' [ExpectedExpression]
+#+end_example
+
+The reported token may be an identifier or keyword, a literal, or an
+operator/punctuator; whitespace and comments before the token are
+skipped.  At the end of the input it is printed as ~end of file~.
+Messages that contain ~in constant~ are not changed: a bad-digit
+diagnostic such as ~BadBinaryDigit~, ~BadOctalDigit~, ~BadDecimalDigit~
+or ~BadHexDigit~ already names both the offending digit and the literal,
+for example:
+
+#+begin_example
+rtl/top.mhdl:2:0: error: expected binary digit '7' in constant '3'b7' [BadBinaryDigit]
+#+end_example
+
+Other diagnostics, such as ~mhdl::infer.unknown-port~, keep their usual
+message text.
+
 ** Design Analysis Mode
+:PROPERTIES:
+:CUSTOM_ID: sec:design-analysis-mode
+:END:
 Design-analysis mode is a launcher for the Python package shipped with
 mhdlc.  The package builds a netlist once and answers repeated
 queries from an interactive shell or an NDJSON server.
@@ -2278,6 +2815,13 @@ arguments are the package's own command line:
 | ~--no-prop-cuts-across-ports~ | Disable propagation cuts across ports.                              |
 | ~--expand-operations~ | Expand operations into primitive nodes.                                     |
 |-------------------+--------------------------------------------------------------------------------|
+
+The launcher does not interpret compiler-mode options: ~-f~ and its
+file list, as well as ~+define+~, ~+incdir+~ and ~-y~, are passed
+through to the Python package unchanged.  Response files therefore
+follow the Python / slang driver's own file-list rules, and VCS-style
+options follow its own argument rules rather than the compiler-mode
+semantics described in [[#sec:compiler-usage][Compiler Usage]].
 
 #+caption: Design-analysis mode examples
 #+begin_src shell -n
@@ -2346,14 +2890,27 @@ it pass through without the usual inference and validation guarantees.
   would be required; expand the array into scalar instances or spell
   every connection explicitly.
 - An interface connection accepts a declared interface instance or
-  explicit interface port name, or an array element selected by bit
-  indices such as ~.bus(bus[k])~ or ~.bus(bus[k][j])~.  Any other
-  compound actual (for example ~.bus(bus[k].req)~ or a part-select
-  ~.bus(bus[k][3:0])~) is rejected with
+  explicit interface port name, an array element selected by bit
+  indices such as ~.bus(bus[k])~ or ~.bus(bus[k][j])~, and an optional
+  single modport selection on those forms (~.try_port(t.sendmode)~,
+  ~.bus(bus[k].slave_mp)~, whole-array ~.bus(bus.slave_mp)~).  The
+  selected modport must be declared by the interface definition, and
+  when the child port declares a modport the selected modport must
+  match it (otherwise ~mhdl::infer.modport-mismatch~); a missing
+  interface definition reports
+  ~mhdl::infer.interface-definition-not-found~.  An explicit interface
+  port that already declares a modport cannot be selected again in a
+  connection, even with the same name
+  (~mhdl::infer.modport-mismatch~); a bare pass-through stays accepted.
+  Any other compound actual -- a data member or unknown trailing name
+  (~.bus(bus[k].req)~, ~.try_port(t.bogus)~), a deeper chain
+  (~t.sendmode.extra~), an indexed member (~t.sendmode[0]~), or a
+  part-select (~.bus(bus[k][3:0])~) -- is rejected with
   ~mhdl::infer.unresolved-interface~ ("requires an interface instance
-  name or array element").  An indexed actual must select an element
-  of an instance declared with an array dimension or of an arrayed
-  explicit interface port; indexing a scalar instance or port reports
+  name or array element, or a modport selection").  An indexed actual
+  must select an element of an instance declared with an array
+  dimension or of an arrayed explicit interface port; indexing a
+  scalar instance or port reports
   ~mhdl::infer.interface-array-unresolved~ or
   ~mhdl::infer.interface-port-conflict~, and an element connection to
   a child arrayed interface port is rejected with
@@ -2364,7 +2921,20 @@ it pass through without the usual inference and validation guarantees.
   ~mhdl::infer.interface-array-out-of-bounds~ ("interface array 'bus'
   connection 'bus [ 4 ]' uses index 4, which is out of bounds for
   declared range [3:0] (dimension 1 allows 0 to 3)"), while an index
-  that stays symbolic is not bounds-checked at compile time.
+  that stays symbolic is not bounds-checked at compile time.  The
+  reported connection text includes any selected modport
+  (~bus [ 4 ] . slave_mp~).
+- An undeclared interface connection base that selects a modport
+  explicitly infers an unqualified enclosure interface port (no modport
+  on the port) and keeps the selection on each connection; the same
+  base may be used with different modports without
+  ~mhdl::infer.interface-port-conflict~.  A bare connection still
+  propagates the child port's formal modport onto the inferred port.
+  Conflicting interface types or array shapes, and two bare actuals
+  with differing formal modports, still report
+  ~mhdl::infer.interface-port-conflict~; when an explicit selection
+  downgrades an earlier inferred modport to unqualified, later bare
+  actuals are accepted without re-adding a port modport.
 - A genuinely unconnected interface port (for example a child interface
   port not matched by ~.*~) stays unconnected instead of inferring an
   enclosing interface port.  An unmatched interface port under ~.*~
@@ -2390,19 +2960,32 @@ it pass through without the usual inference and validation guarantees.
   or constant expression such as ~#(.N(4))~.  Package localparams in a
   child port dimension (with ~import pkg::*;~) or in a parameter
   default likewise fail to fold and report the same diagnostic.
-- Interface type and modport validation requires the interface
-  definition to be reachable through the normal module lookup (for
-  example from an ~-ib~ root or a loaded dependency).  If an explicit
-  ~.mhdl~ interface port names an unknown interface
-  (~missing_if.slave_mp bus;~), the declaration is accepted without a
-  diagnostic and accesses through it are not validated.  Declaring an
-  interface instance of an unknown type (~missing_if bus();~) fails
-  with ~mhdl::driver.missing-module~ ("cannot find MetaHDL or
-  SystemVerilog source for module 'missing_if'").  Connecting a known
-  interface instance or explicit port to a child port with a different
-  type reports ~mhdl::infer.interface-type-mismatch~, and a child port
-  whose interface definition or modport cannot be resolved reports
-  ~mhdl::infer.modport-mismatch~.
+- Interface type and modport validation uses globally visible
+  interface definitions: definitions in a ~.mhdl~ unit's preprocessed
+  AST (including expanded ~`include~ headers) and definitions loaded
+  lazily from a unique same-stem ~<name>.svh~ or ~<name>.vh~ header
+  under the indexed ~-mb~/~-ib~ trees.  If no interface definition
+  can be found for an explicit ~.mhdl~ interface port
+  (~missing_if.slave_mp bus;~), for a child interface port, or for a
+  selected modport, the compiler reports
+  ~mhdl::infer.interface-definition-not-found~
+  ("... no interface definition was found"); an actual-only modport
+  selection reports "port 'try_port' of module 'try_sender' selects
+  modport 'sendmode' of interface 'try_if', but no interface definition
+  was found".  Member accesses through an unresolved interface port are
+  not validated, and a header that fails standalone parsing is treated
+  as a missing definition.  A definition that exists but lacks the
+  required modport reports ~mhdl::infer.modport-mismatch~; a trailing
+  member of an actual that is not a defined modport reports
+  ~mhdl::infer.unresolved-interface~ (see Interface compound actuals
+  below).  Declaring an interface instance
+  of an unknown type (~missing_if bus();~) fails with
+  ~mhdl::driver.missing-module~ ("cannot find MetaHDL or SystemVerilog
+  source for module 'missing_if'"); module lookup still ignores
+  ~.svh~ and ~.vh~ headers.  Connecting a known interface instance or
+  explicit port to a child port with a different type reports
+  ~mhdl::infer.interface-type-mismatch~; the type mismatch wins over
+  modport validation.
 - An interface port must name its interface type and modport explicitly
   in the source module; the type is never inferred from how the port is
   connected.  The supported form in ~.mhdl~ is the non-ANSI interface
@@ -2414,14 +2997,24 @@ it pass through without the usual inference and validation guarantees.
   recognized and reports ~mhdl::infer.unknown-type~; if that signal is
   also connected to an interface port, the connection reports
   ~mhdl::infer.unresolved-interface~ ("... is connected to 'bus', which
-  is declared as a signal; declare `bus_if bus();` instead").
+  is declared as a signal; declare `bus_if bus();` instead").  A
+  connection to an explicit interface port that already declares a
+  modport cannot select a modport (~.bus(bus.slave_mp)~) and reports
+  ~mhdl::infer.modport-mismatch~ ("already declares modport ...;
+  connection cannot select modport ..."), while a bare pass-through
+  (~.port(bus)~) stays accepted.
 - An interface instance declared inside a generate block with the
   parenthesized form (~iface inst();~) is a plain SystemVerilog
   instantiation: it is emitted once, verbatim, inside the block, it
   does not create an enclosure interface port, and its type, modport
   and array dimension are not checked.  Its name and interface type
   stay visible inside the block, so sibling interface-port connections
-  and member accesses resolve against it.  The ~-verilog~ output
+  and member accesses resolve against it; an interface-port connection
+  that selects a modport of the local interface instance
+  (~.port(bus.slave_mp)~) is also recognized as local and does not
+  infer an enclosure port, while a non-modport suffix
+  (~.port(bus.req)~) still reports
+  ~mhdl::infer.unresolved-interface~.  The ~-verilog~ output
   rejects it with ~mhdl::verilog-unsupported~.  The parenless
   declaration form (~iface inst;~) inside a generate block is rejected
   with ~mhdl::infer.generate-unsupported~ (~interface instance~).
@@ -2438,7 +3031,16 @@ it pass through without the usual inference and validation guarantees.
   that modport is rejected with
   ~mhdl::infer.interface-member-not-accessible~.  Access through a
   declared interface instance is hierarchical and is not restricted by
-  modports (IEEE Std 1800-2017, 25.10).  Only one member level is
+  modports (IEEE Std 1800-2017, 25.10), including when a connection
+  passes the instance with an explicit modport selection
+  (~.try_port(t.sendmode)~).  When a child port has no formal modport
+  and the connection selects one, the selected modport restricts access
+  inside the child: a ~.mhdl~ child's explicit/inferred port is
+  validated against the modport declared on that port, while an
+  external SystemVerilog child body is checked downstream by
+  slang/Verilator elaboration.  An undeclared base with an explicit
+  selection infers an unqualified enclosure port whose parent-side
+  accesses check member existence only.  Only one member level is
   resolved: a deeper chain such as ~bus.frame.sub~ contributes no
   width evidence and is not checked, and interfaces whose bodies the
   header parser cannot model (no recorded signal table) skip the
@@ -2460,12 +3062,36 @@ it pass through without the usual inference and validation guarantees.
   as ~bus.mem[0]~ is passed through; a read emits warning
   ~mhdl::infer.m2-unsupported~ ("struct member access 'bus . mem [ 0 ]'
   is not a simple member chain") and a write emits no diagnostic.
-- An explicit modport actual in an instance connection (for example
-  ~.try_port(t.sendmode)~) is rejected with
-  ~mhdl::infer.unresolved-interface~ ("interface port 'try_port' of
-  module 'try_ip' requires an interface instance name or array element,
-  got 't . sendmode'"); the actual must be an interface instance or port
-  name, or an array element.
+- Explicit modport actuals (~.try_port(t.sendmode)~ and array or
+  whole-array forms) are supported and emit the selected modport in the
+  generated SystemVerilog.  The same validation applies to
+  parameterized interface instances, array elements
+  (~.bus(bus[k].slave_mp)~), whole arrays (~.bus(bus.slave_mp)~),
+  generate loops/branches, and bare ~generate ... endgenerate~
+  regions.  Remaining boundaries:
+  * Member direction inside an external SystemVerilog child body is
+    enforced downstream by slang/Verilator elaboration, not by mhdlc:
+    when the child port declares no modport and the connection selects
+    one, a separately compiled ~.mhdl~ child with an explicit or
+    inferred port sees the modport declared on its own port, not the
+    parent's selection.  Parent-side accesses through a declared
+    interface instance are hierarchical and unrestricted
+    (IEEE Std 1800-2017, 25.10), and parent accesses through an
+    unqualified inferred port check member existence only.
+  * Verilator 5.050 rejects selecting a modport on an unqualified
+    arrayed interface port (for example generated
+    ~module w ( iface p [1:0] ); child u (.p(p.m));~); slang accepts
+    this form.  Verilator 5.050 also rejects an unqualified scalar
+    interface port when its module is the lint top directly; placing
+    the generated module under a parent that connects an interface
+    instance (for example ~module parent; try_if x(); top t(.t(x));
+    endmodule~ with ~--top-module parent~) passes.  Declared interface
+    instance actuals (scalar or array element) and the wrapped-parent
+    unqualified scalar form are covered by the Verilator gate.
+  * The Verilog-2001 output mode (~-verilog~) still rejects all
+    interface connections, including modport actuals, with
+    ~mhdl::verilog-unsupported~ at the connection location and writes
+    no output.
 - An interface that declares its own ports (~interface name (input
   ...);~) is instantiated with an empty connection list: the actual
   connections are dropped from the generated source without a
@@ -2489,14 +3115,18 @@ it pass through without the usual inference and validation guarantees.
 
 The examples below use small child modules from the test fixtures:
 ~moda~ has ports ~i1~, ~i2~ and ~o1~; ~if_ip~ has a
-~bus_if.slave_mp bus~ interface port; ~if_array_ip #(N)~ has an arrayed
+~bus_if.slave_mp bus~ interface port; ~if_master_ip~ has a
+~bus_if.master_mp bus~ port; ~if_array_ip #(N)~ has an arrayed
 ~bus_if.slave_mp bus[N-1:0]~ port; ~access_if~ declares modport
 ~slave_mp~ with ~input req~ and ~output ack~ plus an unlisted ~spare~
 member; ~unpacked_if~ carries unpacked struct/union signals; ~vec_if~
 carries an unpacked array signal ~mem[3:0]~; ~ports_if~ declares its own
-input port ~clk~; and ~try_if~/~try_ip~ provide a modport actual.
-Assume each interface definition is visible through the normal module
-lookup unless an example states otherwise.
+input port ~clk~; and ~try_if~ declares modports ~sendmode~
+(~output send, input receive~) and ~receivemode~ (~input send, output
+receive~), connected through ~try_sender~ (~try_if.sendmode try_port~)
+and ~try_receiver~ (~try_if.receivemode try_port~).
+Assume each interface definition is globally visible unless an
+example states otherwise.
 
 *** Ordered port connections
 #+caption: Ordered connections with parenthesized actuals
@@ -2524,8 +3154,12 @@ moda u (a, b, y);       // error: mhdl::infer.unknown-port
 
 The leading bare identifier is a legacy same-name connection item, so
 the instance is lowered as ~.a(a)~, ~.b(b)~, ~.y(y)~.  The compiler
-reports error "module 'moda' has no port 'a'" (and similarly for each
-actual that is not a port of ~moda~).  Ordered connections themselves
+reports error "module 'moda' has no port 'a' (4:9)" (and similarly for
+each actual that is not a port of ~moda~).  The parenthesized
+~(line:column)~ appended to the message is the location of the port
+name in the MetaHDL source, matching the location prefix of the
+diagnostic, and is omitted when no source location is available.
+Ordered connections themselves
 are supported; only the leading bare identifier is ambiguous with the
 legacy form, so start the list with a parenthesized actual, a literal,
 or a non-identifier expression when port order differs from signal
@@ -2565,7 +3199,8 @@ if_ip u (.bus(bus.req)); // error: mhdl::infer.unresolved-interface
 #+end_src
 
 The compiler reports error "interface port 'bus' of module 'if_ip'
-requires an interface instance name or array element, got 'bus . req'".
+requires an interface instance name or array element, or a modport
+selection, got 'bus . req'".
 
 #+caption: Interface instance actual accepted
 #+begin_src verilog -n
@@ -2588,16 +3223,68 @@ The compiler reports error "interface array 'bus' connection
 'bus [ 4 ]' uses index 4, which is out of bounds for declared range
 [3:0] (dimension 1 allows 0 to 3)".
 
-#+caption: Explicit modport actual rejected
+#+caption: Explicit modport actual accepted
 #+begin_src verilog -n
 try_if t();
 
-try_ip u (.try_port(t.sendmode)); // error: mhdl::infer.unresolved-interface
+try_sender u (.try_port(t.sendmode));
+#+end_src
+
+The selected modport is emitted unchanged: ~.try_port(t.sendmode)~.
+The actual may also select a modport on an array element
+(~.try_port(t[0].sendmode)~ on an arrayed instance ~try_if t[1:0]();~)
+or on a whole array (~.try_port(t.sendmode)~ when the child port is
+arrayed).
+
+#+caption: Modport actual mismatching the child port rejected
+#+begin_src verilog -n
+try_if t();
+
+try_receiver u (.try_port(t.sendmode)); // error: mhdl::infer.modport-mismatch
+#+end_src
+
+The compiler reports error "interface instance 't' selects modport
+'sendmode', but port 'try_port' of module 'try_receiver' requires
+modport 'receivemode'".
+
+#+caption: Modport reselected on an explicit modport-ed port rejected
+#+begin_src verilog -n
+try_if.sendmode t;
+
+try_sender u (.try_port(t.sendmode)); // error: mhdl::infer.modport-mismatch
+#+end_src
+
+The compiler reports error "interface port 't' already declares modport
+'sendmode'; connection cannot select modport 'sendmode'".  The same
+error is reported when the connection selects a different defined
+modport; a bare pass-through ~.try_port(t)~ stays accepted.
+
+#+caption: Non-modport suffix on an explicit modport actual rejected
+#+begin_src verilog -n
+try_if t();
+
+try_sender u (.try_port(t.bogus)); // error: mhdl::infer.unresolved-interface
 #+end_src
 
 The compiler reports error "interface port 'try_port' of module
-'try_ip' requires an interface instance name or array element, got
-'t . sendmode'".
+'try_sender' requires an interface instance name or array element, or a
+modport selection, got 't . bogus'" (not ~modport-mismatch~).  The same
+diagnostic is reported for ~.try_port(t.sendmode.extra)~ and
+~.try_port(t.sendmode[0])~.
+
+#+caption: Missing interface definition for a modport connection
+#+begin_src verilog -n
+// try_if definition is not reachable
+try_sender u (.try_port(t.sendmode));
+// error: mhdl::infer.interface-definition-not-found
+#+end_src
+
+The compiler reports error "port 'try_port' of module 'try_sender'
+requires interface 'try_if' with modport 'sendmode', but no interface
+definition was found".  With an actual-selected modport on a child port
+that declares no modport, the message instead names the selected
+modport: "port '...' of module '...' selects modport '...' of interface
+'...', but no interface definition was found".
 
 *** Unconnected interface ports under wildcard
 #+caption: Wildcard leaves an interface port unconnected
@@ -2691,16 +3378,18 @@ The explicit port folds to ~3:0~ for shape validation; the generated
 declaration preserves the source dimension ~[N-1:0]~.
 
 *** Interface type resolution
-#+caption: Unresolved explicit interface type is accepted without validation
+#+caption: Unresolved explicit interface type rejected
 #+begin_src verilog -n
+// error: mhdl::infer.interface-definition-not-found
 missing_if.slave_mp bus;
 
-assign bus.req = 1'b1; // no diagnostic: type and members are not validated
+assign bus.req = 1'b1; // members are not validated without a definition
 #+end_src
 
-If the interface definition cannot be located through normal module
-lookup, the explicit interface port declaration is accepted without a
-diagnostic and member accesses through it are not validated.
+If the interface definition cannot be found, the compiler reports error
+"interface port 'bus' declares interface 'missing_if' with modport
+'slave_mp', but no interface definition was found" and member accesses
+through it are not validated.
 
 #+caption: Unknown interface instance declaration is rejected
 #+begin_src verilog -n
@@ -2709,9 +3398,10 @@ missing_if bus(); // error: mhdl::driver.missing-module
 
 The compiler reports error "cannot find MetaHDL or SystemVerilog source
 for module 'missing_if'".  A connection whose interface type differs
-from the child port reports ~mhdl::infer.interface-type-mismatch~; an
-unresolved child interface definition or modport reports
-~mhdl::infer.modport-mismatch~.
+from the child port reports ~mhdl::infer.interface-type-mismatch~; a
+child port whose interface definition cannot be found reports
+~mhdl::infer.interface-definition-not-found~, and a definition that
+lacks the required modport reports ~mhdl::infer.modport-mismatch~.
 
 *** Explicit interface port syntax
 #+caption: Explicit interface port accepted
@@ -2808,6 +3498,21 @@ accepted.  A declared interface instance ~access_if bus();~ accesses
 members hierarchically and is not restricted by modports (IEEE Std
 1800-2017, 25.10); both ~assign bus.req = req_in;~ and
 ~assign seen = bus.spare;~ compile.
+
+Passing a declared interface instance ~t~ with an explicit modport
+selection (~try_if t(); try_sender u (.try_port(t.sendmode));~) does
+not change how the parent accesses ~t~: ~t~ is still a declared
+instance, so hierarchical
+member accesses remain unrestricted (IEEE Std 1800-2017, 25.10).  When
+the child port declares no modport and the connection selects one, the
+selected modport restricts accesses inside the child: a ~.mhdl~ child
+port declared with that modport is checked as usual, while an external
+SystemVerilog child body is validated by downstream slang/Verilator
+elaboration.  An undeclared base with an explicit selection infers an
+unqualified interface port, so parent-side accesses through it check
+member existence only.  Connection validation against the child port's
+formal modport (~mhdl::infer.modport-mismatch~) is described under
+Interfaces above.
 
 *** Unpacked interface signals
 #+caption: Packed-style assignment and select on unpacked interface signal rejected
@@ -3045,7 +3750,8 @@ variable" together with a multi-driver warning for ~v~.
 
 ** Output Modes
 - The Verilog-2001 output cannot represent interface ports.  A module
-  with interface ports fails compilation in that mode with
+  with interface ports, or an interface connection with a modport
+  actual (~.try_port(t.sendmode)~), fails compilation in that mode with
   ~mhdl::verilog-unsupported~; use the SystemVerilog output instead.
 - Typed declarations, including unpacked struct and union typedefs and
   ports, are rejected in Verilog-2001 mode by the existing
@@ -3137,6 +3843,28 @@ end
 The generated SystemVerilog is emitted verbatim; replace ~always_ff~
 with ~always~ when the process needs several event controls.
 
+** Protect Blocks
+- Protected content must not contain the literal text ~endrawcode~.
+  The block is converted internally into a ~rawcode~ region, and the
+  rawcode lexer terminates at the first ~endrawcode~, which can cut the
+  copied text short.
+- Nested ~`protect~ blocks are not supported: the first following
+  ~`endprotect~ closes the block.
+- Protect blocks inside files pulled in by ~`include~ are not
+  supported: only the main ~.mhdl~ source file is scanned, so the
+  ~`protect~ / ~`endprotect~ directives in an included file remain in
+  the text and report ~UnknownDirective~.
+- Block boundary matching skips comments and double-quoted strings
+  (strings end at the closing quote or at the end of the line).  An
+  unterminated block comment inside protected content can hide a later
+  ~`endprotect~ line from the matcher.
+- Unpaired ~`protect~, isolated ~`endprotect~, mid-line ~`protect~, and
+  the legacy ~`protected~ / ~`endprotected~ / ~`unprotected~ directives
+  are rejected with ~UnknownDirective~.
+- ~--preserve-postpp-file~ shows the internal rawcode form
+  (~rawcode `protect ... `endprotect endrawcode~), not the unmodified
+  input text.
+
 ** Compiler Commands
 - Compiler commands belong at the compilation-unit level or among the
   members of a module.  Inside a generate construct an activated body
@@ -3159,6 +3887,53 @@ The branch stays pass-through, so the generated source still contains
 branch containing ~nonport~ or ~metahdl message~ reports
 ~mhdl::infer.generate-unsupported~ ("MetaHDL '...' is not supported
 inside a generate region at this location").
+
+** File Lists and Response Files
+- Response-file tokens are split on spaces, tabs and newlines with no
+  quoting or escaping mechanism, so a single input path or option value
+  cannot contain whitespace.
+- ~//~ is stripped at its first literal occurrence on each line, even
+  inside a token: a path or value containing ~//~ is truncated there.
+- Input paths and nested ~-f~ paths in a response file are resolved
+  relative to the process current working directory, not relative to
+  the directory containing the response file.
+- Nested ~-f~ expansion is limited to 32 levels.  Deeper nesting
+  reports ~file list nesting too deep for '<path>'~, a cyclic reference
+  reports ~recursive file list '<path>'~, a missing or unreadable file
+  reports ~cannot open file list '<path>'~, and a ~-f~ without a value
+  reports ~no value provided to -f~.  All of these are command-line
+  usage errors: the compiler prints ~mhdlc: <message>~ and exits with
+  status 2.
+- Response-file expansion applies to compiler mode only.  In
+  ~design-analysis-mode~, ~-f~ is passed through to the Python package
+  unchanged and follows that driver's own file-list semantics.
+
+** VCS-style Options
+- The argument of ~+define+~ and ~+incdir+~ is split on every ~+~, so
+  a macro value or include directory containing a literal ~+~ cannot
+  be expressed with these options (use ~-D~ or ~-I~ instead).  For
+  example, ~+define+FOO=a+b~ defines ~FOO=a~ and a separate macro
+  ~b~.
+- Empty ~+define+~ / ~+incdir+~ arguments and empty segments (a
+  leading, trailing or repeated ~+~) are ignored silently without a
+  usage error.
+- ~-y~ is not an alias for ~-ib~.  It adds a single non-recursive
+  SystemVerilog library search directory: only ~.v~ and ~.sv~ files
+  directly in ~DIR~ are indexed for module and source lookup.  Its
+  subdirectories are not searched; ~.mhdl~ files and ~.svh~ / ~.vh~
+  headers in ~DIR~ are not indexed, and ~DIR~ is not added to the
+  preprocessor include path.  Use ~-ib~ for a recursive tree (all
+  subdirectories, headers and include paths), and ~-I~ or ~+incdir+~
+  for include directories.
+- ~-y~ accepts a separate directory argument (~-y DIR~), not an
+  attached ~-yDIR~ form, and may be repeated or mixed with ~-ib~.  A
+  missing value or a following argument starting with ~-~ reports
+  ~mhdlc: no value provided to -y~ and exits with status 2.  A
+  directory that does not exist reports
+  ~mhdlc: -y directory '<dir>' does not exist~ and exits with status 2.
+- These options are recognized in compiler mode only.  In
+  ~design-analysis-mode~ they are passed through to the Python package
+  unchanged and are not parsed or validated by the launcher.
 
 ** Predefined Macros and Pragmas
 - The predefined ~SYNTHESIS~, ~SYSTEMVERILOG~ and ~VERILOG_*~ macros

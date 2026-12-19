@@ -14,13 +14,15 @@ enum class IncludeMode { Inline, Preserve };
 
 struct Options {
   std::vector<std::string> files;
-  std::vector<std::string> fileLists;    // -f
+  std::vector<std::string> fileLists;    // -f response files encountered, including nested
   std::vector<std::string> includePaths; // -I
   std::vector<std::string> ipBases;      // -ib
+  std::vector<std::string> svSearchPaths; // -y (non-recursive SV search dirs)
   std::string mhdlBase;                  // -mb
   std::string outputBase = ".";
   std::vector<std::string> defines; // -D
   std::string logFile;              // -l
+  bool verbose = false;             // --verbose
   bool copySources = false;         // -C
   bool lineDirective = false;       // -CL (opt-in)
   bool preserveIfdef = false;       // -E

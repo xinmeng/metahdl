@@ -1,10 +1,13 @@
 #include "mhdlc/frontend/frontend.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "slang/diagnostics/DiagnosticEngine.h"
 
@@ -145,6 +148,625 @@ std::string renderExpandedOutput(slang::parsing::Preprocessor& preprocessor,
   return result;
 }
 
+bool isTokenIdentStart(unsigned char c) {
+  return std::isalpha(c) != 0 || c == '_' || c == '$';
+}
+
+bool isTokenIdentChar(unsigned char c) {
+  return std::isalnum(c) != 0 || c == '_' || c == '$';
+}
+
+bool isBasedBaseChar(char c) {
+  switch (c) {
+    case 'b':
+    case 'B':
+    case 'o':
+    case 'O':
+    case 'd':
+    case 'D':
+    case 'h':
+    case 'H':
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool extractMacroInvocationAt(const slang::SourceManager& sourceManager,
+                              slang::SourceLocation fileLocation, std::string& out);
+
+/// Extracts the source text of the token starting at @a fileLocation for the
+/// `expected ..., but got '<token>'` diagnostic suffix. Returns false when the
+/// location is not in a file buffer or has no source text. When
+/// @a restrictToLine is set (used for macro-expansion original locations), a
+/// line ending before any token is reported as "end of file" instead of
+/// scanning into the next source line.
+bool extractTokenFromFileLocation(const slang::SourceManager& sourceManager,
+                                  slang::SourceLocation fileLocation,
+                                  std::string& out, bool restrictToLine = false) {
+  if (!fileLocation.valid() || !sourceManager.isFileLoc(fileLocation))
+    return false;
+
+  std::string_view text = sourceManager.getSourceText(fileLocation.buffer());
+  if (text.empty())
+    return false;
+  // SourceManager buffers carry a trailing NUL sentinel.
+  if (text.back() == '\0')
+    text.remove_suffix(1);
+
+  const size_t size = text.size();
+  size_t pos = fileLocation.offset();
+
+  // Skip whitespace and comments before the token.
+  while (pos < size) {
+    const char c = text[pos];
+    if (c == '\0')
+      break;
+    if (restrictToLine && (c == '\n' || c == '\r'))
+      break;
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+      ++pos;
+      continue;
+    }
+    if (c == '/' && pos + 1 < size && text[pos + 1] == '/') {
+      pos += 2;
+      while (pos < size && text[pos] != '\n' && text[pos] != '\r' && text[pos] != '\0')
+        ++pos;
+      continue;
+    }
+    if (c == '/' && pos + 1 < size && text[pos + 1] == '*') {
+      pos += 2;
+      while (pos + 1 < size && text[pos] != '\0' &&
+             !(text[pos] == '*' && text[pos + 1] == '/')) {
+        if (restrictToLine && (text[pos] == '\n' || text[pos] == '\r'))
+          break;
+        ++pos;
+      }
+      if (pos + 1 < size && text[pos] == '*' && text[pos + 1] == '/')
+        pos += 2;
+      else if (restrictToLine && pos < size &&
+               (text[pos] == '\n' || text[pos] == '\r'))
+        break;
+      else
+        pos = size;
+      continue;
+    }
+    break;
+  }
+
+  if (pos >= size || text[pos] == '\0' ||
+      (restrictToLine && (text[pos] == '\n' || text[pos] == '\r'))) {
+    out = "end of file";
+    return true;
+  }
+
+  const size_t start = pos;
+  const char first = text[pos];
+  const unsigned char firstUnsigned = static_cast<unsigned char>(first);
+
+  if (first == '`') {
+    // Macro or compiler directive invocation: keep the full spelling
+    // (backtick, name and optional argument list) so an undefined macro never
+    // degrades to a lone backtick. A bare backtick is not a token.
+    return extractMacroInvocationAt(
+        sourceManager, fileLocation + (pos - fileLocation.offset()), out);
+  }
+  if (isTokenIdentStart(firstUnsigned)) {
+    ++pos;
+    while (pos < size && isTokenIdentChar(static_cast<unsigned char>(text[pos])))
+      ++pos;
+  }
+  else if (first == '\\') {
+    // Escaped identifier: runs until whitespace.
+    ++pos;
+    while (pos < size && text[pos] != ' ' && text[pos] != '\t' &&
+           text[pos] != '\n' && text[pos] != '\r' && text[pos] != '\f' &&
+           text[pos] != '\v' && text[pos] != '\0')
+      ++pos;
+  }
+  else if (first == '"') {
+    ++pos;
+    while (pos < size) {
+      const char c = text[pos];
+      if (c == '\\' && pos + 1 < size) {
+        pos += 2;
+        continue;
+      }
+      if (c == '"') {
+        ++pos;
+        break;
+      }
+      if (c == '\n' || c == '\r' || c == '\0')
+        break;
+      ++pos;
+    }
+  }
+  else if (first == '\'' || std::isdigit(firstUnsigned) != 0) {
+    if (first == '\'') {
+      size_t p = pos + 1;
+      if (p < size && (text[p] == 's' || text[p] == 'S'))
+        ++p;
+      if (p < size && isBasedBaseChar(text[p])) {
+        ++p;
+        while (p < size && (std::isalnum(static_cast<unsigned char>(text[p])) != 0 ||
+                            text[p] == '_' || text[p] == '?'))
+          ++p;
+        pos = p;
+      }
+      else if (p < size && (text[p] == '0' || text[p] == '1' || text[p] == 'x' ||
+                            text[p] == 'X' || text[p] == 'z' || text[p] == 'Z')) {
+        pos = p + 1;
+      }
+      else {
+        ++pos;
+      }
+    }
+    else {
+      while (pos < size && (std::isdigit(static_cast<unsigned char>(text[pos])) != 0 ||
+                            text[pos] == '_'))
+        ++pos;
+      if (pos < size && text[pos] == '\'') {
+        ++pos;
+        size_t basePos = pos;
+        if (basePos < size && (text[basePos] == 's' || text[basePos] == 'S'))
+          ++basePos;
+        if (basePos < size && isBasedBaseChar(text[basePos])) {
+          pos = basePos + 1;
+          while (pos < size &&
+                 (std::isalnum(static_cast<unsigned char>(text[pos])) != 0 ||
+                  text[pos] == '_' || text[pos] == '?'))
+            ++pos;
+        }
+      }
+      else {
+        if (pos + 1 < size && text[pos] == '.' &&
+            std::isdigit(static_cast<unsigned char>(text[pos + 1])) != 0) {
+          ++pos;
+          while (pos < size &&
+                 (std::isdigit(static_cast<unsigned char>(text[pos])) != 0 ||
+                  text[pos] == '_'))
+            ++pos;
+        }
+        if (pos < size && (text[pos] == 'e' || text[pos] == 'E')) {
+          size_t expPos = pos + 1;
+          if (expPos < size && (text[expPos] == '+' || text[expPos] == '-'))
+            ++expPos;
+          if (expPos < size &&
+              std::isdigit(static_cast<unsigned char>(text[expPos])) != 0) {
+            pos = expPos;
+            while (pos < size &&
+                   (std::isdigit(static_cast<unsigned char>(text[pos])) != 0 ||
+                    text[pos] == '_'))
+              ++pos;
+          }
+        }
+        // Time literal suffix, e.g. 10ns / 5ps / 1step.
+        static constexpr std::string_view timeUnits[] = {"step", "ms", "us",
+                                                         "ns",   "ps", "fs", "s"};
+        for (std::string_view unit : timeUnits) {
+          if (text.substr(pos, unit.size()) == unit) {
+            const size_t after = pos + unit.size();
+            if (after >= size || !isTokenIdentChar(static_cast<unsigned char>(text[after]))) {
+              pos = after;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  else {
+    // Ordered longest first so 4-character operators win over their 3- and
+    // 2-character prefixes (<<<= before <<< before <<= before <<).
+    static constexpr std::string_view longestOperators[] = {
+        "<<<=", ">>>=", "<<<",  ">>>",  "->>",  "<<=",  ">>=",  "===", "!==",
+        "::",   "<=",   ">=",   "==",   "!=",   "&&",   "||",   "<<",  ">>",
+        "++",   "--",   "+=",   "-=",   "*=",   "/=",   "%=",   "&=",  "|=",
+        "^=",   "->",   "=>",   "**",   "~&",   "~|",   "~^",   "^~"};
+    bool matched = false;
+    for (std::string_view op : longestOperators) {
+      if (text.substr(pos, op.size()) == op) {
+        pos += op.size();
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      // Single character; keep a multi-byte UTF-8 sequence together.
+      size_t length = 1;
+      if ((firstUnsigned & 0xE0) == 0xC0)
+        length = 2;
+      else if ((firstUnsigned & 0xF0) == 0xE0)
+        length = 3;
+      else if ((firstUnsigned & 0xF8) == 0xF0)
+        length = 4;
+      pos = std::min(size, pos + length);
+    }
+  }
+
+  out.assign(text.substr(start, pos - start));
+  for (char& c : out) {
+    if (c == '\r' || c == '\n' || c == '\t')
+      c = ' ';
+  }
+  return true;
+}
+
+/// Extracts the full macro invocation spelling (backtick, macro name and
+/// optional argument list) at @a fileLocation. Used as a fallback when the
+/// macro-expanded token has no original source location we can resolve to a
+/// real token.
+bool extractMacroInvocationAt(const slang::SourceManager& sourceManager,
+                              slang::SourceLocation fileLocation, std::string& out) {
+  if (!fileLocation.valid() || !sourceManager.isFileLoc(fileLocation))
+    return false;
+  std::string_view text = sourceManager.getSourceText(fileLocation.buffer());
+  if (text.empty())
+    return false;
+  if (text.back() == '\0')
+    text.remove_suffix(1);
+
+  const size_t size = text.size();
+  size_t pos = fileLocation.offset();
+  while (pos < size && (text[pos] == ' ' || text[pos] == '\t' ||
+                        text[pos] == '\n' || text[pos] == '\r' ||
+                        text[pos] == '\f' || text[pos] == '\v'))
+    ++pos;
+  if (pos >= size || text[pos] != '`')
+    return false;
+
+  size_t end = pos + 1;
+  while (end < size && isTokenIdentChar(static_cast<unsigned char>(text[end])))
+    ++end;
+  if (end == pos + 1)
+    return false;
+
+  // Keep an argument list together with the invocation, e.g. `BAD(x, y).
+  if (end < size && text[end] == '(') {
+    size_t p = end;
+    size_t depth = 0;
+    while (p < size) {
+      const char c = text[p];
+      if (c == '"') {
+        ++p;
+        while (p < size) {
+          if (text[p] == '\\' && p + 1 < size) {
+            p += 2;
+            continue;
+          }
+          if (text[p] == '"') {
+            ++p;
+            break;
+          }
+          if (text[p] == '\n' || text[p] == '\r')
+            break;
+          ++p;
+        }
+        continue;
+      }
+      if (c == '/' && p + 1 < size && text[p + 1] == '/') {
+        p += 2;
+        while (p < size && text[p] != '\n' && text[p] != '\r')
+          ++p;
+        continue;
+      }
+      if (c == '/' && p + 1 < size && text[p + 1] == '*') {
+        p += 2;
+        while (p + 1 < size && !(text[p] == '*' && text[p + 1] == '/'))
+          ++p;
+        p = p + 1 < size ? p + 2 : size;
+        continue;
+      }
+      if (c == '(') {
+        ++depth;
+      }
+      else if (c == ')') {
+        --depth;
+        if (depth == 0) {
+          ++p;
+          end = p;
+          break;
+        }
+      }
+      ++p;
+    }
+  }
+
+  out.assign(text.substr(pos, end - pos));
+  for (char& c : out) {
+    if (c == '\r' || c == '\n' || c == '\t')
+      c = ' ';
+  }
+  return true;
+}
+
+/// True when only spaces/tabs precede @a fileLocation on its line, so it is
+/// the first token of that line.
+bool isFirstTokenOnLine(const slang::SourceManager& sourceManager,
+                        slang::SourceLocation fileLocation) {
+  if (!fileLocation.valid() || !sourceManager.isFileLoc(fileLocation))
+    return false;
+  std::string_view text = sourceManager.getSourceText(fileLocation.buffer());
+  if (text.empty())
+    return false;
+  if (text.back() == '\0')
+    text.remove_suffix(1);
+  size_t pos = std::min(fileLocation.offset(), text.size());
+  while (pos > 0) {
+    const char c = text[pos - 1];
+    if (c == '\n' || c == '\r')
+      return true;
+    if (c != ' ' && c != '\t')
+      return false;
+    --pos;
+  }
+  return true;
+}
+
+/// Extracts the source text of the token at @a location for the
+/// `expected ..., but got '<token>'` diagnostic suffix. Returns false when no
+/// suitable token text can be found (the caller leaves the message intact).
+bool extractTokenAt(const slang::SourceManager& sourceManager,
+                    slang::SourceLocation location, std::string& out) {
+  if (!location.valid())
+    return false;
+  if (sourceManager.isFileLoc(location))
+    return extractTokenFromFileLocation(sourceManager, location, out);
+
+  // Locations inside a macro expansion point at a synthetic buffer without
+  // source text. Prefer the original token in the macro definition (or the
+  // substituted argument), which names the actual unexpected token such as
+  // the `;` produced by `define BAD ;`.
+  const slang::SourceLocation original = sourceManager.getFullyOriginalLoc(location);
+  if (extractTokenFromFileLocation(sourceManager, original, out,
+                                   /*restrictToLine=*/true) &&
+      out != "`") {
+    if (out == "end of file") {
+      // Preserve the invocation-naming fallback when the expansion site
+      // itself starts a source line (e.g. a line containing only `BAD).
+      const slang::SourceLocation expansion = sourceManager.getFullyExpandedLoc(location);
+      std::string invocation;
+      if (isFirstTokenOnLine(sourceManager, expansion) &&
+          extractMacroInvocationAt(sourceManager, expansion, invocation)) {
+        out = invocation;
+        return true;
+      }
+    }
+    return true;
+  }
+
+  // Fallback: name the macro invocation at the expansion site instead of the
+  // lone backtick. Never emit a single backtick as the token.
+  const slang::SourceLocation expansion = sourceManager.getFullyExpandedLoc(location);
+  if (extractMacroInvocationAt(sourceManager, expansion, out))
+    return true;
+  out.clear();
+  return false;
+}
+
+/// Appends `, but got '<token>'` to expected-style parser messages that do
+/// not already name the unexpected token.
+std::string formatDiagnosticMessage(const slang::SourceManager& sourceManager,
+                                    const slang::Diagnostic& diagnostic,
+                                    const slang::DiagnosticEngine& engine) {
+  std::string message = engine.formatMessage(diagnostic);
+  if (message.rfind("expected ", 0) == 0 &&
+      message.find(" in constant ") == std::string::npos &&
+      message.find("but got") == std::string::npos) {
+    std::string token;
+    if (extractTokenAt(sourceManager, diagnostic.location, token)) {
+      message += ", but got '";
+      message += token;
+      message += '\'';
+    }
+  }
+  return message;
+}
+
+/// A `protect` / `endprotect` directive word found outside comments and
+/// strings. Offsets refer to the original file text.
+struct ProtectDirective {
+  enum class Kind { Start, End };
+  Kind kind = Kind::Start;
+  size_t offset = 0;
+  size_t endOffset = 0;
+};
+
+/// True when only spaces/tabs precede @a offset on its line, so the directive
+/// is a line-leading directive (the supported `protect` form).
+bool protectDirectiveAtLineStart(std::string_view text, size_t offset) {
+  size_t pos = offset;
+  while (pos > 0) {
+    const char c = text[pos - 1];
+    if (c == '\n')
+      break;
+    if (c != ' ' && c != '\t')
+      return false;
+    --pos;
+  }
+  return true;
+}
+
+/// Matches `word` right after the backtick at @a backtick and requires a word
+/// boundary after it (so `protect` does not match `protected`).
+bool matchProtectDirectiveWord(std::string_view text, size_t backtick,
+                               std::string_view word, size_t& endOffset) {
+  const size_t wordStart = backtick + 1;
+  if (wordStart + word.size() > text.size())
+    return false;
+  if (text.substr(wordStart, word.size()) != word)
+    return false;
+  endOffset = wordStart + word.size();
+  if (endOffset < text.size() &&
+      isTokenIdentChar(static_cast<unsigned char>(text[endOffset])))
+    return false;
+  return true;
+}
+
+/// Finds the next line-leading `protect or `endprotect directive word at or
+/// after @a start, skipping line comments, block comments and double-quoted
+/// strings so commented/textual directives are ignored.
+bool findProtectDirective(std::string_view text, size_t start,
+                          ProtectDirective& result) {
+  const size_t size = text.size();
+  size_t pos = start;
+  while (pos < size) {
+    const char c = text[pos];
+    if (c == '/' && pos + 1 < size && text[pos + 1] == '/') {
+      pos += 2;
+      while (pos < size && text[pos] != '\n' && text[pos] != '\r')
+        ++pos;
+      continue;
+    }
+    if (c == '/' && pos + 1 < size && text[pos + 1] == '*') {
+      pos += 2;
+      while (pos + 1 < size && !(text[pos] == '*' && text[pos + 1] == '/'))
+        ++pos;
+      pos = pos + 1 < size ? pos + 2 : size;
+      continue;
+    }
+    if (c == '"') {
+      ++pos;
+      while (pos < size) {
+        if (text[pos] == '\\' && pos + 1 < size) {
+          pos += 2;
+          continue;
+        }
+        if (text[pos] == '"') {
+          ++pos;
+          break;
+        }
+        if (text[pos] == '\n' || text[pos] == '\r')
+          break;
+        ++pos;
+      }
+      continue;
+    }
+    if (c == '`' && protectDirectiveAtLineStart(text, pos)) {
+      size_t endOffset = 0;
+      if (matchProtectDirectiveWord(text, pos, "protect", endOffset)) {
+        result = ProtectDirective{ProtectDirective::Kind::Start, pos, endOffset};
+        return true;
+      }
+      if (matchProtectDirectiveWord(text, pos, "endprotect", endOffset)) {
+        result = ProtectDirective{ProtectDirective::Kind::End, pos, endOffset};
+        return true;
+      }
+    }
+    ++pos;
+  }
+  return false;
+}
+
+/// Finds the first `endprotect directive after @a start; nested `protect
+/// words inside the protected text do not affect where the block closes.
+bool findEndProtectDirective(std::string_view text, size_t start,
+                             ProtectDirective& result) {
+  ProtectDirective directive;
+  size_t pos = start;
+  while (findProtectDirective(text, pos, directive)) {
+    if (directive.kind == ProtectDirective::Kind::End) {
+      result = directive;
+      return true;
+    }
+    pos = directive.endOffset;
+  }
+  return false;
+}
+
+/// Rewrites paired `protect ... `endprotect blocks as `rawcode` blocks by
+/// inserting `rawcode` at the start of the protect line and `endrawcode` at
+/// the end of the endprotect line. No line is added or removed, so following
+/// lines keep their numbers; the raw text captures the original block byte for
+/// byte, including both directives. Unmatched directives are left untouched so
+/// the existing UnknownDirective diagnostic still fires.
+std::string transformProtectBlocks(std::string_view text,
+                                   std::vector<ProtectBlockInfo>& blocks) {
+  std::vector<size_t> lineStarts{0};
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '\n')
+      lineStarts.push_back(i + 1);
+  }
+  auto locate = [&lineStarts](size_t offset) {
+    const auto it = std::upper_bound(lineStarts.begin(), lineStarts.end(), offset);
+    const size_t line = static_cast<size_t>(it - lineStarts.begin());
+    return std::pair<int, int>{static_cast<int>(line),
+                               static_cast<int>(offset - lineStarts[line - 1] + 1)};
+  };
+
+  std::vector<std::pair<size_t, std::string>> insertions;
+  size_t pos = 0;
+  ProtectDirective directive;
+  while (findProtectDirective(text, pos, directive)) {
+    if (directive.kind == ProtectDirective::Kind::End) {
+      pos = directive.endOffset;
+      continue;
+    }
+    ProtectDirective endDirective;
+    if (!findEndProtectDirective(text, directive.endOffset, endDirective)) {
+      pos = directive.endOffset;
+      continue;
+    }
+
+    // Insert at the very start of the protect line so the original leading
+    // whitespace and directive become the raw content.
+    size_t lineStart = directive.offset;
+    while (lineStart > 0 && text[lineStart - 1] != '\n')
+      --lineStart;
+    insertions.emplace_back(lineStart, "rawcode");
+
+    // Insert at the end of the endprotect line, before the line terminator
+    // (or at EOF). For CRLF lines the insertion goes after `\r` and before
+    // `\n` so the raw text keeps the block's trailing CR byte.
+    size_t lineEnd = endDirective.endOffset;
+    while (lineEnd < text.size() && text[lineEnd] != '\n' && text[lineEnd] != '\r')
+      ++lineEnd;
+    if (lineEnd < text.size() && text[lineEnd] == '\r')
+      ++lineEnd;
+    insertions.emplace_back(lineEnd, "endrawcode");
+
+    const auto [startLine, startColumn] = locate(directive.offset);
+    const auto [endLine, endColumn] = locate(endDirective.offset);
+    blocks.push_back(ProtectBlockInfo{startLine, startColumn, endLine, endColumn});
+    pos = endDirective.endOffset;
+  }
+
+  if (insertions.empty())
+    return std::string(text);
+
+  std::sort(insertions.begin(), insertions.end(),
+            [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+  std::string output;
+  output.reserve(text.size() + insertions.size() * 8);
+  size_t cursor = 0;
+  for (const auto& [offset, replacement] : insertions) {
+    output.append(text.data() + cursor, offset - cursor);
+    output += replacement;
+    cursor = offset;
+  }
+  output.append(text.data() + cursor, text.size() - cursor);
+  return output;
+}
+
+/// Collects the 1-based start lines of `rawcode` nodes that were parsed from
+/// @a rootBuffer. Nested members (generate regions, blocks, loops, if/case
+/// branches) are visited through the syntax tree's child nodes. `rawcode`
+/// blocks coming from included files use a different buffer and are ignored.
+void collectRawCodeStartLines(const slang::syntax::SyntaxNode& node,
+                              const slang::SourceManager& sourceManager,
+                              slang::BufferID rootBuffer, std::vector<int>& lines) {
+  if (node.kind == slang::syntax::SyntaxKind::MetaHDLRawCode) {
+    const auto& raw = node.as<slang::syntax::MetaHDLRawCodeSyntax>();
+    const slang::SourceLocation location = raw.keyword.location();
+    if (location.valid() && location.buffer() == rootBuffer)
+      lines.push_back(static_cast<int>(sourceManager.getLineNumber(location)));
+  }
+  for (size_t i = 0; i < node.getChildCount(); ++i) {
+    if (const auto* child = node.childNode(i))
+      collectRawCodeStartLines(*child, sourceManager, rootBuffer, lines);
+  }
+}
+
 } // namespace
 
 MetaHDLCompileSession::MetaHDLCompileSession(const Options& opt) : opt_(opt) {
@@ -176,8 +798,15 @@ std::unique_ptr<ParsedMetaHDLFile> MetaHDLCompileSession::parseFile(
     throw std::runtime_error("cannot read source file '" + path + "'");
   std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 
+  // Pass `protect ... `endprotect blocks through verbatim by lowering them to
+  // existing `rawcode` blocks. Line count is preserved so every later
+  // diagnostic and `line anchor keeps its original line number.
+  std::vector<ProtectBlockInfo> protectBlocks;
+  text = transformProtectBlocks(text, protectBlocks);
+
   auto parsed = std::unique_ptr<ParsedMetaHDLFile>(
       new ParsedMetaHDLFile(path, std::move(text), *this));
+  parsed->protectBlocks_ = std::move(protectBlocks);
 
   slang::SourceBuffer buffer = sourceManager_.assignText(parsed->path_, parsed->text_);
   parsed->rootBuffer_ = buffer;
@@ -192,6 +821,19 @@ std::unique_ptr<ParsedMetaHDLFile> MetaHDLCompileSession::parseFile(
   if (unit.members.size() == 1 &&
       unit.members[0]->kind == slang::syntax::SyntaxKind::MetaHDLModule)
     parsed->module_ = &unit.members[0]->as<slang::syntax::MetaHDLModuleSyntax>();
+
+  // An inactive `ifdef branch produces no syntax nodes, so only keep protect
+  // blocks whose `rawcode` node actually survived preprocessing and entered
+  // the AST. The driver reports info lines from this filtered set.
+  if (!parsed->protectBlocks_.empty()) {
+    std::vector<int> rawCodeStartLines;
+    collectRawCodeStartLines(unit, sourceManager_, parsed->rootBuffer_.id,
+                             rawCodeStartLines);
+    std::erase_if(parsed->protectBlocks_, [&](const ProtectBlockInfo& block) {
+      return std::find(rawCodeStartLines.begin(), rawCodeStartLines.end(),
+                       block.startLine) == rawCodeStartLines.end();
+    });
+  }
 
   // The shared preprocessor accumulates diagnostics for the whole invocation;
   // expose the slice produced while this file was parsed.
@@ -310,7 +952,8 @@ bool hasErrors(const slang::Diagnostics& diagnostics) {
 }
 
 void printSlangDiagnostics(const slang::SourceManager& sourceManager,
-                           const slang::Diagnostics& diagnostics) {
+                           const slang::Diagnostics& diagnostics,
+                           const SlangDiagnosticCallback& onPrinted) {
   slang::DiagnosticEngine engine(sourceManager);
   for (const auto& diagnostic : diagnostics) {
     const slang::DiagnosticSeverity severity =
@@ -336,6 +979,7 @@ void printSlangDiagnostics(const slang::SourceManager& sourceManager,
         continue;
     }
 
+    const std::string code = std::string(slang::toString(diagnostic.code));
     const std::string location = formatSourceLocation(sourceManager, diagnostic.location);
     if (!location.empty())
       screenPrintf("%s: ", location.c_str());
@@ -343,8 +987,15 @@ void printSlangDiagnostics(const slang::SourceManager& sourceManager,
       screenWrite("mhdlc: ");
     printSeverityLabel(severityText);
     screenPrintf(": %s [%s]\n",
-                  engine.formatMessage(diagnostic).c_str(),
-                  std::string(slang::toString(diagnostic.code)).c_str());
+                  formatDiagnosticMessage(sourceManager, diagnostic, engine).c_str(),
+                  code.c_str());
+    if (onPrinted) {
+      if (severity == slang::DiagnosticSeverity::Error ||
+          severity == slang::DiagnosticSeverity::Fatal)
+        onPrinted(true, code);
+      else if (severity == slang::DiagnosticSeverity::Warning)
+        onPrinted(false, code);
+    }
   }
 }
 

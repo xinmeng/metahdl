@@ -1,5 +1,6 @@
 #include "mhdlc/module_db.hh"
 
+#include <exception>
 #include <filesystem>
 #include <utility>
 
@@ -211,9 +212,45 @@ const IbTypeInfo* ModuleDB::findType(std::string_view name,
 }
 
 const IbInterfaceInfo* ModuleDB::findInterface(std::string_view name) const {
-  if (ambiguousInterfaces_.contains(std::string(name)))
+  const std::string key(name);
+  if (ambiguousInterfaces_.contains(key))
     return nullptr;
-  auto it = interfaces_.find(std::string(name));
+  auto it = interfaces_.find(key);
+  if (it != interfaces_.end())
+    return &it->second;
+  if (attemptedInterfaceHeaders_.contains(key))
+    return nullptr;
+  return const_cast<ModuleDB*>(this)->loadInterfaceHeader(key);
+}
+
+const IbInterfaceInfo* ModuleDB::loadInterfaceHeader(std::string_view name) {
+  const std::string key(name);
+  if (!attemptedInterfaceHeaders_.insert(key).second)
+    return nullptr;
+
+  auto path = resolver_.findHeaderFile(key);
+  if (!path)
+    return nullptr;
+
+  // Count the attempt before parsing so a header whose parse fails still
+  // matches the parseCount() contract.
+  ++parseCount_;
+  IbFileContents contents;
+  try {
+    contents = parseIbFile(*path, includePaths_, defines_);
+  }
+  catch (const std::exception&) {
+    // A header that fails standalone parsing (for example an undefined config
+    // macro in an interface signal declaration) is treated as an unresolved
+    // definition instead of aborting inference.
+    return nullptr;
+  }
+  addPackages(contents.packages);
+  addTypes(contents.types);
+  addInterfaces(contents.interfaces);
+  if (ambiguousInterfaces_.contains(key))
+    return nullptr;
+  auto it = interfaces_.find(key);
   return it == interfaces_.end() ? nullptr : &it->second;
 }
 

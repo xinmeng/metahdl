@@ -1436,7 +1436,14 @@ std::vector<IbInterfaceInfo> collectInterfaceInfos(
   for (const auto* declaration : declarations) {
     IbInterfaceInfo info;
     info.name = std::string(declaration->header->name.valueText());
-    info.sourcePath = path;
+    // Interfaces pulled in through `include report the header file that
+    // declares them; declarations in the root file keep the caller's path.
+    const SourceLocation start = declaration->sourceRange().start();
+    std::string_view headerPath;
+    if (start.valid() &&
+        sourceManager.getIncludedFrom(start.buffer()).valid())
+      headerPath = sourceManager.getFileName(start);
+    info.sourcePath = headerPath.empty() ? path : std::string(headerPath);
     if (declaration->header->parameters) {
       for (auto parameter : declaration->header->parameters->declarations)
         appendParams(sourceManager, *parameter, info.params);
@@ -1912,6 +1919,98 @@ PackageTypes collectPackageTypes(const MetaHDLModuleSyntax& unit) {
     if (entry.package.empty())
       continue;
     result[entry.package][entry.name] = typeInfoOf(table, i);
+  }
+  return result;
+}
+
+std::vector<IbInterfaceInfo> collectUnitInterfaces(
+    const MetaHDLModuleSyntax& unit, const SourceManager& sourceManager,
+    const std::string& path) {
+  TypeTable table;
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::PackageDeclaration)
+      continue;
+    const auto& package = member->as<ModuleDeclarationSyntax>();
+    if (package.header->name.valueText().empty())
+      continue;
+    addPackageTypes(table, package);
+  }
+
+  // Compilation-unit-scope typedefs from included headers are visible to
+  // interface signal widths (matching collectUnitTypes); typedefs declared by
+  // the root `.mhdl` file itself stay module-local.
+  ResolveScope scope;
+  appendBodyImports(unit.members, scope);
+  const std::string_view rootName(path);
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::TypedefDeclaration)
+      continue;
+    if (hasMissingTokens(*member))
+      continue;
+    const SourceLocation start = member->sourceRange().start();
+    if (!start.valid() ||
+        sourceManager.getRawFileName(start.buffer()) == rootName)
+      continue;
+    auto& declaration = member->as<TypedefDeclarationSyntax>();
+    const std::string name(declaration.name.valueText());
+    if (name.empty())
+      continue;
+    table.add(name, {}, {}, declaration, scope);
+  }
+
+  std::vector<const ModuleDeclarationSyntax*> interfaceDecls;
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::InterfaceDeclaration)
+      continue;
+    const auto& declaration = member->as<ModuleDeclarationSyntax>();
+    if (declaration.header->name.valueText().empty() ||
+        hasMissingTokens(*member))
+      continue;
+    interfaceDecls.push_back(&declaration);
+  }
+  for (const auto* interfaceDecl : interfaceDecls)
+    addModuleTypes(table, *interfaceDecl);
+
+  return collectInterfaceInfos(sourceManager, interfaceDecls, table, path);
+}
+
+std::vector<IbTypeInfo> collectUnitTypes(const MetaHDLModuleSyntax& unit,
+                                         BufferID rootBuffer) {
+  TypeTable table;
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::PackageDeclaration)
+      continue;
+    const auto& package = member->as<ModuleDeclarationSyntax>();
+    if (package.header->name.valueText().empty())
+      continue;
+    addPackageTypes(table, package);
+  }
+
+  // Top-level imports from the included headers are visible to the global
+  // typedefs, matching the compilation-unit scope they are declared in.
+  ResolveScope scope;
+  appendBodyImports(unit.members, scope);
+  for (auto* member : unit.members) {
+    if (!member || member->kind != SyntaxKind::TypedefDeclaration)
+      continue;
+    if (hasMissingTokens(*member))
+      continue;
+    const SourceLocation start = member->sourceRange().start();
+    if (!start.valid() || start.buffer() == rootBuffer)
+      continue;
+    auto& declaration = member->as<TypedefDeclarationSyntax>();
+    const std::string name(declaration.name.valueText());
+    if (name.empty())
+      continue;
+    table.add(name, {}, {}, declaration, scope);
+  }
+
+  std::vector<IbTypeInfo> result;
+  for (size_t i = 0; i < table.size(); ++i) {
+    const TypeEntry& entry = table.entry(i);
+    if (!entry.package.empty())
+      continue;
+    result.push_back(typeInfoOf(table, i));
   }
   return result;
 }

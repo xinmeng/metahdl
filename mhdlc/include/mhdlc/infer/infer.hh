@@ -21,6 +21,10 @@
 #include "slang/syntax/AllSyntax.h"
 #include "slang/text/SourceLocation.h"
 
+namespace slang {
+class SourceManager;
+} // namespace slang
+
 namespace mhdlc::infer {
 
 /// How a signal is driven. W4b2 (Verilog-2001 output) uses it to choose
@@ -291,8 +295,10 @@ private:
 
 /// One interface port inferred for the enclosing module from an interface
 /// connection whose name is not a declared interface instance. The generated
-/// module passes the child's interface (type and modport) upward, exactly like
-/// an undeclared net becomes an input/output port.
+/// module passes the child's interface type upward, exactly like an undeclared
+/// net becomes an input/output port. A bare actual also propagates the child's
+/// formal modport; a connection that selects a modport explicitly keeps the
+/// inferred port unqualified so every connection can name its own selection.
 struct InferredInterfacePortState {
   std::string type;
   std::string modport;
@@ -304,7 +310,38 @@ struct InferredInterfacePortState {
   /// True when an explicit port's modport is not defined by its interface;
   /// the declaration-level diagnostic was already reported.
   bool modportInvalid = false;
+  /// True when an explicit modport actual selection forced this inferred port
+  /// to stay unqualified (no modport), so a later bare actual may connect a
+  /// child with a formal modport without re-adding a port modport.
+  bool modportUnqualified = false;
 };
+
+/// Target of an interface connection actual: a base identifier naming a
+/// scalar interface reference or an array element selection (`bus[i]`), plus
+/// an optional single trailing modport selection (`t.sendmode`,
+/// `bus[i].slave_mp`). Concatenations, deeper member chains, literals and
+/// part-selects are not interface actuals.
+struct InterfaceActual {
+  std::string name;
+  bool element = false;
+  std::vector<const slang::syntax::SelectorSyntax*> selectors;
+  /// Syntactic member candidate after the base (`t.sendmode`). Empty when
+  /// absent. Validity as a modport is checked against the interface
+  /// definition during connection resolution.
+  std::string modport;
+};
+
+/// Parses an interface connection actual, extracting its base name, array
+/// selectors and optional trailing modport candidate. Shared with generate
+/// inference so a generate-local interface instance connected as
+/// `.port(t.modport)` is recognized instead of inferring an unrelated
+/// enclosure port.
+std::optional<InterfaceActual> interfaceActual(
+    const slang::syntax::ExpressionSyntax& expr);
+
+/// True when @a interface defines a modport named @a modport.
+bool interfaceHasModport(const mhdlc::IbInterfaceInfo& interface,
+                         std::string_view modport);
 
 /// Resolves the interface connections of one module instance and tags the
 /// validated ones with @c isInterface / the instance name.
@@ -422,6 +459,9 @@ struct GenerateInferenceContext {
   /// Module-level constant-call evaluator forwarded to instance parameter and
   /// port range folding inside generate scopes.
   ConstantCallEvaluator constantCallEvaluator;
+  /// Optional source manager used to append `(<line>:<column>)` to
+  /// `mhdl::infer.unknown-port` messages resolved inside generate scopes.
+  const slang::SourceManager* sourceManager = nullptr;
   /// Product of the iteration counts of every enclosing constant loop. A
   /// driver inside such a loop reaches an outer net once per iteration, just
   /// like the equivalent unrolled copies would.
@@ -525,6 +565,9 @@ InferredModule inferModule(const slang::syntax::MetaHDLModuleSyntax& unit,
                            const PackageConstants* externalPackages = nullptr,
                            const InferOptions& options = {},
                            const PackageDeclarations* externalPackageDeclarations = nullptr,
-                           const mhdlc::PackageTypes* externalPackageTypes = nullptr);
+                           const mhdlc::PackageTypes* externalPackageTypes = nullptr,
+                           const std::vector<std::string>* externalGlobalDeclarations =
+                               nullptr,
+                           const slang::SourceManager* sourceManager = nullptr);
 
 } // namespace mhdlc::infer

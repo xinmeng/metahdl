@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -45,6 +46,98 @@ void appendPath(std::vector<std::string>& paths, std::set<std::string>& seen,
   const std::string key = pathKey(path);
   if (seen.insert(key).second)
     paths.push_back(path);
+}
+
+/// Splits @a value on `+` and appends every non-empty piece to @a out in order.
+/// An empty value or empty segments (for example `+define+A++B`) are skipped.
+void appendPlusSeparated(const std::string& value, std::vector<std::string>& out) {
+  size_t begin = 0;
+  while (begin <= value.size()) {
+    const size_t plus = value.find('+', begin);
+    const size_t end = plus == std::string::npos ? value.size() : plus;
+    if (end > begin)
+      out.emplace_back(value.substr(begin, end - begin));
+    if (plus == std::string::npos)
+      break;
+    begin = plus + 1;
+  }
+}
+
+/// Maximum nesting level of `-f` response files.
+constexpr int kMaxFileListDepth = 32;
+
+void expandFileListTokens(const std::vector<std::string>& tokens, int depth,
+                          std::set<std::string>& active,
+                          std::vector<std::string>& fileLists,
+                          std::vector<std::string>& expanded);
+
+/// Reads the `-f` response file at @a path and appends its expanded tokens to
+/// @a expanded. Each line is stripped of its trailing CR and of any `//`
+/// comment; blank lines and legacy `#` line-leading comments are skipped. The
+/// remaining whitespace-separated tokens are command-line arguments and may
+/// themselves contain nested `-f` references.
+void expandFileList(const std::string& path, int depth, std::set<std::string>& active,
+                    std::vector<std::string>& fileLists,
+                    std::vector<std::string>& expanded) {
+  if (depth > kMaxFileListDepth)
+    throw UsageError("file list nesting too deep for '" + path + "'");
+  const std::string key = pathKey(path);
+  if (!active.insert(key).second)
+    throw UsageError("recursive file list '" + path + "'");
+
+  std::error_code ec;
+  if (fs::is_directory(path, ec)) {
+    active.erase(key);
+    throw UsageError("cannot open file list '" + path + "'");
+  }
+
+  std::ifstream list(path);
+  if (!list) {
+    active.erase(key);
+    throw UsageError("cannot open file list '" + path + "'");
+  }
+
+  std::vector<std::string> tokens;
+  std::string line;
+  while (std::getline(list, line)) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    const size_t comment = line.find("//");
+    if (comment != std::string::npos)
+      line.erase(comment);
+    const size_t first = line.find_first_not_of(" \t\r\n\v\f");
+    if (first == std::string::npos || line[first] == '#')
+      continue;
+    std::istringstream stream(line);
+    std::string token;
+    while (stream >> token)
+      tokens.push_back(token);
+  }
+  if (list.bad()) {
+    active.erase(key);
+    throw UsageError("cannot open file list '" + path + "'");
+  }
+
+  expandFileListTokens(tokens, depth, active, fileLists, expanded);
+  active.erase(key);
+}
+
+void expandFileListTokens(const std::vector<std::string>& tokens, int depth,
+                          std::set<std::string>& active,
+                          std::vector<std::string>& fileLists,
+                          std::vector<std::string>& expanded) {
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    if (tokens[i] != "-f") {
+      expanded.push_back(tokens[i]);
+      continue;
+    }
+    if (i + 1 >= tokens.size() ||
+        (!tokens[i + 1].empty() && tokens[i + 1][0] == '-'))
+      throw UsageError("no value provided to -f");
+    const std::string path = tokens[++i];
+    fileLists.push_back(path);
+    expandFileList(path, depth + 1, active, fileLists, expanded);
+  }
 }
 
 /// Appends @a base and every directory below it, sorted for determinism.
@@ -118,18 +211,32 @@ subcommands:
              Dispatch to the slang_mhdlc_py Python package (new in mhdlc).
 options:
   -I         Specify single MetaHDL search path.
+  +incdir+DIR[+...]
+             VCS-style include search path(s); equivalent to -I. May be repeated
+             and may list several directories separated by `+'.
   -mb        Specify MetaHDL Base directory, all subdirectories are searched.
   -ib        Specify IP Base directory, all subdirectories are searched.
+  -y DIR     Add a single SV search directory (not recursive); only direct .v/.sv files are searched; not an include path.
   -D         Define macro as used in VCS or GCC.
+  +define+NAME[=VALUE][+...]
+             VCS-style macro definition(s); equivalent to -D. May be repeated
+             and may list several macros separated by `+'. A `+' inside a value
+             cannot be expressed.
   -C         Copy V/SV codes touched by compiler into output directory.
   -CL        Output `line directives linking generated .v/.sv to .mhdl source.
   -E         Preserve macro after preprocessing.
   -F         Fast dependency resolving, first found file win.
   -L         Do NOT output `line directives (overrides -CL).
-  -f         Specify a list of files to be processed.
+  -f         Read additional command-line arguments from a file (may be repeated).
+             The file may contain options and input files, separated by spaces,
+             tabs or newlines. `//' starts a comment to the end of a line (whole
+             line or inline); legacy lines whose first non-blank character is `#'
+             are ignored.
   -o         Specify output base directory.
              METAHDL_OUTPUT_PATH environment variable.
   -lXXX      Output summary of current compilation into log file XXX.
+  --verbose  Print the content that -l writes to its log file to stdout (screen).
+             May be used together with -l or without -l.
   -d <phase> Debug a compiler phase: pp|parse|infer|emit (replaces -dml/-dmp/-dsl/-dsp).
   --python PATH
              Python interpreter used by design-analysis-mode (new in mhdlc).
@@ -210,11 +317,33 @@ Options parseCommandLine(int argc, char** argv) {
   }
 
   Options opt;
+  std::vector<std::string> commandLine;
+  commandLine.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0);
+  for (int i = 1; i < argc; ++i)
+    commandLine.emplace_back(argv[i]);
+
+  // Expand `-f` response files in command-line order before parsing.
+  std::vector<std::string> expandedArgs;
+  std::set<std::string> activeLists;
+  expandFileListTokens(commandLine, /* depth */ 0, activeLists, opt.fileLists,
+                       expandedArgs);
+
+  std::vector<char*> expandedArgv;
+  expandedArgv.reserve(expandedArgs.size() + (argc > 0 ? 1 : 0));
+  if (argc > 0)
+    expandedArgv.push_back(argv[0]);
+  for (auto& arg : expandedArgs)
+    expandedArgv.push_back(arg.data());
+  argc = static_cast<int>(expandedArgv.size());
+  argv = expandedArgv.data();
+
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
 
     if (arg == "-I")
       opt.includePaths.push_back(requireValue(argc, argv, i, arg));
+    else if (startsWith(arg, "+incdir+"))
+      appendPlusSeparated(arg.substr(std::strlen("+incdir+")), opt.includePaths);
     else if (arg == "-C")
       opt.copySources = true;
     else if (arg == "-CL")
@@ -225,12 +354,14 @@ Options parseCommandLine(int argc, char** argv) {
       opt.logFile = requireValue(argc, argv, i, arg);
     else if (startsWith(arg, "-l"))
       opt.logFile = arg.substr(2);
-    else if (arg == "-f")
-      opt.fileLists.push_back(requireValue(argc, argv, i, arg));
+    else if (arg == "--verbose")
+      opt.verbose = true;
     else if (arg == "-D")
       opt.defines.push_back(requireValue(argc, argv, i, arg));
     else if (startsWith(arg, "-D"))
       opt.defines.push_back(arg.substr(2));
+    else if (startsWith(arg, "+define+"))
+      appendPlusSeparated(arg.substr(std::strlen("+define+")), opt.defines);
     else if (arg == "-E")
       opt.preserveIfdef = true;
     else if (arg == "-L")
@@ -254,6 +385,8 @@ Options parseCommandLine(int argc, char** argv) {
     }
     else if (arg == "-ib")
       opt.ipBases.push_back(requireValue(argc, argv, i, arg));
+    else if (arg == "-y")
+      opt.svSearchPaths.push_back(requireValue(argc, argv, i, arg));
     else if (arg == "--no-sanity-check")
       opt.noSanityCheck.push_back(requireValue(argc, argv, i, arg));
     else if (arg == "-h")

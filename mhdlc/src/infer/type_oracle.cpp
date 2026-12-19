@@ -313,17 +313,22 @@ OracleResult TypeOracle::query(std::string_view moduleBody,
       text += '\n';
   }
   text += "module __mhdlc_oracle;\n";
-  text += moduleBody;
-  if (!moduleBody.empty() && text.back() != '\n')
-    text += '\n';
 
   std::vector<TentativeDecl> sorted = tentative;
   std::sort(sorted.begin(), sorted.end(),
             [](const TentativeDecl& lhs, const TentativeDecl& rhs) {
               return lhs.name < rhs.name;
             });
+  // Module-scope declarations come before the body so a module signal always
+  // shadows a compilation-unit (preamble) function or typedef of the same
+  // name. Slang resolves a variable declared after its use by checking the
+  // parent scope first when use-before-declare is allowed, which would
+  // otherwise pick the preamble declaration.
   for (const auto& decl : sorted)
     text += tentativeText(decl);
+  text += moduleBody;
+  if (!moduleBody.empty() && text.back() != '\n')
+    text += '\n';
   text += "endmodule\n";
 
   std::vector<std::string> names;

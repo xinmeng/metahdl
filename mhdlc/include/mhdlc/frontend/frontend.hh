@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -16,6 +17,16 @@
 #include "slang/util/BumpAllocator.h"
 
 namespace mhdlc {
+
+/// One paired `protect ... `endprotect block found in a MetaHDL source file.
+/// The block is passed through verbatim like `rawcode`; the locations are
+/// 1-based for the `-l` / `--verbose` info log.
+struct ProtectBlockInfo {
+  int startLine = 0;
+  int startColumn = 0;
+  int endLine = 0;
+  int endColumn = 0;
+};
 
 class ParsedMetaHDLFile;
 
@@ -127,6 +138,10 @@ public:
   /// order (a parent include precedes the includes written in its file).
   const std::vector<IncludeEvent>& includes() const { return includes_; }
 
+  /// Paired `protect ... `endprotect blocks that were passed through
+  /// verbatim, in source order.
+  const std::vector<ProtectBlockInfo>& protectBlocks() const { return protectBlocks_; }
+
 private:
   friend class MetaHDLCompileSession;
   ParsedMetaHDLFile(std::string path, std::string text,
@@ -145,6 +160,7 @@ private:
   bool hasPostppText_ = false;
   slang::SourceBuffer rootBuffer_;
   std::vector<IncludeEvent> includes_;
+  std::vector<ProtectBlockInfo> protectBlocks_;
   const slang::syntax::CompilationUnitSyntax* unit_ = nullptr;
   const slang::syntax::MetaHDLModuleSyntax* module_ = nullptr;
 };
@@ -153,11 +169,18 @@ private:
 std::string formatSourceLocation(const slang::SourceManager& sourceManager,
                                  slang::SourceLocation location);
 
+/// Called for each diagnostic actually printed, with true for error/fatal and
+/// false for warning. Ignored and note diagnostics are not reported.
+using SlangDiagnosticCallback =
+    std::function<void(bool isError, std::string_view code)>;
+
 /// Renders parser / preprocessor diagnostics to @a out. The message text comes
 /// from slang's DiagnosticEngine; locations are formatted with
 /// formatSourceLocation so every line starts with a clickable position.
+/// @a onPrinted, when set, is called for every printed error/fatal/warning.
 void printSlangDiagnostics(const slang::SourceManager& sourceManager,
-                           const slang::Diagnostics& diagnostics);
+                           const slang::Diagnostics& diagnostics,
+                           const SlangDiagnosticCallback& onPrinted = {});
 
 /// Writes a severity label ("error", "warning", "note", "fatal") to the
 /// screen (stdout).

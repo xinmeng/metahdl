@@ -57,22 +57,6 @@ std::string typeStateText(const TypeState& state) {
   return "logic";
 }
 
-/// Name an interface connection points at before resolution: the explicit
-/// simple identifier or the default port name. Other expressions are left to
-/// resolveInterfaceConnections' own validation.
-std::optional<std::string> interfaceConnectionName(
-    const InstanceConnection& connection) {
-  if (!connection.expr) {
-    if (connection.portName.empty())
-      return std::nullopt;
-    return connection.portName;
-  }
-  const ExpressionSyntax& expr = *connection.expr;
-  if (expr.kind != SyntaxKind::IdentifierName)
-    return std::nullopt;
-  return std::string(expr.as<IdentifierNameSyntax>().identifier.valueText());
-}
-
 std::vector<std::string> locationList(
     const std::vector<slang::SourceLocation>& locations) {
   std::vector<std::string> result;
@@ -1206,7 +1190,7 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   const size_t constraintBegin = context.constraints.size();
 
   std::vector<ResolvedInstance> resolved =
-      resolveInstances(local, context.db, context.diagnostics);
+      resolveInstances(local, context.db, context.diagnostics, context.sourceManager);
 
   std::vector<ParamEnv> instanceEnvs;
   instanceEnvs.reserve(resolved.size());
@@ -1229,23 +1213,52 @@ void inferScope(ModuleIR& module, GenerateNodeIR& node,
   // owns that diagnostic), so only module instances with interface ports reach
   // this call. A connection to such a block-local declaration must not invent an
   // unrelated enclosure port.
-  std::set<std::string> localInterfaceInstances;
+  std::map<std::string, std::string> localInterfaceInstances;
   for (const ResolvedInstance& instance : resolved) {
     if (!instance.instance || instance.interface ||
         instance.instance->instanceName.empty())
       continue;
-    if (context.db.findInterface(instance.instance->moduleName) != nullptr)
-      localInterfaceInstances.insert(instance.instance->instanceName);
+    if (context.db.findInterface(instance.instance->moduleName) != nullptr) {
+      localInterfaceInstances.emplace(instance.instance->instanceName,
+                                      instance.instance->moduleName);
+    }
   }
   const auto usesLocalInterface = [&](const ResolvedInstance& instance) {
+    bool usesLocal = false;
     for (const InstanceConnection& connection : instance.connections) {
       if (connection.direction != mhdlc::PortDir::Interface)
         continue;
-      const std::optional<std::string> name = interfaceConnectionName(connection);
-      if (name && localInterfaceInstances.contains(*name))
-        return true;
+      std::string name;
+      std::string modport;
+      if (!connection.expr) {
+        if (connection.portName.empty())
+          continue;
+        name = connection.portName;
+      }
+      else {
+        const std::optional<InterfaceActual> actual =
+            interfaceActual(*connection.expr);
+        if (!actual)
+          // Unparseable actuals must reach resolveInterfaceConnections so the
+          // D2 diagnostic is still reported.
+          return false;
+        name = actual->name;
+        modport = actual->modport;
+      }
+      const auto local = localInterfaceInstances.find(name);
+      if (local == localInterfaceInstances.end())
+        continue;
+      if (!modport.empty()) {
+        const mhdlc::IbInterfaceInfo* definition =
+            context.db.findInterface(local->second);
+        if (!definition || !interfaceHasModport(*definition, modport))
+          // Not a defined modport of the local interface type: let resolution
+          // report the compound actual instead of emitting invalid SV.
+          return false;
+      }
+      usesLocal = true;
     }
-    return false;
+    return usesLocal;
   };
   // Index evaluator for interface array element bounds. A loop is inferred
   // once with a symbolic genvar but its constant iterations are known, so each
