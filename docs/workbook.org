@@ -852,6 +852,40 @@ AnnotateMacros = 1 << 5
    scripts-harness/analysis-regression/并行子集/各 suite 通过；controller
    最终全量 ctest `-E '^dwc-x16-strip$' --output-on-failure` 47/47 通过
    （303.73 s，rc 0）。）
+10. [ ] tests 报告与 mhdlc `--verbose` 增强（2026-12-19 用户需求）：
+    1) 检查 `tests/slang-mhdlc/{parameter,preprocessor,realproj,syntax}` 与
+       `source/` 是否仍有重复内容；重复的删除，仅剩脚本/C++ 单测/helper 等
+       非重复内容保留（已核查当前无内容重复，保留全部脚本与单测源）。
+    2) `report.html` 所有链接点击在新标签页打开（`target="_blank"` +
+       `rel="noopener noreferrer"`）。
+    3) 打开 mhdl/sv 文件时浏览器中带语法高亮，但不得生成额外 HTML 文件
+       （不再生成 `run_test.log.html`；把 source/sv/log 内容内嵌进
+       `report.html`，用内联 JS 查看器+轻量语法高亮，按 `report.html#view=...`
+       在新标签页显示；点击结果跳到内嵌日志对应行）。
+    4) `mhdlc` 增加 `--verbose` 选项：把 `-l` 写入 log 文件的内容原样打印到
+       屏幕（stdout），与 `-l` 可同时使用；测试套件正常编译带 `--verbose`
+       使 `-l` log 进入屏幕/run_test.log，`report.html` 需包含该 log 内容
+       （内嵌日志查看器 + `mhdlc -l` log 展示区）。需补定向测试、独立
+       Review、用户手册同步（org/tex/pdf）与 workbook 记录。
+11. [ ] `mhdl::infer.unknown-port` 报错补充端口在 mhdl 源文件中的位置
+    （`(<line>:<column>)`），例如
+    `... error: module 'perseus1_ptwrp_stub' has no port 'dft_dummy_in' (149:4) [mhdl::infer.unknown-port]`
+    （2026-12-19 用户需求）。`resolveInstances` 当前只有 `SourceLocation`；
+    需把 `SourceManager*` 传入（`inferModule` 可选参数由 driver 传
+    `parsed->sourceManager()`，generate 上下文转发；direct unit callers
+    默认 null 时行为不变/无法计算时回退），在 unknown-port 消息末尾在
+    location 有效时追加 ` (<line>:<column>)`；补定向测试与 e2e/CLI 验证，
+    确保现有测试/断言与 manifest 校验不破坏；若用户可见诊断消息变化按
+    AGENTS 同步用户手册（org/tex/pdf）与 workbook。
+12. [ ] `mhdlc` 编译结束时在屏幕打印本次编译的 Error/Warning 汇总表
+    （`severity | code | count`，按 error 优先、同 severity count 降序、
+    code 升序，类似 report.html 诊断表），并把原
+    `Fatal: Too many errors (M > N)` 放在表格之后（2026-12-19 用户需求，
+    附 report 表格截图示例）。需统计本次 invocation 实际打印的所有
+    error/warning 诊断（driver/control/slang parser/infer/lower；note 不列，
+    无 code 归 uncoded；仅当存在至少一条 error/warning 时打印表格以免污染
+    干净编译输出）；补定向测试与 e2e 适配、更新用户手册（org/tex/pdf）、
+    workbook 记录与独立 Review。
 
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
