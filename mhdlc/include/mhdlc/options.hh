@@ -14,7 +14,7 @@ enum class IncludeMode { Inline, Preserve };
 
 struct Options {
   std::vector<std::string> files;
-  std::vector<std::string> fileLists;    // -f
+  std::vector<std::string> fileLists;    // -f response files encountered, including nested
   std::vector<std::string> includePaths; // -I
   std::vector<std::string> ipBases;      // -ib
   std::string mhdlBase;                  // -mb

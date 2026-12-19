@@ -1076,6 +1076,54 @@ AnnotateMacros = 1 << 5
     （含 Review Low7 句子修复）与 CRLF/ifdef/include 说明（最终 121 页）。
     Review M2/Low3/4/8/9 已修复，最终 Approved。
 
+17. [X] 调整 `-f` 命令行参数处理（2026-12-19 用户需求）：
+    1) `-f` 可在命令行出现多次，每个 `-f` 后的文件逐个（按命令行出现顺序）
+       处理并展开；
+    2) `-f` 文件内容作为 mhdlc 的命令行参数解析（可含选项与输入文件），
+       以空格或换行分隔；
+    3) 文件内 `//` 后内容为注释（支持行内 `//`：前半行有效，后半行注释）；
+       保留空行与 legacy `#` 行首注释；支持嵌套 `-f`（检测递归/不可读错误）；
+    需更新 usage/用户手册（org/tex/pdf）、补定向测试（options/e2e/driver）、
+    workbook 与独立 Review。
+    已完成（2026-12-19）：计划 `docs/plans/2026-12-19-file-list-cli-args.md`，
+    报告 `/tmp/mhdlc-sdd/filelist-cli/task-1-report.md`、`task-2-tests.md`、
+    `task-docs.md`。`options.cpp` `parseCommandLine` 在解析前递归展开 `-f`：
+    可多次出现并按命令行顺序原位展开；文件内容作为 mhdlc 命令行参数按空白/
+    换行分词（选项与输入文件均可）；支持 `//` 整行与行内注释（前半行有效，
+    首个字面 `//` 截断）、空行与 legacy `#` 行首注释（含前导空白）、CRLF；
+    支持嵌套 `-f`（深度上限 32、`weakly_canonical` 循环检测、不可读/目录/
+    symlink 目录/读失败/缺值均报用法错误 rc2，消息为 `cannot open file list
+    '<path>'` / `recursive file list '<path>'` / `file list nesting too deep
+    for '<path>'` / `no value provided to -f`）；tokens 相对 cwd 解析。
+    `Options::fileLists` 记录 encountered 路径（命令行+嵌套，pre-order）；
+    driver 删除旧 `expandFileLists` 直接使用 `opt_.files`；design-analysis-mode
+    的 `-f` 仍原样透传 Python。已知边界：无引号、空白分词、`//` 字面截断、
+    相对 cwd。usage 与用户手册（Compiler Mode/Usage/Known Limitations/
+    design-analysis-mode 说明）更新，PDF 122 页（后续 VCS 文档 123 页）。
+    测试扩展 `options_test`、`e2e_compile`、`e2e-basic`、`driver`。Review 发现
+    `-f <directory>` 被静默接受的 Low 已修复（`fs::is_directory` 覆盖
+    symlink 目录、`list.bad()` 读失败均报 `cannot open file list`）并补
+    `[options][file-list]` 测试。
+18. [X] 支持 VCS 风格命令行参数（2026-12-19 用户需求）：
+    1) `+define+` 定义宏，可多个（支持 `+define+A=1+B=2` 与多次出现，等价 -D）；
+    2) `+incdir+` 增加 include path，可多个（支持 `+incdir+d1+d2` 与多次出现，等价 -I）；
+    3) `-y <dir>` 作为 `-ib` 的别名，用于增加 SV search path（可多个/多次）；
+    需更新 usage、用户手册（org/tex/pdf）、options/e2e 测试、workbook 与
+    独立 Review。
+    已完成（2026-12-19）：计划 `docs/plans/2026-12-19-vcs-plus-options.md`，
+    报告 `/tmp/mhdlc-sdd/vcs-options/task-1-report.md`、`task-2-tests.md`、
+    `task-docs.md`、`task-fix.md`、`task-fix-tests.md`、`review.md`。
+    `options.cpp` 在未知选项回退前支持：`+define+NAME[=VALUE][+...]`（多次/
+    `+` 分隔/空片段静默跳过/等价 `-D` 保持命令行顺序/值不含 `+`）、
+    `+incdir+DIR[+...]`（多次/`+` 分隔/空片段跳过/等价 `-I` 保持顺序/路径
+    不含 `+`）、`-y DIR` 为 `-ib` 别名（同 `requireValue`/可多次与 `-ib`
+    混用/缺值 rc2 `no value provided to -y`）；三项在 `-f` 响应文件内生效，
+    design-analysis-mode 原样透传。usage 与用户手册更新（Compiler Usage
+    选项表/说明/示例、Known Limitations 新增 VCS-style Options，PDF 123 页）。
+    测试：`options_test` 6 用例、`e2e_compile` 4 用例（`[vcs-options]`）、
+    `e2e-basic` 与 `driver` 各 2 场景（含 Verilator lint）。Review 仅 1 个
+    Low 已修复（`-f` 目录检测，同 item 17）；无其它 findings。
+
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
 前端、推断、Lowering、测试/文档四路独立 Review 的结论。先记录待办，
@@ -7037,3 +7085,45 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
   影响后续终止行识别；generate 透传分支内 rawcode 标记透传属既有行为；块内
   CRLF 原样保留而块外生成 SV 由 lowerer 统一 LF；剩余 SV 操作符未入最长
   匹配表仅影响诊断文本保真度。
+
+* 开发记录（2026-12-19）：-f 响应文件命令行参数展开与 VCS 风格选项
+
+- 范围与报告：待办 item 17（`-f` 响应文件命令行参数展开，计划
+  `docs/plans/2026-12-19-file-list-cli-args.md`）与 item 18（VCS 风格
+  `+define+`/`+incdir+`/`-y`，计划 `docs/plans/2026-12-19-vcs-plus-options.md`），
+  2026-12-19 用户需求。实现/测试/文档/修复/评审报告
+  `/tmp/mhdlc-sdd/filelist-cli/{task-1-report.md,task-2-tests.md,task-docs.md}`、
+  `/tmp/mhdlc-sdd/vcs-options/{task-1-report.md,task-2-tests.md,task-docs.md,task-fix.md,task-fix-tests.md,review.md}`。
+  主 worktree 既有未提交改动与 tests 仓库改动保留；未 commit。
+- item 17（`-f` 展开）：`options.cpp` `parseCommandLine` 在解析前递归展开
+  `-f`：可多次出现并按命令行顺序原位展开；文件内容作为 mhdlc 命令行参数按
+  空白/换行分词（选项与输入文件均可）；`//` 整行/行内注释（前半行有效）、
+  空行、legacy `#` 行首（含前导空白）跳过、支持 CRLF；支持嵌套 `-f`
+  （深度上限 32、canonical cycle 检测；不可读/目录/symlink 目录/读失败/缺值
+  均 rc2 并报告 `cannot open file list '<path>'`、`recursive file list
+  '<path>'`、`file list nesting too deep for '<path>'`、`no value provided
+  to -f`）；tokens 相对 cwd。`Options::fileLists` 记录 encountered 路径
+  （命令行+嵌套）；driver 删除旧 `expandFileLists` 直接使用 `opt_.files`；
+  design-analysis-mode 的 `-f` 仍透传 Python。边界：无引号、空白分词、
+  `//` 字面截断。usage/用户手册更新（PDF 122 页，后续 VCS 文档 123 页）。
+- item 18（VCS 选项）：`options.cpp` 在未知选项前支持 `+define+NAME[=VALUE][+...]`
+  （多次/`+` 分隔/空片段跳过/等价 `-D` 顺序/值不含 `+`）、`+incdir+DIR[+...]`
+  （多次/`+` 分隔/空片段跳过/等价 `-I` 顺序/路径不含 `+`）、`-y DIR` 为 `-ib`
+  别名（`requireValue`/多次混用/缺值 rc2 `no value provided to -y`）；响应
+  文件 `-f` 内生效；design-analysis-mode 透传。usage/用户手册更新（选项表、
+  说明、示例、Known Limitations，PDF 123 页）。
+- 测试：`options_test`（`[options][file-list]` 含目录/symlink 修复回归；
+  VCS 6 用例）、`e2e_compile`（file-list 端到端与 `[vcs-options]` 4 用例）、
+  `e2e-basic`/`driver` 各 2 场景（含 Verilator lint）；共 4 个测试文件改动
+  （options_test/e2e_compile/e2e-basic/driver），由 controller 提交。
+- Review 与修复：独立 Review 仅发现 1 个 Low：`-f <directory>` 在 POSIX 下
+  被 `std::ifstream` 静默当作空响应文件接受；已在 `expandFileList` 用
+  `fs::is_directory`（覆盖 symlink 目录）与 `list.bad()` 检测并报
+  `cannot open file list '<path>'`（rc2），补 `[options][file-list]` 测试；
+  scoped re-review 无其它 findings。
+- 验证数据：`cmake --build build -j8` 无告警；`mhdlc_tests` 966 用例/12989
+  断言通过；`test_scripts.sh` 29 组通过；最终全量
+  `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure` 47/47
+  通过（322.20 s；首次全量 e2e-basic `screen_tty` 偶发失败，单独重复 5 次及
+  组合运行通过后全量重跑通过）；手册 org/tex/pdf 同步 123 页且 PDF `cmp`
+  一致；未跑全量 `dwc-x16-strip`；`git diff --check` 干净。

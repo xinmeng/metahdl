@@ -1834,10 +1834,11 @@ supported and report ~UnknownDirective~.  MetaHDL adds integer variables,
 A macro is defined with ~`define~ and used as ~`name~; function-like
 macros take arguments in the SystemVerilog form.  ~`undef~ removes one
 macro, ~`undefineall~ removes every macro, and ~`include~ searches the
-include path: the ~-I~ directories in command-line order, then the
-~-mb~ and ~-ib~ trees with all their subdirectories, then the
-directories listed in ~METAHDL_SEARCH_PATH~.  Macros may also be
-defined from the command line with ~-D~.  In generated code a
+include path: the ~-I~ and ~+incdir+~ directories in command-line
+order, then the ~-mb~ and ~-ib~ / ~-y~ trees with all their
+subdirectories, then the directories listed in ~METAHDL_SEARCH_PATH~.
+Macros may also be defined from the command line with ~-D~ or
+~+define+~.  In generated code a
 remaining expansion can be annotated with the original call (see
 Section [[#sec:compiler-usage][Compiler Usage]]): ~--annotate-macro 1~
 enables the annotation for the whole compilation, and the
@@ -2313,17 +2314,72 @@ The compiler mode command line is:
 mhdlc [options] file [file ...]
 #+end_example
 
-At least one input file or file list must be given, and ~-mb~ must be
-specified exactly once.  File names may be given directly or listed in
-a file passed with ~-f~; listed files are one per line, and blank
-lines and lines starting with ~#~ are ignored.  Inputs ending in
-~.mhdl~ are compiled; inputs ending in ~.v~ or ~.sv~ are parsed as IP
-and are available for instantiation.  Any other extension is an
-error.
+At least one input file must be given, directly or through a ~-f~
+response file, and ~-mb~ must be specified exactly once.  Inputs
+ending in ~.mhdl~ are compiled; inputs ending in ~.v~ or ~.sv~ are
+parsed as IP and are available for instantiation.  Any other extension
+is an error.
+
+Options and input files may also be read from response files passed
+with ~-f~.  The ~-f~ option may be repeated; each file is expanded in
+command-line order at the position where its option appears.  The
+contents of a response file are parsed as additional ~mhdlc~
+command-line arguments, so it may contain both options and input
+files.  Tokens are separated by spaces, tabs or newlines, and an
+option and its value are separate tokens (they may even be split across
+lines).  There is no quoting or escaping: a single token cannot contain
+whitespace.
+
+Inside a response file, ~//~ starts a comment to the end of the line,
+either on a line of its own or after valid text on the same line (the
+text before ~//~ is kept).  Blank lines and legacy ~#~ comment lines
+whose first non-blank character is ~#~ are ignored; a ~#~ inside a
+token is ordinary text.  Windows CRLF line endings are accepted.  A
+line may contain several tokens, so the old format of one path per
+line remains valid for single-token lines.  Response files may nest
+further ~-f~ options; nested files are expanded in place in the same
+order.
+
+Input paths and nested ~-f~ paths are resolved relative to the process
+current working directory, not relative to the directory containing
+the response file.  ~//~ is stripped at its first literal occurrence on
+each line, so a token containing ~//~ (for example a path) is
+truncated there.  An unreadable response file, a cyclic or too deeply
+nested ~-f~ reference (more than 32 levels), and a ~-f~ with no value
+are command-line usage errors: the compiler prints ~mhdlc: <message>~
+and exits with status 2 without starting compilation.  The messages
+are ~cannot open file list '<path>'~, ~recursive file list '<path>'~,
+~file list nesting too deep for '<path>'~ and
+~no value provided to -f~.
+
+Response-file expansion applies to compiler mode only.  In
+~design-analysis-mode~, ~-f~ arguments are passed through to the Python
+package unchanged and are not expanded by ~mhdlc~ (see [[#sec:design-analysis-mode][Design Analysis Mode]]).
+
+#+caption: Response file contents with options, comments and nested -f
+#+begin_example
+--- defs.lst ---
+-D WIDTH=8
+-I include               // inline comment: text before // is kept
+
+--- rtl.lst ---
+-mb rtl -o build         // options are accepted in the file
+-f more.lst              // nested response file
+rtl/top.mhdl rtl/child.mhdl
+# legacy # comment line and blank lines are ignored
+
+--- more.lst ---
+-D MODE=2
+#+end_example
+
+#+begin_example
+mhdlc -f defs.lst -f rtl.lst
+#+end_example
 
 All input files of one invocation share a single preprocessing
-session, processed in command-line (and file-list) order: macros
-created with `` `define `` and MetaHDL variables created with
+session, processed in command-line (including expanded response-file)
+order: macros created with `` `define `` and MetaHDL variables created
+with
 `` `let `` in an earlier file remain visible in later files, exactly
 as with the legacy compiler, until redefined or removed with
 `` `undef ``.  A common definitions file can therefore be listed once
@@ -2439,7 +2495,8 @@ mhdlc compile Fail: total error (1), total warning (0).
 #+end_example
 
 Command-line usage errors (unknown options, missing or invalid search
-directories, an unreadable file list) print ~mhdlc: <message>~ and exit
+directories, an unreadable, recursive or too deeply nested file list, a
+missing ~-f~ value) print ~mhdlc: <message>~ and exit
 with status 2 without a summary table or verdict line.  ~mhdlc: cannot
 open log file '<file>'~ is likewise printed directly and not summarized;
 the compilation continues and prints its normal verdict line.
@@ -2472,10 +2529,13 @@ The recognized options are listed below.  Options are case sensitive;
 | Option               | Argument    | Description                                                                      |
 |----------------------+-------------+----------------------------------------------------------------------------------|
 | ~-I~                 | directory   | Add one MetaHDL/SystemVerilog include search path.                                |
+| ~+incdir+~           | dir[+dir...]| Add one or more MetaHDL/SystemVerilog include search paths, separated by ~+~; equivalent to repeated ~-I~. May be repeated. |
 | ~-mb~               | directory   | MetaHDL base directory; all subdirectories are searched. May be given only once.  |
 | ~-ib~               | directory   | IP base directory; all subdirectories are searched. May be repeated.              |
+| ~-y~                 | directory   | Alias for ~-ib~: IP base directory; all subdirectories are searched. May be repeated. |
 | ~-D~                 | name[=value]| Define a preprocessor macro, as in GCC or VCS. Can be repeated.                   |
-| ~-f~                 | file        | Read additional input paths from a file list.                                     |
+| ~+define+~           | name[=value][+...] | Define one or more preprocessor macros, separated by ~+~; equivalent to repeated ~-D~. May be repeated. |
+| ~-f~                 | file        | Read additional command-line arguments (options and input files) from a response file; may be repeated and nested. Tokens are separated by whitespace or newlines; ~//~ starts a comment to end of line (whole line or inline); blank lines and legacy ~#~ lines are ignored. |
 | ~-o~                 | directory   | Output base directory (default: current directory).                              |
 | ~-l~                 | file        | Append a line for each loaded or compiled module (resolved source, port and parameter counts), each instantiation (location, module or interface, parameter overrides), and each preserved ~`protect~ block to a log file. |
 | ~--verbose~          |             | Print the content that ~-l~ writes to its log file to the screen (standard output) as well; may be used with ~-l~ or alone. |
@@ -2502,6 +2562,26 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--version~          |             | Print the compiler version, e.g. ~version 2.0 (slang 11.0.0)~.                     |
 | ~-h~                 |             | Print the usage message.                                                          |
 |----------------------+-------------+----------------------------------------------------------------------------------|
+
+The VCS-style options ~+incdir+~, ~+define+~ and ~-y~ are equivalents
+of ~-I~, ~-D~ and ~-ib~.  ~+incdir+DIR~ appends a directory to the
+include search path, ~+define+NAME~ or ~+define+NAME=VALUE~ defines a
+preprocessor macro, and ~-y DIR~ adds an IP base directory.  Each may
+be repeated and may be freely mixed with its ~-I~ / ~-D~ / ~-ib~
+counterpart, preserving command-line order.  The argument of ~+incdir+~
+or ~+define+~ may list several values separated by ~+~:
+~+incdir+inc1+inc2~ is equivalent to ~-I inc1 -I inc2~, and
+~+define+WIDTH=8+BAR~ is equivalent to ~-D WIDTH=8 -D BAR~ (as with
+~-D~, the attached form ~-DNAME[=VALUE]~ is also accepted).  Empty
+segments, including a bare ~+incdir+~ or ~+define+~, a leading or
+trailing ~+~, or repeated ~++~, are ignored without error.  Because
+~+~ is always a separator, a directory path or macro value that
+itself contains ~+~ cannot be expressed with ~+incdir+~ or
+~+define+~; use ~-I~ or ~-D~ instead.  ~-y~ accepts its directory as
+a separate argument (~-y DIR~, not ~-yDIR~); a missing value or a
+following argument starting with ~-~ is a usage error:
+~mhdlc: no value provided to -y~, exit status 2.  All of these options
+may appear in ~-f~ response files like any other argument.
 
 The log file name may be attached to the option (~-lcompile.log~) or
 passed as the next argument.  The log contains three kinds of lines.
@@ -2557,9 +2637,9 @@ given with ~-l~ cannot be opened, the compiler reports
 ~mhdlc: cannot open log file '<file>'~ and, with ~--verbose~, still
 prints the log lines on screen.  The
 preprocessor include path is built in a
-fixed order: the ~-I~
-directories in command-line order, then the ~-mb~ tree and every ~-ib~
-tree with all their subdirectories (sorted), then the directories in
+fixed order: the ~-I~ and ~+incdir+~ directories in command-line
+order, then the ~-mb~ tree and every ~-ib~ / ~-y~ tree with all their
+subdirectories (sorted), then the directories in
 the ~METAHDL_SEARCH_PATH~ environment variable (space separated).
 Invalid directories in that variable produce a warning and are
 skipped.  The ~-env~ option displays the environment variables that
@@ -2614,6 +2694,17 @@ mhdlc -mb rtl -o build rtl/top.mhdl
 # Compile a whole file list with IP libraries and macros
 mhdlc -mb rtl -ib ip -I include -D FPGA -o build -f files.lst
 
+# VCS-style +define+, +incdir+ and -y (may also appear inside -f files)
+mhdlc +define+WIDTH=8+BAR +incdir+inc1+inc2 -y ipdir -mb rtl -o build top.mhdl
+
+# Expand several response files in command-line order (may be nested)
+mhdlc -f defs.lst -f files.lst
+
+# Response files hold whitespace-separated options and files; // comments:
+#   files.lst:  -mb rtl -o build   // output directory
+#               rtl/top.mhdl
+mhdlc -f files.lst
+
 # Generate Verilog-2001 with case modifiers removed
 mhdlc -mb rtl -o build -verilog --eliminate-case-modifier rtl/top.mhdl
 
@@ -2665,6 +2756,9 @@ Other diagnostics, such as ~mhdl::infer.unknown-port~, keep their usual
 message text.
 
 ** Design Analysis Mode
+:PROPERTIES:
+:CUSTOM_ID: sec:design-analysis-mode
+:END:
 Design-analysis mode is a launcher for the Python package shipped with
 mhdlc.  The package builds a netlist once and answers repeated
 queries from an interactive shell or an NDJSON server.
@@ -2704,6 +2798,13 @@ arguments are the package's own command line:
 | ~--no-prop-cuts-across-ports~ | Disable propagation cuts across ports.                              |
 | ~--expand-operations~ | Expand operations into primitive nodes.                                     |
 |-------------------+--------------------------------------------------------------------------------|
+
+The launcher does not interpret compiler-mode options: ~-f~ and its
+file list, as well as ~+define+~, ~+incdir+~ and ~-y~, are passed
+through to the Python package unchanged.  Response files therefore
+follow the Python / slang driver's own file-list rules, and VCS-style
+options follow its own argument rules rather than the compiler-mode
+semantics described in [[#sec:compiler-usage][Compiler Usage]].
 
 #+caption: Design-analysis mode examples
 #+begin_src shell -n
@@ -3769,6 +3870,43 @@ The branch stays pass-through, so the generated source still contains
 branch containing ~nonport~ or ~metahdl message~ reports
 ~mhdl::infer.generate-unsupported~ ("MetaHDL '...' is not supported
 inside a generate region at this location").
+
+** File Lists and Response Files
+- Response-file tokens are split on spaces, tabs and newlines with no
+  quoting or escaping mechanism, so a single input path or option value
+  cannot contain whitespace.
+- ~//~ is stripped at its first literal occurrence on each line, even
+  inside a token: a path or value containing ~//~ is truncated there.
+- Input paths and nested ~-f~ paths in a response file are resolved
+  relative to the process current working directory, not relative to
+  the directory containing the response file.
+- Nested ~-f~ expansion is limited to 32 levels.  Deeper nesting
+  reports ~file list nesting too deep for '<path>'~, a cyclic reference
+  reports ~recursive file list '<path>'~, a missing or unreadable file
+  reports ~cannot open file list '<path>'~, and a ~-f~ without a value
+  reports ~no value provided to -f~.  All of these are command-line
+  usage errors: the compiler prints ~mhdlc: <message>~ and exits with
+  status 2.
+- Response-file expansion applies to compiler mode only.  In
+  ~design-analysis-mode~, ~-f~ is passed through to the Python package
+  unchanged and follows that driver's own file-list semantics.
+
+** VCS-style Options
+- The argument of ~+define+~ and ~+incdir+~ is split on every ~+~, so
+  a macro value or include directory containing a literal ~+~ cannot
+  be expressed with these options (use ~-D~ or ~-I~ instead).  For
+  example, ~+define+FOO=a+b~ defines ~FOO=a~ and a separate macro
+  ~b~.
+- Empty ~+define+~ / ~+incdir+~ arguments and empty segments (a
+  leading, trailing or repeated ~+~) are ignored silently without a
+  usage error.
+- ~-y~ is only an alias for ~-ib~ and accepts a separate directory
+  argument (~-y DIR~), not an attached ~-yDIR~ form.  A missing value
+  or a following argument starting with ~-~ reports
+  ~mhdlc: no value provided to -y~ and exits with status 2.
+- These options are recognized in compiler mode only.  In
+  ~design-analysis-mode~ they are passed through to the Python package
+  unchanged and are not parsed or validated by the launcher.
 
 ** Predefined Macros and Pragmas
 - The predefined ~SYNTHESIS~, ~SYSTEMVERILOG~ and ~VERILOG_*~ macros

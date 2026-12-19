@@ -246,7 +246,6 @@ public:
 
 private:
   void indexSources();
-  std::vector<std::string> expandFileLists() const;
   std::vector<std::string> resolveInputs(const std::vector<std::string>& rawInputs);
   void indexExplicitSources(const std::vector<std::string>& inputs);
 
@@ -365,26 +364,6 @@ void Compiler::indexSources() {
       continue;
     moduleSources_[stemOf(file)].push_back(file);
   }
-}
-
-std::vector<std::string> Compiler::expandFileLists() const {
-  std::vector<std::string> files = opt_.files;
-  for (const auto& listPath : opt_.fileLists) {
-    std::ifstream list(listPath);
-    if (!list)
-      throw UsageError("cannot open file list '" + listPath + "'");
-    std::string line;
-    while (std::getline(list, line)) {
-      if (!line.empty() && line.back() == '\r')
-        line.pop_back();
-      // Legacy semantics: blank lines and lines whose first character is '#'
-      // are skipped; no whitespace trimming is performed.
-      if (line.empty() || line.front() == '#')
-        continue;
-      files.push_back(line);
-    }
-  }
-  return files;
 }
 
 std::vector<std::string> Compiler::resolveInputs(const std::vector<std::string>& rawInputs) {
@@ -1238,7 +1217,7 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
 int Compiler::run() {
   infer::resetConnectionRuleStats();
   indexSources();
-  const std::vector<std::string> inputs = resolveInputs(expandFileLists());
+  const std::vector<std::string> inputs = resolveInputs(opt_.files);
   indexExplicitSources(inputs);
 
   // Load explicit SystemVerilog inputs first so MetaHDL modules can instantiate
