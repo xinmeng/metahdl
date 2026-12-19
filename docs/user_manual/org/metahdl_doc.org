@@ -1821,9 +1821,11 @@ meaning: ~`define~, ~`undef~, ~`undefineall~, ~`include~, ~`ifdef~,
 ~`ifndef~, ~`elsif~, ~`else~, ~`endif~, ~`line~, ~`timescale~,
 ~`default_nettype~, ~`resetall~, ~`celldefine~, ~`endcelldefine~,
 ~`begin_keywords~, ~`end_keywords~, ~`pragma~, ~`unconnected_drive~ and
-~`nounconnected_drive~.  The protected-envelope directives are accepted
-and ignored.  MetaHDL adds integer variables, ~`let~, ~`if~, ~`for~,
-~`foreach~, ~`while~ and ~`switch~.
+~`nounconnected_drive~.  A paired ~`protect~ ... ~`endprotect~ block is
+passed through verbatim (see [[#protect-blocks][Protect Blocks]]); the
+legacy ~`protected~ / ~`endprotected~ forms and ~`unprotected~ are not
+supported and report ~UnknownDirective~.  MetaHDL adds integer variables,
+~`let~, ~`if~, ~`for~, ~`foreach~, ~`while~ and ~`switch~.
 
 ** Macros and Includes
 :PROPERTIES:
@@ -1912,6 +1914,83 @@ metahdl message "width exceeds 64";
 nonport [7:0] narrow;
 `endif
 #+end_src
+
+** Protect Blocks
+:PROPERTIES:
+:CUSTOM_ID: protect-blocks
+:END:
+A paired line-leading ~`protect~ ... ~`endprotect~ block is passed
+through to the generated SystemVerilog unchanged, like ~rawcode~.  Both
+directive lines are preserved as well, and everything between them --
+comments, strings, macros, backticks, nested directive-looking text and
+all other source -- is emitted byte for byte without preprocessing,
+macro expansion or parsing.  Line endings (LF or CRLF) are part of the
+copied bytes and are not normalized, including the line ending of the
+~`endprotect~ line; source outside a protected block is emitted with
+the compiler's normal LF line endings.  The directives may be indented
+with spaces or tabs; the ~`protect~ and ~`endprotect~ words must be at
+the beginning of a line (only spaces or tabs may precede them).  Line
+numbers are not changed, so following source lines and ~`line~ anchors
+keep their original numbers.  The protected text must be valid
+SystemVerilog for the downstream tool; mhdlc does not parse or check
+it.
+
+#+caption: Protect block preserved verbatim
+#+begin_src verilog -n
+`protect
+input i;
+output o;
+assign o = i;
+`endprotect
+#+end_src
+
+With ~-CL~ the generated SystemVerilog contains the original block,
+including both directive lines:
+
+#+begin_example
+`line 1 "rtl/protect.mhdl" 0
+`protect
+input i;
+output o;
+assign o = i;
+`endprotect
+#+end_example
+
+Each preserved block writes one info line to the ~-l~ log (and to
+standard output with ~--verbose~) after the source is parsed:
+
+#+begin_example
+<path>:<startLine>:<startColumn> info: protect block preserved verbatim (endprotect at <endLine>:<endColumn>)
+#+end_example
+
+For example, ~rtl/protect.mhdl:1:1 info: protect block preserved
+verbatim (endprotect at 5:1)~.  The ~report.html~ compiler-log section
+shows these info lines alongside the ~found~ and ~instantiate~ log
+lines; they are informational and are not counted as errors or
+warnings.  With ~--preserve-postpp-file~, the post-preprocessed file
+shows the internal rawcode conversion: ~rawcode `protect~ at the start
+of the block and ~`endprotect endrawcode~ at the end.
+
+Preprocessor conditionals are applied first: a protect block inside an
+inactive ~`ifdef~ / ~`ifndef~ / ~`elsif~ / ~`else~ branch is dropped
+with that branch and produces no output and no info line.  A block in a
+taken branch is emitted and logged normally.
+
+Only the main ~.mhdl~ source file is scanned for protect blocks; files
+pulled in by ~`include~ are not scanned or transformed, so a protect
+block inside an included file is left as-is and its ~`protect~ /
+~`endprotect~ directives are reported as ~UnknownDirective~.  Keep
+protect blocks in the main ~.mhdl~ source file.
+
+Matching skips ~//~ line comments, ~/* ... */~ block comments and
+double-quoted strings, so directive-looking text inside them does not
+start or end a block.  Only the paired ~`protect~ / ~`endprotect~ form
+is supported.  An unpaired ~`protect~, an isolated ~`endprotect~, the
+legacy ~`protected~ / ~`endprotected~ / ~`unprotected~ directives, and
+a ~`protect~ that is not line-leading (for example after code or a
+comment on the same line) are not rewritten and report
+~UnknownDirective~.  Further boundaries are listed in
+[[#sec:known-limitations][Known Limitations]].
 
 ** MetaHDL Variables
 ~`let~ declares an integer or real variable:
@@ -2266,9 +2345,11 @@ declaration itself is synthesized in the declaration section.  Comments
 embedded in a module instance's port connection list (before or after a
 connection, between the port name and its parentheses, inside the
 parentheses, or between connections) are also preserved.  The
-compiler exits with status 0 on success, 1 when an error, a fatal
-warning or ~metahdl exit~ stopped the run, and 2 for a command-line
-usage error.
+compiler exits with status 0 on success, 1 when the run fails (an error,
+a fatal warning, ~metahdl exit~, or the error limit stopped it), and 2
+for a command-line usage error.  A compiler-mode run that starts
+compilation ends with a Pass or Fail verdict line described below;
+~-h~, ~--version~ and command-line usage errors do not print it.
 
 All messages the compiler prints for the user, including diagnostics, are
 written to standard output, so they can be redirected together with
@@ -2277,44 +2358,111 @@ written to standard output, so they can be redirected together with
 to a file or piped to another program the colors are removed automatically,
 and the environment variable ~NO_COLOR~ turns them off as well.
 
-When a compilation produces at least one standard ~error:~ or
-~warning:~ diagnostic, the compiler prints a summary table at the end
-of the output.  The columns are ~severity~, ~code~ and ~count~,
-separated by two spaces, and the ~count~ column is right-aligned.  Error
-rows come before warning rows; rows of the same severity are sorted by
-descending count and then by code.  ~note~ diagnostics are not listed,
-errors without a code (for example an error caught while parsing an IB
-source) are listed as ~uncoded~, and ~-l~ / ~--verbose~ log lines are
-not counted.  A clean compilation prints no table.  For example:
+A compiler-mode run finishes with its output in this order:
+
+1. Diagnostics and log lines are printed as they occur: standard
+   diagnostic lines (see [[#sec:diagnostics][Diagnostics]]), early driver
+   error lines, and ~-l~ / ~--verbose~ log lines.
+2. If at least one error or warning was recorded, a summary table is
+   printed.  The columns are ~severity~, ~code~ and ~count~, separated by
+   two spaces, and the ~count~ column is right-aligned.  Error rows come
+   before warning rows; rows of the same severity are sorted by
+   descending count and then by code.  ~note~ diagnostics are not listed,
+   errors without a code (for example an error caught while parsing an IB
+   source, or an early driver error) are listed as ~uncoded~, and ~-l~ /
+   ~--verbose~ log lines are not counted.
+3. If ~--max-allowed-errors~ stopped the run, ~Fatal: Too many errors
+   (M > N)~ is printed after the table; the table itself is printed
+   whenever the compiler recorded at least one error or warning.
+4. If the table or the ~Fatal~ line was printed, a blank line follows.
+5. The last line is the verdict line:
+   - ~mhdlc compile Fail: total error (N), total warning (M).~ when the
+     run fails, with exit status 1.  Any error makes the run fail,
+     including errors counted by the summary table; a failure caused
+     only by a fatal warning (~exitonwarning~ / ~exitonlintwarning~) or
+     ~metahdl exit~ reports ~total error (0)~.
+   - ~mhdlc compile Pass: total warning (N).~ when the run succeeds,
+     with exit status 0.  A clean compilation prints
+     ~mhdlc compile Pass: total warning (0).~; warnings that do not stop
+     the run are counted in ~N~ and still pass.
+
+Without a table or ~Fatal~ line there is no blank line before the
+verdict: for example, ~metahdl exit~ prints its ~[M-Exit]~ message and
+then the ~Fail~ verdict line, reporting ~total error (0)~ when no
+diagnostics were recorded.
+
+For example, a failed compilation with one error and two warnings ends
+with:
 
 #+begin_example
 severity  code                       count
 --------  -------------------------  -----
 error     mhdl::infer.unknown-port       1
 warning   mhdl::infer.unused-signal      2
-Fatal: Too many errors (1 > 0)
+
+mhdlc compile Fail: total error (1), total warning (2).
 #+end_example
 
-The ~Fatal: Too many errors (1 > 0)~ line appears only when the error
-limit described below is reached; the table itself is printed whenever
-the compiler reported standard errors or warnings.  Early driver
-messages are not diagnostics and are not listed in the table:
+A clean compilation without ~--verbose~ prints no table and only the
+Pass verdict line:
+
+#+begin_example
+mhdlc compile Pass: total warning (0).
+#+end_example
+
+A warning-only compilation that does not stop exits with status 0 and
+prints the warning table followed by the Pass verdict:
+
+#+begin_example
+rtl/top.mhdl:3:8: warning: net 'o' has 2 drivers [mhdl::infer.multi-driver]
+severity  code                      count
+--------  ------------------------  -----
+warning   mhdl::infer.multi-driver      1
+
+mhdlc compile Pass: total warning (1).
+#+end_example
+
+Early driver messages are printed directly when the input is processed:
 ~mhdlc: cannot find file '<file>'~ and ~mhdlc: unsupported source file
-'<file>'~ are printed directly and exit with status 1, and command-line
-usage errors (unknown options, missing or invalid search directories,
-an unreadable file list) print ~mhdlc: <message>~ and exit with status
-2; a run that fails only through such a message prints no summary
-table.  ~mhdlc: cannot open log file '<file>'~ is likewise printed
-directly and not summarized.
+'<file>'~ are counted as one error with code ~uncoded~, so a run that
+fails only through such a message still prints the summary table, a
+blank line and the ~Fail~ verdict line, and exits with status 1.  For
+example:
+
+#+begin_example
+mhdlc: cannot find file 'missing.mhdl'
+severity  code     count
+--------  -------  -----
+error     uncoded      1
+
+mhdlc compile Fail: total error (1), total warning (0).
+#+end_example
+
+Command-line usage errors (unknown options, missing or invalid search
+directories, an unreadable file list) print ~mhdlc: <message>~ and exit
+with status 2 without a summary table or verdict line.  ~mhdlc: cannot
+open log file '<file>'~ is likewise printed directly and not summarized;
+the compilation continues and prints its normal verdict line.
 
 When a compilation produces many errors, ~--max-allowed-errors N~ stops it
 early: once more than ~N~ errors have been reported, no further file is
-parsed and the compiler exits with code 1 after printing the summary
-table and then ~Fatal: Too many errors (M > N)~ as its last line, where
-~M~ is the number of errors reported in this run: with
-~--max-allowed-errors 5~ and 14 errors reported, the last line is
-~Fatal: Too many errors (14 > 5)~.  Warnings are not counted, and the file
-in which the limit is crossed still reports all of its own errors.
+parsed.  The compiler prints the diagnostics reported so far, the summary
+table, then ~Fatal: Too many errors (M > N)~, a blank line and the
+~Fail~ verdict line, and exits with code 1.  ~M~ is the number of errors
+reported in this run: with ~--max-allowed-errors 5~ and 14 errors
+reported, the output ends with:
+
+#+begin_example
+severity  code                count
+--------  ------------------  -----
+error     ExpectedExpression     14
+Fatal: Too many errors (14 > 5)
+
+mhdlc compile Fail: total error (14), total warning (0).
+#+end_example
+
+Warnings are not counted, and the file in which the limit is crossed
+still reports all of its own errors.
 
 The recognized options are listed below.  Options are case sensitive;
 ~-l~ and ~-L~ are different options.
@@ -2329,7 +2477,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~-D~                 | name[=value]| Define a preprocessor macro, as in GCC or VCS. Can be repeated.                   |
 | ~-f~                 | file        | Read additional input paths from a file list.                                     |
 | ~-o~                 | directory   | Output base directory (default: current directory).                              |
-| ~-l~                 | file        | Append a line for each loaded or compiled module (resolved source, port and parameter counts) and each instantiation (location, module or interface, parameter overrides) to a log file. |
+| ~-l~                 | file        | Append a line for each loaded or compiled module (resolved source, port and parameter counts), each instantiation (location, module or interface, parameter overrides), and each preserved ~`protect~ block to a log file. |
 | ~--verbose~          |             | Print the content that ~-l~ writes to its log file to the screen (standard output) as well; may be used with ~-l~ or alone. |
 | ~-C~                 |             | Copy every ~.v~ / ~.sv~ source touched by the compiler into the output tree.      |
 | ~-CL~                |             | Emit source line directives that map generated code back to the .mhdl source.           |
@@ -2348,7 +2496,7 @@ The recognized options are listed below.  Options are case sensitive;
 | ~--annotate-macro~   | 0 or 1      | Annotate macro expansions with their original call text; the default is ~0~ (off). The source control ~metahdl annotate_macro~ overrides it per section. |
 | ~--include-mode~     | inline or preserve | Default handling of ~`include~ in the generated code; the default is ~inline~. A ~metahdl include_mode~ control in the source overrides it from its source position on (see [[#macros-and-includes][Macros and Includes]]). |
 | ~--no-sanity-check~  | name        | Disable the named sanity check. Accepted for compatibility; currently no effect.  |
-| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and after the diagnostic summary table ~Fatal: Too many errors (M > N)~ is printed as the last line before the compiler exits, where ~M~ is the number of errors reported in this run. The default is ~-1~: every error is reported. |
+| ~--max-allowed-errors~ | N           | Stop once more than ~N~ errors have been reported: no further file is parsed, and after the diagnostic summary table ~Fatal: Too many errors (M > N)~ is printed, followed by a blank line and the final ~mhdlc compile Fail~ verdict line before the compiler exits, where ~M~ is the number of errors reported in this run. The default is ~-1~: every error is reported. |
 | ~+dump2D+~           |             | Accepted for compatibility; currently has no effect.                              |
 | ~-env~               |             | Print the values of ~METAHDL_SEARCH_PATH~ and ~METAHDL_OUTPUT_PATH~.              |
 | ~--version~          |             | Print the compiler version, e.g. ~version 2.0 (slang 11.0.0)~.                     |
@@ -2356,15 +2504,15 @@ The recognized options are listed below.  Options are case sensitive;
 |----------------------+-------------+----------------------------------------------------------------------------------|
 
 The log file name may be attached to the option (~-lcompile.log~) or
-passed as the next argument.  The log contains two kinds of lines.
+passed as the next argument.  The log contains three kinds of lines.
 Each module definition the compiler loads or compiles appends a found
 line ~'<name>' found <source> ports=<N> params=<M>~, where ~<name>~ is
 its name, ~<source>~ is the source file the compiler resolved for it
 (a ~.mhdl~, ~.sv~ or ~.v~ file in the usual resolution order), and
 ~ports~ / ~params~ are its port and parameter counts.  Interface
 declarations never append a found line.  While a MetaHDL source is
-compiled, every instantiation statement it contains
-(including those nested in generate blocks) appends a line
+compiled, every instantiation statement it contains (including those
+nested in generate blocks) appends a line
 ~<file>:<line>:<column> instantiate '<module>' [with parameters <list>].~
 where ~<file>:<line>:<column>~ is the location of the instantiated
 name and ~<module>~ is the instantiated module or interface.  The
@@ -2387,8 +2535,20 @@ no ~found~ line; the matching ~mhdl::driver.missing-module~ or
 ~mhdl::driver.ambiguous-module~ diagnostic explains why.  An interface
 declaration instance (for example ~bus_if bus();~ for a SystemVerilog
 interface, or an inline MetaHDL interface declaration) likewise logs
-only its instantiation line and has no ~found~ line.  The
-~--verbose~ option prints the same log lines to the screen (standard
+only its instantiation line and has no ~found~ line.
+
+Each paired ~`protect~ ... ~`endprotect~ block that survives
+preprocessing writes one info line to the ~-l~ log (and to standard
+output with ~--verbose~) after the source is parsed:
+~<file>:<line>:<column> info: protect block preserved verbatim (endprotect at <line>:<column>)~
+where the first location is the ~`protect~ directive and the second is
+the matching ~`endprotect~ (see [[#protect-blocks][Protect Blocks]]).
+These info lines never affect error or warning counts.  A block inside
+an inactive ~`ifdef~ / ~`ifndef~ branch is discarded with that branch:
+it is neither emitted nor logged, so no info line appears for it.
+A block in a taken branch is emitted and logged normally.
+
+The ~--verbose~ option prints the same log lines to the screen (standard
 output) as they are written to the log file.  It may be combined with
 ~-l~, in which case the screen and the log file receive the same
 content, or used without ~-l~ to print the lines only on screen.
@@ -2463,6 +2623,46 @@ mhdlc -mb rtl -o build -CL rtl/top.mhdl
 # Append the -l log lines to compile.log and also print them on screen
 mhdlc -mb rtl -o build -l compile.log --verbose rtl/top.mhdl
 #+end_src
+
+** Diagnostics
+:PROPERTIES:
+:CUSTOM_ID: sec:diagnostics
+:END:
+Diagnostics are printed with the source location, severity, message and
+the diagnostic code in square brackets.  For example:
+
+#+begin_example
+rtl/top.mhdl:3:8: warning: net 'o' has 2 drivers [mhdl::infer.multi-driver]
+#+end_example
+
+When a standard diagnostic has no source location, the prefix ~mhdlc:~
+is printed before the severity.  The severity label is colored on an
+interactive terminal.
+
+Parser and preprocessor diagnostics whose message starts with
+~expected~ followed by a space append the token actually found at the
+diagnostic location as ~, but got '<actual>'~.  For example:
+
+#+begin_example
+rtl/top.mhdl:4:54: error: expected expression, but got ':' [ExpectedExpression]
+rtl/top.mhdl:7:12: error: expected expression, but got ';' [ExpectedExpression]
+rtl/top.mhdl:9:11: error: expected expression, but got 'end of file' [ExpectedExpression]
+#+end_example
+
+The reported token may be an identifier or keyword, a literal, or an
+operator/punctuator; whitespace and comments before the token are
+skipped.  At the end of the input it is printed as ~end of file~.
+Messages that contain ~in constant~ are not changed: a bad-digit
+diagnostic such as ~BadBinaryDigit~, ~BadOctalDigit~, ~BadDecimalDigit~
+or ~BadHexDigit~ already names both the offending digit and the literal,
+for example:
+
+#+begin_example
+rtl/top.mhdl:2:0: error: expected binary digit '7' in constant '3'b7' [BadBinaryDigit]
+#+end_example
+
+Other diagnostics, such as ~mhdl::infer.unknown-port~, keep their usual
+message text.
 
 ** Design Analysis Mode
 Design-analysis mode is a launcher for the Python package shipped with
@@ -3524,6 +3724,28 @@ end
 
 The generated SystemVerilog is emitted verbatim; replace ~always_ff~
 with ~always~ when the process needs several event controls.
+
+** Protect Blocks
+- Protected content must not contain the literal text ~endrawcode~.
+  The block is converted internally into a ~rawcode~ region, and the
+  rawcode lexer terminates at the first ~endrawcode~, which can cut the
+  copied text short.
+- Nested ~`protect~ blocks are not supported: the first following
+  ~`endprotect~ closes the block.
+- Protect blocks inside files pulled in by ~`include~ are not
+  supported: only the main ~.mhdl~ source file is scanned, so the
+  ~`protect~ / ~`endprotect~ directives in an included file remain in
+  the text and report ~UnknownDirective~.
+- Block boundary matching skips comments and double-quoted strings
+  (strings end at the closing quote or at the end of the line).  An
+  unterminated block comment inside protected content can hide a later
+  ~`endprotect~ line from the matcher.
+- Unpaired ~`protect~, isolated ~`endprotect~, mid-line ~`protect~, and
+  the legacy ~`protected~ / ~`endprotected~ / ~`unprotected~ directives
+  are rejected with ~UnknownDirective~.
+- ~--preserve-postpp-file~ shows the internal rawcode form
+  (~rawcode `protect ... `endprotect endrawcode~), not the unmodified
+  input text.
 
 ** Compiler Commands
 - Compiler commands belong at the compilation-unit level or among the

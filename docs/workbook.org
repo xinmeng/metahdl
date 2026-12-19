@@ -998,6 +998,83 @@ AnnotateMacros = 1 << 5
     `width:auto`+`table-layout:auto`/`max-width`、无 `width:100%` 覆盖、
     其它三表仍 `width:100%`），27 组通过；Review 核对 fresh run report CSS
     及 Node 语法/运行时验证通过。
+15. [X] 解析错误消息补充实际 token；编译结束输出 Pass/Fail 总判定行
+    （2026-12-19 用户需求）：
+    1) `ExpectedExpression` 等期望类解析诊断消息改为
+       `expected <what>, but got '<actual>'`，例如
+       `for_directive_3.mhdl:4:54: error: expected expression, but got ':' [ExpectedExpression]`
+       （在 mhdlc 打印 slang 诊断时提取 location 处实际 token；至少覆盖
+       ExpectedExpression，可扩展其它以 `expected ` 开头且非 `... in constant ...`
+       的解析诊断；EOF 用 end of file；补测试并更新 preprocessor_syntax 期望）。
+    2) 编译结束输出总判定行（即使无诊断/全警告）：
+       - 有错误/失败：`mhdlc compile Fail: total error (N), total warning (M).`
+       - 无错误：`mhdlc compile Pass: total warning (N).`
+       汇总表若存在仍先打印，表/诊断后空一行再输出判定行；若触发
+       `Fatal: Too many errors (M > N)`，Fatal 保留在表后、判定行最后。
+       error 个数非 0 必须判定编译失败（exit 非 0）；clean 编译也打印 Pass 行
+       （`total warning (0)`）；早期 `cannot find file`/`unsupported source file`
+       也计入 error（uncoded）确保状态一致。同步更新所有受输出变化影响的
+       测试/快照、用户手册（org/tex/pdf）、workbook 与独立 Review。
+    已完成（2026-12-19）：`frontend.cpp` `printSlangDiagnostics` 统一经
+    `formatDiagnosticMessage` 渲染，`extractTokenAt` 在 location 处提取实际
+    token；仅对以 `expected ` 开头、不含 ` in constant `（Bad*Digit 等保持
+    原样）且未含 `but got` 的解析诊断追加 `, but got '<token>'`（EOF 为
+    `end of file`；跳过空白/注释，覆盖标识符/关键字/字面量/字符串/转义标识符
+    与最长操作符，含 `<<<`/`>>>`/`<<<=`/`>>>=`/`->>`/`~&`/`~|`/`~^`/`^~`）。
+    宏展开位置经 `getFullyOriginalLoc` 取真实 token（宏定义体/参数/嵌套/
+    `-D`）；未定义宏输出完整 `` `UNDEF``/`` `UNDEF(1)``/`` `ID(`UNDEF)``，
+    宏展开 EOF 输出 `end of file`，不退化为 lone backtick。判定行：driver
+    `diagnosticCounts_` 统计标准 error/warning（driver/control/slang/infer/
+    lower/IB catch uncoded；note/Ignored/日志跳过），输出顺序为诊断 ->
+    `printDiagnosticSummary` 汇总表 -> `Fatal: Too many errors (M > N)`（若
+    超限）-> 空行（表或 Fatal 存在时）-> 末行判定：Fail
+    `mhdlc compile Fail: total error (N), total warning (M).` / Pass
+    `mhdlc compile Pass: total warning (N).`（clean 为 Pass(0)）；`totalErrors
+    > 0` 强制失败并 exit 非 0；早期 `cannot find file`/`unsupported source
+    file` 记 uncoded error 并调用 `checkErrorLimit()`；`-h`/`--version` 无
+    判定行。测试/快照适配：`e2e_compile`（got 19 变体 + macro/undefined/EOF/
+    operators + verdict/error-limit）、`e2e-basic`（Fatal/空行/Fail 顺序
+    helper、early limit、`cli_help_version`）、`preprocessor_syntax`
+    （for_directive_3）、legacy `.err`、`test_scripts` 28→29 组（verdict/info
+    行不计诊断）；manifest `security_smmu` 2 行与 `pcie` 1 行刷新为实际
+    `expected ..., but got '...'` 文本（属 item15/16 修复）。手册新增
+    Diagnostics 与判定行顺序/示例（本项后 119 页；item16 初步文档后 120 页；
+    Review 修复后最终 121 页）。Review M1（宏展开 token）/M2（CRLF
+    endprotect 行）/Low3–9 与宏残留已修复，scoped re-review Approved。
+16. [X] `` `protect `` ... `` `endprotect `` 原样透传到生成 SV 并在 log 输出
+    info 提示（2026-12-19 用户需求）：两 directive 之间的内容（包括这两个
+    directive 本身）不做任何处理，像 rawcode 一样原样输出到 sv；并在 `-l` /
+    `--verbose` log 中给出 info 提示用户；补定向测试（含内容含指令/宏/多块/
+    无 end 处理/报告 compiler-log）、用户手册（org/tex/pdf）、workbook 与
+    独立 Review。
+    已完成（2026-12-19）：`frontend.cpp` `transformProtectBlocks` 在
+    `parseFile` 前扫描原文，仅匹配行首（可空白）成对
+    `` `protect``/`` `endprotect``（跳过注释/字符串、要求 directive 词边界；
+    `protected`/`unprotected`/行中/未配对不转换，保持既有 `UnknownDirective`
+    错误），用 `rawcode`/`endrawcode` 包装且保持行数（后续行号与 `line` 锚点
+    不变），块内（含两端 directive、缩进、宏/指令文本、CRLF 与 `endprotect`
+    行 `\r`）逐字节原样输出；`--preserve-postpp-file` 输出 rawcode 形式。
+    `frontend.hh` 新增 `ProtectBlockInfo` 与
+    `ParsedMetaHDLFile::protectBlocks()`；解析后按 AST 中实际存活的
+    `MetaHDLRawCodeSyntax` 起始行过滤，仅实际进入解析的块输出 info
+    （inactive `` `ifdef`` 不输出 info 也无块）。driver 在 `parseFile` 成功后
+    按源序经 `appendLog` 输出
+    `<path>:<line>:<col> info: protect block preserved verbatim (endprotect at <line>:<col>)`
+    （`-l`/`--verbose` 一致，日志文件不含判定行、stdout 含日志+判定行；
+    `report.py` 新增 `INFO_LOG_RE` 归入 compiler-log，不计诊断）。下游：
+    `golden_elaborate.cpp` 启用 `LexerOptions.enableLegacyProtect`、合法内容过
+    Verilator 5.050 gate；`legacy_directives` 扩展 protect 正例（inner
+    directives/macros、comments/strings、indented、multi、ports、ifdef
+    active/inactive）、错误快照（protected/unprotected/unmatched_protect/
+    orphan_endprotect/midline_protect）、include 内 protect 仍报
+    `UnknownDirective` 的 fixture、`protect_ports` 文本快照（parse/elaborate/
+    Verilator gate 豁免，runner 与 tests README 说明）、CRLF 字节测试（含
+    CRLF EOF/LF 回归）。已知边界：include 文件不支持、protected 内容含字面量
+    `endrawcode` 会提前终止、嵌套以首个 `endprotect` 结束、行中/未配对/旧
+    directive 报错、未闭合注释/字符串、generate 内 rawcode 标记透传属既有
+    行为。手册补 Protect Blocks/Known Limitations/Compiler Usage 日志段落
+    （含 Review Low7 句子修复）与 CRLF/ifdef/include 说明（最终 121 页）。
+    Review M2/Low3/4/8/9 已修复，最终 Approved。
 
 ** 编译器：全面 Review 发现的问题（2026-12-15）
 
@@ -6872,3 +6949,91 @@ generate 循环体内的 rawcode/control 报 generate-unsupported，常量
     `mhdlc: cannot open log file` 可能按 appendLog 批次数重复打印且 exit 0。
   * 既有未处理小项：`source/preprocessor/preprocess_expand/expand.err`
     为未被 runner 引用的旧 warning-only 快照（Review 观察，未改动）。
+
+* 开发记录（2026-12-19）：解析 got token / Pass-Fail 判定行 / protect 原样透传
+
+- 范围与报告：待办 item 15（解析错误补实际 token + 编译结束 Pass/Fail 判定
+  行）与 item 16（`` `protect `` ... `` `endprotect `` 原样透传 + info 日志），
+  2026-12-19 用户需求。实现/测试/文档报告
+  `/tmp/mhdlc-sdd/{parser-verdict,protect}/`；独立 Review 与修复
+  `/tmp/mhdlc-sdd/final-review2/{review.md,rereview.md,progress.md}`。主
+  worktree 既有未提交改动（frontend.hh/frontend.cpp/driver.cpp、手册
+  org/tex/pdf、workbook、nested tests 仓库全部改动）保留；未 commit。
+- item 15（解析 got token）：`frontend.cpp` `printSlangDiagnostics` 统一经
+  `formatDiagnosticMessage` 渲染，`extractTokenAt` 提取 location 处实际
+  token；仅对以 `expected ` 开头、不含 ` in constant `（Bad*Digit 保持原样）
+  且未含 `but got` 的解析诊断追加 `, but got '<token>'`（EOF 为
+  `end of file`；跳过空白/注释，支持标识符/关键字/字面量/字符串/转义标识符
+  与最长操作符，含 `<<<`/`>>>`/`<<<=`/`>>>=`/`->>`/`~&`/`~|`/`~^`/`^~`）。
+  宏展开位置经 `getFullyOriginalLoc` 取真实 token（宏定义体/参数/嵌套/
+  `-D`）；未定义宏输出完整 `` `UNDEF``/`` `UNDEF(1)``/`` `ID(`UNDEF)``，
+  宏展开 EOF 输出 `end of file`，不退化为 lone backtick。
+- item 15（Pass/Fail 判定）：driver `diagnosticCounts_` 统计全部标准
+  error/warning（driver/control/slang parser callback/infer/lower 与 IB catch
+  uncoded；note/Ignored 与日志跳过）；输出顺序为诊断 -> `printDiagnosticSummary`
+  汇总表 -> `Fatal: Too many errors (M > N)`（若超限）-> 空行（表或 Fatal
+  存在时）-> 末行判定：失败
+  `mhdlc compile Fail: total error (N), total warning (M).`，成功
+  `mhdlc compile Pass: total warning (N).`（clean 为 Pass(0)）；error 数 > 0
+  强制 `hadError_` 与 exit 非 0；早期 `cannot find file`/`unsupported source
+  file` 记 uncoded error 并调用 `checkErrorLimit()`；`-h`/`--version` 无判定
+  行。测试/快照：`e2e_compile`（got 19 变体与 macro/undefined/EOF/operators、
+  verdict/error-limit）、`e2e-basic`（Fatal/空行/Fail 顺序 helper、early
+  limit、`cli_help_version`）、`preprocessor_syntax`（for_directive_3）、
+  legacy `.err`、manifest `security_smmu` 2 行与 `pcie` 1 行刷新为实际
+  `expected ..., but got '...'` 文本、`test_scripts` 28→29 组（新增
+  `report_compiler_log_info`，verdict/表/Fatal/info 行不计诊断）。
+- item 16（protect 透传）：`frontend.cpp` `transformProtectBlocks` 在
+  `parseFile` 前扫描原文，仅匹配行首（可空白）成对
+  `` `protect``/`` `endprotect``（跳过注释/字符串、要求 directive 词边界；
+  `protected`/`unprotected`/行中/未配对不转换，保持既有 `UnknownDirective`
+  错误）。用 `rawcode`/`endrawcode` 包装且保持行数（后续行号与 `line` 锚点
+  不变），块内（两端 directive、缩进、宏/指令文本、CRLF 与 `endprotect` 行
+  `\r`）逐字节原样输出；`--preserve-postpp-file` 输出 rawcode 形式。
+  `frontend.hh` 新增 `ProtectBlockInfo` 与
+  `ParsedMetaHDLFile::protectBlocks()`；解析后遍历 AST 收集根 buffer 中实际
+  存活的 `MetaHDLRawCodeSyntax` 起始行并过滤，仅实际进入解析的块输出 info
+  （inactive `` `ifdef`` 不输出 info 也无块）。driver `parseFile` 成功后按源序
+  经 `appendLog` 输出
+  `<path>:<line>:<col> info: protect block preserved verbatim (endprotect at <line>:<col>)`
+  （`-l`/`--verbose` 一致，日志文件不含判定行、stdout 含日志+判定行；
+  `report.py` 新增 `INFO_LOG_RE` 显示在 report compiler-log，不计诊断）。
+- item 16（下游/测试）：`golden_elaborate.cpp` 两处 `SyntaxTree::fromFile`
+  启用 `LexerOptions.enableLegacyProtect = true`，合法 protect 内容过
+  Verilator 5.050 gate；`legacy_directives` 扩展 protect 正例（inner
+  directives/macros、comments/strings、indented、multi、ports、ifdef
+  active/inactive）、错误快照（protected/unprotected/unmatched_protect/
+  orphan_endprotect/midline_protect）、include 内 protect 报
+  `UnknownDirective` 的 fixture、`protect_ports` 文本快照（parse/elaborate/
+  Verilator gate 豁免，runner 与 `tests/README.md` 明示）、CRLF 字节测试
+  （含 CRLF EOF 与 LF 回归，精确校验 `endprotect` 行 `\r`）。
+- 手册与文档：`docs/user_manual/org/metahdl_doc.org` 新增 Diagnostics 与
+  Protect Blocks 小节，更新 Compiler Usage 判定行顺序/示例、日志段落与
+  `--max-allowed-errors` 说明、Known Limitations（include 不支持、
+  `endrawcode` 字面量、嵌套、未闭合注释/字符串、行中/未配对等）；Review
+  修复被插入段落打断的日志句子并补充 CRLF/ifdef/include 边界；最终 PDF
+  121 页（item15 后 119、item16 初步文档后 120、Review 修复后 121），
+  `docs/user_manual/org/metahdl_doc.pdf` 与交付 PDF `cmp` 一致；tex 同步。
+  `tests/README.md` 补 Protect blocks 说明与 gate 豁免。
+- Review 与修复：独立 Review 发现 M1（宏展开 got 为 lone backtick）、M2
+  （CRLF `endprotect` 行丢 `\r`）及 Low3–9（include protect 未文档化、
+  inactive ifdef 假 info、最长操作符缺项、早期错误未调用 `checkErrorLimit`、
+  手册日志句子断裂、manifest 文本过期、`protect_ports` gate 豁免未文档化），
+  全部修复并补测试；随后追加修复残余宏边界（未定义宏输出完整调用名、宏展开
+  EOF 输出 `end of file`）。Scoped re-review Approved，无剩余 Medium/Low
+  Finding；仅 Nit：其它 SV 操作符 `==?`/`!=?`/`|->`/`|=>`/`<->` 未加入最长
+  匹配表、generate 透传内 rawcode 标记属既有 lowerer 行为、CRLF
+  `--preserve-postpp-file` 内部标记细节不影响生成 SV 字节。
+- 验证数据：`cmake --build build -j8` 成功无新增告警；`mhdlc_tests` 938 用例/
+  12536 断言通过；`test_scripts.sh` 29 组通过；全量
+  `ctest --test-dir build -E '^dwc-x16-strip$' --output-on-failure` 47/47
+  通过（311.64 s；此前一次 e2e-basic `screen_tty` 偶发失败单独重跑 3 次通过
+  后全量复跑通过）；`git diff --check` 干净；tests 新增 30 个文件 + `support/`
+  由 controller 统一 `git add`；未运行全量 `dwc-x16-strip`。
+- 已知限制/偏差：仅扫描主 `.mhdl` 文件，include 内 protect 保留原文并报
+  `UnknownDirective`；protected 内容含字面量 `endrawcode` 会提前终止 rawcode
+  lexer；嵌套 protect 以首个 `endprotect` 结束；行中/未配对/旧
+  `protected`/`unprotected` 仍报 `UnknownDirective`；未闭合注释/字符串可能
+  影响后续终止行识别；generate 透传分支内 rawcode 标记透传属既有行为；块内
+  CRLF 原样保留而块外生成 SV 由 lowerer 统一 LF；剩余 SV 操作符未入最长
+  匹配表仅影响诊断文本保真度。

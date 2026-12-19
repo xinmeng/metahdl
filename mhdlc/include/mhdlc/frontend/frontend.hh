@@ -18,6 +18,16 @@
 
 namespace mhdlc {
 
+/// One paired `protect ... `endprotect block found in a MetaHDL source file.
+/// The block is passed through verbatim like `rawcode`; the locations are
+/// 1-based for the `-l` / `--verbose` info log.
+struct ProtectBlockInfo {
+  int startLine = 0;
+  int startColumn = 0;
+  int endLine = 0;
+  int endColumn = 0;
+};
+
 class ParsedMetaHDLFile;
 
 /// One active `include directive met while parsing a MetaHDL source file,
@@ -128,6 +138,10 @@ public:
   /// order (a parent include precedes the includes written in its file).
   const std::vector<IncludeEvent>& includes() const { return includes_; }
 
+  /// Paired `protect ... `endprotect blocks that were passed through
+  /// verbatim, in source order.
+  const std::vector<ProtectBlockInfo>& protectBlocks() const { return protectBlocks_; }
+
 private:
   friend class MetaHDLCompileSession;
   ParsedMetaHDLFile(std::string path, std::string text,
@@ -146,6 +160,7 @@ private:
   bool hasPostppText_ = false;
   slang::SourceBuffer rootBuffer_;
   std::vector<IncludeEvent> includes_;
+  std::vector<ProtectBlockInfo> protectBlocks_;
   const slang::syntax::CompilationUnitSyntax* unit_ = nullptr;
   const slang::syntax::MetaHDLModuleSyntax* module_ = nullptr;
 };

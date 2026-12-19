@@ -311,7 +311,8 @@ private:
     ++diagnosticCounts_[{error, std::string(code)}];
   }
   /// Prints the summary table when this invocation emitted any error/warning.
-  void printDiagnosticSummary() const;
+  /// Returns whether a table was printed.
+  bool printDiagnosticSummary() const;
 
   const Options& opt_;
   InputResolver& resolver_;
@@ -394,6 +395,9 @@ std::vector<std::string> Compiler::resolveInputs(const std::vector<std::string>&
     if (!resolved) {
       screenPrintf("mhdlc: cannot find file '%s'\n", input.c_str());
       hadError_ = true;
+      ++reportedErrors_;
+      recordDiagnosticSummary(true, "uncoded");
+      checkErrorLimit();
       continue;
     }
     const std::string canonical = canonicalPath(*resolved);
@@ -689,9 +693,9 @@ void Compiler::reportLowerError(const lower::LowerError& error,
   checkErrorLimit();
 }
 
-void Compiler::printDiagnosticSummary() const {
+bool Compiler::printDiagnosticSummary() const {
   if (diagnosticCounts_.empty())
-    return;
+    return false;
 
   struct Row {
     bool error;
@@ -751,6 +755,7 @@ void Compiler::printDiagnosticSummary() const {
               std::to_string(row.count));
   }
   screenWrite(table);
+  return true;
 }
 
 void Compiler::registerInterface(const ModuleInterface& iface, std::string_view lookupName) {
@@ -1014,6 +1019,24 @@ bool Compiler::compileMetaHDL(const std::string& path, size_t depth,
     return false;
   }
 
+  // `protect ... `endprotect blocks are emitted verbatim like rawcode; tell
+  // the user in the -l / --verbose log where each preserved block came from.
+  std::vector<std::string> protectLogLines;
+  for (const auto& block : parsed->protectBlocks()) {
+    std::string line = parsed->path();
+    line += ':';
+    line += std::to_string(block.startLine);
+    line += ':';
+    line += std::to_string(block.startColumn);
+    line += " info: protect block preserved verbatim (endprotect at ";
+    line += std::to_string(block.endLine);
+    line += ':';
+    line += std::to_string(block.endColumn);
+    line += ')';
+    protectLogLines.push_back(std::move(line));
+  }
+  appendLog(opt_, protectLogLines);
+
   // The post-processed file exists for inspecting the expansion, so it is
   // written as soon as the source was read and parsed -- before inference or
   // lowering can fail. A parse that throws above writes nothing.
@@ -1240,6 +1263,9 @@ int Compiler::run() {
       continue;
     screenPrintf("mhdlc: unsupported source file '%s'\n", path.c_str());
     hadError_ = true;
+    ++reportedErrors_;
+    recordDiagnosticSummary(true, "uncoded");
+    checkErrorLimit();
   }
 
   // Opt-in work counters for the performance test. Normal runs are silent.
@@ -1251,18 +1277,37 @@ int Compiler::run() {
                  stats.rules, stats.regexCompiles, stats.applications);
   }
 
-  printDiagnosticSummary();
+  size_t totalErrors = 0;
+  size_t totalWarnings = 0;
+  for (const auto& [key, count] : diagnosticCounts_) {
+    if (key.first)
+      totalErrors += count;
+    else
+      totalWarnings += count;
+  }
+  if (totalErrors > 0)
+    hadError_ = true;
 
-  // Printed last so that the user sees why the compiler stopped.
+  const bool printedSummary = printDiagnosticSummary();
+
+  // Printed after the summary table so that the user sees why the compiler
+  // stopped and the table still comes first.
   if (errorLimitExceeded_) {
     screenWriteColored("\x1b[1;38;5;198m", "Fatal", screenColorsEnabled());
     screenPrintf(": Too many errors (%zu > %d)\n", reportedErrors_,
                  opt_.maxAllowedErrors);
   }
 
-  if (exitRequested_ || hadError_ || fatalWarning_)
-    return 1;
-  return 0;
+  if (printedSummary || errorLimitExceeded_)
+    screenWrite("\n");
+
+  const bool failed = exitRequested_ || hadError_ || fatalWarning_ || totalErrors > 0;
+  if (failed)
+    screenPrintf("mhdlc compile Fail: total error (%zu), total warning (%zu).\n",
+                 totalErrors, totalWarnings);
+  else
+    screenPrintf("mhdlc compile Pass: total warning (%zu).\n", totalWarnings);
+  return failed ? 1 : 0;
 }
 
 } // namespace
